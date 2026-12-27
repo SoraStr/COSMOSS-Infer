@@ -1,0 +1,106 @@
+<!doctype html><html lang="zh-Hans"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>H8 · 两个苹果和三把伞</title>
+<style>:root{--ink:#142e31;--muted:#506769;--paper:#f7f7f1;--teal:#006950;--orange:#ae4228;--line:#ccd7d0}*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:16px/1.65 -apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums;margin:0}
+.wrap,main{max-width:1220px;margin:auto;padding:0 clamp(16px,4vw,52px)}header,footer,nav{background:var(--ink);color:white}nav{border-bottom:1px solid #ffffff25}nav .wrap,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px}nav .wrap{min-height:54px;font-size:14px}nav b{margin-right:auto;letter-spacing:1.8px;color:#ddff87}a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}header .wrap{padding-block:46px;display:grid;grid-template-columns:1fr 1.18fr;gap:30px;align-items:center}header p{color:#d6e9e2}header strong{color:#ddff87}h1{font-size:clamp(32px,4.2vw,54px);line-height:1.18;margin:12px 0;letter-spacing:-.04em}h2{font-size:clamp(22px,3vw,32px);line-height:1.35;margin:8px 0 18px}h3{margin-bottom:8px}section{padding-block:34px;border-bottom:1px solid var(--line)}small,.hint{font-size:14px;color:var(--muted)}header small,header figcaption{color:#c8e2db}.kicker{color:var(--teal);font-size:13px;font-weight:700;letter-spacing:1px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}article{background:#e7efe8;padding:17px}article b{display:block;font-size:21px;color:var(--teal)}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{border-bottom:1px solid var(--line);padding:10px 13px;text-align:right;font-size:15px}th{color:var(--muted);font-size:13px}td:first-child,th:first-child{text-align:left;padding-left:0}tr:hover td{background:#e5efe8}td:nth-child(2){font-weight:700;color:var(--teal)}.controls{gap:7px;margin:12px 0}button,input,select{border:1px solid #c6d2c8;border-radius:6px;background:white;color:var(--ink);padding:8px 10px;font:inherit;font-size:14px;max-width:100%}input{flex:1;min-width:100px}button,select,summary{cursor:pointer}button:hover,select:hover{border-color:var(--teal)}.go{color:white;background:var(--teal)}#pos{margin-right:auto;font-size:14px}.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}figure{margin:0;min-width:0}figure img{width:100%;display:block;border-radius:6px;aspect-ratio:1;cursor:zoom-in;background:white}figcaption{padding-top:6px;font-size:14px;overflow-wrap:anywhere}figcaption b{display:block}.ok{color:var(--teal)}.bad{color:var(--orange)}.note{padding:12px 16px;border-left:3px solid var(--teal);background:#eaf1eb}summary{color:var(--teal)}details{margin:14px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}.track{display:flex;height:14px;border-radius:4px;overflow:hidden;margin:4px 0 13px}.track i:nth-child(1){background:#168365}.track i:nth-child(2){background:#537bb4}.track i:nth-child(3){background:#e28b44}.track i:nth-child(4){background:#a67bbb}.bar-title{display:flex;justify-content:space-between;font-size:14px;gap:10px}.caption{font-size:14px;background:#ecf0e9;padding:10px;overflow-wrap:anywhere}dialog{border:none;padding:12px;background:white;max-width:95vw;text-align:center}dialog::backdrop{background:#071b20c9}dialog img{width:min(680px,82vw);max-height:75vh;object-fit:contain;display:block}footer .wrap{padding-block:22px;font-size:13px}#figs{margin:16px 0}
+@media(max-width:760px){header .wrap,.two.copy{grid-template-columns:1fr}header .wrap{padding-block:22px}nav .wrap{font-size:12px;gap:9px}.tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}input{flex-basis:100%}td,th{padding:8px}figcaption{font-size:13px}}
+</style></head>
+<body><nav><div class="wrap"><b>MOSS / H8</b><a href="#results">结果</a><a href="#gallery">逐图</a><a href="#errors">错误</a><a href="#review">复核</a></div></nav>
+<header><div class="wrap"><div><small>LIQUID H6-KEY　/　双语数量控制</small><h1>两个苹果和三把伞，<br>怎样写更容易画对？</h1><p>保留文字数量，把颜色放在物品前。同时换用阿拉伯数字和分排指令后，Liquid 两组数量都画对的图片从 <strong>37/128</strong> 降到 <strong>4/128</strong>。</p><small>64 题 × 2 个种子 × 4 种写法 × 2 个编码器</small></div><div class="two" id="hero"></div></div></header>
+<main><section id="results"><div class="kicker">01　A100 80GB · MOSS-Image-Base</div><h2>分排提高了行序正确率，却让计数更难</h2><p>只改输入。两种编码器都使用相同的生成器、初始噪声、空负向和 20 步采样。文字数量指“两、三、四”或英文对应单词。分排指要求第一组在上，第二组在下。普通写法没有这条约束。</p>
+<div class="controls"><select id="split" aria-label="统计分层"><option value="all">全部样本</option><option value="zh">中文</option><option value="en">英文</option><option value="3491">种子 3491</option><option value="6827">种子 6827</option></select><select id="metric" aria-label="计分方式"><option value="count">两组数量同时正确</option><option value="free">两组自由报数正确</option><option value="colour">两组颜色正确</option><option value="strict">数量与颜色四项全对</option><option value="free_strict">自由报数与颜色全对</option><option value="order">满足第一组在上、第二组在下</option><option value="five">含行序五项全对</option><option value="four">同组四种组合均全对</option><option value="free_four">自由报数口径四种组合均全对</option></select></div>
+<div class="scroll"><table id="scores"></table></div>
+<p class="hint">主评测逐项询问给出的数量是否正确。自由报数只给物品名称，再把评估器报出的数与目标比较。两者共用 Qwen3-VL-8B-Instruct。四种组合由独立交换数量和颜色得到。未指定分排的图也检查行序，用于测量它自然出现的频率。</p>
+<div class="two copy"><article><b>数字写法　−14.06 个百分点</b>在分排和不分排两个条件上取平均。8 对物品的数量命中率均下降。95% 区间为 −18.75 至 −9.77 个百分点，Holm 校正后 p = 0.0156。</article><article><b>指定分排　−11.72 个百分点</b>在文字和阿拉伯数字两个条件上取平均。8 对里 6 降、1 平、1 升。95% 区间为 −18.75 至 −3.91 个百分点，校正后 p = 0.0469。</article></div>
+<details><summary>查看当前分层下的配对变化和不确定性</summary><div class="scroll"><table id="effects"></table></div><p>表中单位为百分点。变化按物品族等权计算，同族的两种语言、种子、数量和颜色组合一起重采样。区间来自 20,000 次配对重采样。只有两项全样本 Liquid 数量主比较做了预设检验。交互项表示分排后数字写法的增益变化。其余分层供诊断，不能据此选择最佳种子。</p></details>
+</section>
+<section id="gallery"><div class="kicker">02　同题对照</div><h2>四种写法放在一起看</h2><div class="controls"><select id="engine" aria-label="模型"><option value="Liquid">Liquid · Base</option><option value="Qwen">Qwen · Base</option><option value="Mac">Mac · Liquid SFT</option></select><select id="lang" aria-label="语言"><option value="">所有语言</option><option value="zh">中文</option><option value="en">英文</option></select><select id="seed" aria-label="种子"><option value="">两个种子</option><option>3491</option><option>6827</option></select><select id="pick" aria-label="筛选条件"><option value="">所有对照</option><option value="review">包含盲看记录</option><option value="disagree">两种计数结论不一致</option><option value="over">自由报数总和偏多</option><option value="under">自由报数总和偏少</option><option value="mis">总数对、分配错</option><option value="loss">文字全对，数字加分排失分</option></select><input id="query" placeholder="查题号、物品或提示词" aria-label="检索"></div>
+<div class="controls"><span id="pos" role="status"></span><button id="prev">← 上一组</button><button class="go" id="next">下一组 →</button><button id="reset">重置</button></div><div id="figs"></div>
+<p class="hint">每组固定语言和种子，任一写法符合筛选条件就展示整组。点击图片可放大，方向键可换题。数字按提示中的物品顺序展示。问号表示无法可靠计数。Mac 是独立的小样本，仅有助手盲看。预览图使用 JPEG，评测使用原始 PNG。</p></section>
+<section id="errors"><div class="kicker">03　探索分析</div><h2>分排时，错误从少报转向多报</h2><div class="controls"><select id="errModel" aria-label="错误分析模型"><option>Liquid</option><option>Qwen</option></select><small>绿色为两组均正确，蓝色为总数偏少，橙色为总数偏多，紫色为总数对但分配错。</small></div><div id="bars"></div>
+<p class="note">Liquid 文字组有 84 张自由报数未全对，其中 78 张的总和就不对。数字加分排时，128 张中有 98 张的总和偏多。Qwen 的同一条件也有 92 张偏多。这里描述的是评估器的报数，部分密集或重叠的画面本身难以数清。</p>
+<h3>交换两种物品的目标数量后，画面是否跟着变？</h3><div class="scroll"><table id="swap"></table></div><p class="hint">固定物品、颜色、语言与种子，从第一组数量较少改到第一组数量较多。方向对指两个报数分别上升和下降，双图均对还要求四个数都精确。两图报数相同只比较两个计数，不代表图像相同。</p></section>
+<section id="review"><div class="kicker">04　评分校准与部署</div><h2>盲看与自动评估有多少分歧？</h2><div class="scroll"><table id="blind"></table></div>
+<p>Base 抽 3 对物品、12 道题的 48 张 Liquid 图，助手只见物品名称，隐藏输入写法、目标数量和颜色。对“两组数量是否同时正确”的二元判断，给定数量问答与助手一致 46/48，自由报数一致 48/48。这不表示每个数都报得相同。颜色判断一致 37/48。Mac 使用不同的 3 对物品与单个种子，不能并入云端统计。</p>
+<p>文字组中，按给定数量问答，Liquid 与 Qwen 分别答对 37 与 32 张。换成自由报数，分别是 44 与 50 张。两种方法对模型排序给出不同答案，不能据此声称 Liquid 的计数已超过教师。H8 只测试两类物品的白底俯拍，不更新 H6 独立验收 B。</p>
+<details><summary>协议与校验信息</summary><p>冻结 H6-key、Qwen3.5-9B 与 MOSS-Image-Base。512 × 512，20 步，CFG 3，shift 5，负向跳过第 22 块。2,048 个自由报数答案均可解析。空白忽略，无法辨认的助手标记按未命中计。两个主因素均未通过进入独立验证的标准。</p><pre id="meta"></pre></details></section>
+</main><footer><div class="wrap">Kirarin　/　MOSS-Image · H8　/　2026.12.27　/　离线实验报告</div></footer><dialog id="modal"><img id="big" alt="放大样图"><form method="dialog"><button>关闭</button></form></dialog>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),d=JSON.parse($('data').textContent);
+const forms=['words','digits','rows','both'], names=['文字数量','阿拉伯数字','文字＋分排','数字＋分排'], engines=['Liquid','Qwen'];
+const esc=t=>String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const pct=v=>(100*Number(v)).toFixed(2)+'%',pp=v=>(Number(v)>0?'+':'')+(100*Number(v)).toFixed(2);
+const table=(cols,rows)=>'<thead><tr>'+cols.map(c=>'<th scope="col">'+c+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody>';
+const namesF={digits:'数字相对文字',rows:'分排相对不分排',interaction:'交互项','both-vs-words':'同时改变两项'};
+function update(){
+ const part=$('split').value,metric=$('metric').value;
+ const line=(model,form)=>{const s=d.scores.find(r=>r.part===part&&r.model===model&&r.metric===metric&&r.form===form);return s.hits+' / '+s.n+'　'+pct(s.value)};
+ $('scores').innerHTML=table(['写法','Liquid','Qwen3.5-9B'],forms.map((f,j)=>[names[j],...engines.map(m=>line(m,f))]));
+ const subset=d.effects.filter(r=>r.part===part&&r.metric===metric);
+ $('effects').innerHTML=table(['改动','编码器或增益差','平均变化','95% 区间','改善 / 退步族数','删一族范围'],subset.map(r=>[namesF[r.factor],r.model,pp(r.diff),pp(r.lo)+' 至 '+pp(r.hi),r.wins+' / '+r.losses,pp(r.drop_low)+' 至 '+pp(r.drop_high)]));
+}
+$('split').onchange=$('metric').onchange=update;update();
+function diag(){
+ const model=$('errModel').value;
+ $('bars').innerHTML=forms.map((f,i)=>{
+ const r=d.errors.find(e=>e.language==='all'&&e.arm===model+'-'+f);
+ const vals=[+r.correct,+r.under,+r.over,+r.swap + +r.redistributed];
+ return '<div class="bar-title"><strong>'+names[i]+'</strong><span>'+vals.join(' ／ ')+'</span></div><div class="track">'+vals.map(n=>'<i style="width:'+n*100/128+'%"></i>').join('')+'</div>';
+ }).join('');
+ $('swap').innerHTML=table(['输入','变化方向正确','双图均对','两图报数相同'],forms.map((f,i)=>{const r=d.swaps.filter(e=>e.arm===model+'-'+f);return [names[i],...['right_direction','both_correct','same_output_counts'].map(k=>r.reduce((n,v)=>n+Number(v[k]),0)+' / '+r.length)]}));
+}
+$('errModel').onchange=diag;diag();
+$('blind').innerHTML=table(['写法','Base 助手数对','Base 给数判断','Base 自由报数','Mac 助手数对','Mac 助手四项全对'],forms.map((f,i)=>{
+ const r=d.audit.review.find(v=>v.form===f),m=d.local.summary.find(v=>v.form===f);
+ return [names[i],...[r.visual_count,r.count,r.free,m.count,m.strict].map(n=>n+' / 12')];
+}));
+$('meta').textContent=JSON.stringify({A100:d.audit,Mac:d.local},null,2);
+const pic=(v,label)=>'<img role="button" tabindex="0" alt="'+esc(label)+'，放大" src="data:image/jpeg;base64,'+v.img+'">';
+const summaryPic=d.sets.find(r=>r.id==='s000'&&r.seed===3491);
+$('hero').innerHTML=[0,3].map(j=>{let v=summaryPic.arms['Liquid-'+forms[j]];return '<figure>'+pic(v,names[j])+'<figcaption>'+names[j]+' · 报数 '+v.observed.join('、')+'</figcaption></figure>'}).join('');
+const mark=v=>v?'<span class="ok">✓</span>':'<span class="bad">×</span>',cname={red:'红',blue:'蓝',orange:'橙',purple:'紫',yellow:'黄',green:'绿','-':'混色或不明'};
+const errorName={correct:'两组均对',under:'总数偏少',over:'总数偏多',swap:'数量互换',redistributed:'总数对、分配错',invalid:'无效输出'};
+let current=[],index=0;
+function paint(){
+ const x=current[index], model=$('engine').value;
+ $('prev').disabled=$('next').disabled=current.length<2;
+ $('pos').textContent=x?(index+1)+' / '+current.length+'　'+x.id+' · '+(x.lang==='zh'?'中文':'英文')+' · 种子 '+x.seed:'没有符合条件的样本';
+ if(!x){$('figs').innerHTML='';return}
+ let text='<p class="note"><b>目标　</b>'+esc(x.prompt)+'</p><div class="tiles">';
+ forms.forEach((f,i)=>{
+ const v=x.arms[model+'-'+f],h=v.review;
+ let details='<b>'+names[i]+'</b>数量 '+mark(v.count)+'　颜色 '+mark(v.colour)+'　行序 '+mark(v.order);
+ if(v.observed)details+='<br>自由报数 '+v.observed.join('、')+' · '+errorName[v.type];
+ if(h)details+='<br>盲看 '+esc(h[0])+'、'+esc(h[1])+' · '+esc(cname[h[2]]||h[2])+'、'+esc(cname[h[3]]||h[3])+' · 行序 '+mark(+h[4]);
+ text+='<figure>'+pic(v,x.id+' '+model+' '+names[i])+'<figcaption>'+details+'</figcaption></figure>';
+ });
+ $('figs').innerHTML=text+'</div><details><summary>展开四条原始输入和判分要求</summary>'+forms.map((f,i)=>'<p class="caption"><b>'+names[i]+'　</b>'+esc(x.variants[f])+'</p>').join('')+'<ol>'+x.checks.map(q=>'<li>'+esc(q)+'</li>').join('')+'</ol></details>';
+}
+function filter(){
+ const m=$('engine').value,lang=$('lang').value,seed=$('seed').value,pick=$('pick').value,query=$('query').value.trim().toLowerCase();
+ current=d.sets.filter(x=>{
+ if(!x.arms[m+'-words']||(lang&&lang!==x.lang)||(seed&&seed!==String(x.seed)))return false;
+ if(!(x.id+' '+x.objects.join(' ')+' '+Object.values(x.variants).join(' ')).toLowerCase().includes(query))return false;
+ const v=forms.map(f=>x.arms[m+'-'+f]);
+ switch(pick){
+ case 'review':return v.some(t=>t.review);
+ case 'disagree':return v.some(t=>t.free!==undefined&&t.count!==t.free);
+ case 'over':case 'under':return v.some(t=>t.type===pick);
+ case 'mis':return v.some(t=>t.type==='swap'||t.type==='redistributed');
+ case 'loss':return v[0].strict&&!v[3].strict;
+ default:return true
+ }
+ });index=0;paint();
+}
+function change(){let local=$('engine').value==='Mac';$('seed').value=local?'6827':'';$('seed').disabled=local;$('pick').value='';for(let op of $('pick').options)op.disabled=local&&['over','under','mis','disagree'].includes(op.value);filter()}
+function reset(){$('engine').value='Liquid';$('lang').value=$('query').value='';change()}
+function move(step){if(!current.length)return;index=(index+step+current.length)%current.length;paint()}
+$('engine').onchange=change;for(let k of ['lang','seed','pick','query'])$(k).oninput=filter;
+$('prev').onclick=()=>move(-1);$('next').onclick=()=>move(1);$('reset').onclick=reset;reset();
+document.addEventListener('click',e=>{if(e.target.matches('figure img')){$('big').src=e.target.src;$('modal').showModal()}});
+document.addEventListener('keydown',e=>{if($('modal').open||e.target.matches('select,input'))return;if(e.key==='ArrowLeft')move(-1);if(e.key==='ArrowRight')move(1);if(e.key==='Enter'&&e.target.matches('figure img'))e.target.click()});
+</script></body></html>

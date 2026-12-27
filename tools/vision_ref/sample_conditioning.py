@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Draw an image from an imported conditioning, through moss-server's component session.
 
+With --conditioning-pair, read the two BF16 tensors produced by liquid_run.py
+instead of invoking the built-in text encoder for either row. The server's model
+bundle and component file requirements for the selected tier still apply.
+
 The positive row is a conditioning computed outside the engine (vision_conditioning.py) or, with --engine-prompt,
 the engine's own encode_text of a prompt; the negative row is the engine's encode of --negative with layer 22
 skipped, as mi_generate() does. The loop is mi_generate()'s Euler / MOSS schedule with guided velocity
@@ -22,6 +26,7 @@ import sys
 import time
 
 import numpy as np
+import torch
 from PIL import Image
 from safetensors.torch import load_file
 
@@ -86,6 +91,37 @@ def scratch(server: Server, nbytes: int) -> Region:
     return Region(server.call("shm_alloc", {"bytes": nbytes})["shm"])
 
 
+def import_tensor(server: Server, cond: torch.Tensor) -> dict:
+    if cond.dtype != torch.bfloat16 or cond.ndim != 2 or cond.shape[1] != 4096 or not 1 <= cond.shape[0] <= 4096:
+        raise ValueError("Expected a BF16 condition with shape [1..4096, 4096]")
+    if not torch.isfinite(cond).all().item():
+        raise ValueError("Condition contains nonfinite values")
+    raw = cond.contiguous().view(torch.uint8).numpy().tobytes()
+    region = scratch(server, len(raw))
+    try:
+        region.write(region.payload, raw)
+        return server.call(
+            "conditioning_import", {"shm": region.info["name"], "dtype": "bf16", "shape": list(cond.shape)}
+        )
+    finally:
+        region.map.close()
+
+
+def conditions(server: Server, args: argparse.Namespace) -> tuple[dict, dict]:
+    if args.conditioning_pair is not None:
+        pair = load_file(args.conditioning_pair, device="cpu")
+        if set(pair) != {"positive", "negative"}:
+            raise ValueError("Expected exactly positive and negative tensors")
+        return import_tensor(server, pair["positive"]), import_tensor(server, pair["negative"])
+    negative = args.negative or ""
+    if args.conditioning is not None:
+        neg = server.call("encode_text", {"prompts": [negative]})["conditionings"][0]
+        pos = import_tensor(server, load_file(args.conditioning)["conditioning"])
+        return pos, neg
+    pos, neg = server.call("encode_text", {"prompts": [args.engine_prompt, negative]})["conditionings"]
+    return pos, neg
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True)
@@ -95,8 +131,9 @@ def main() -> None:
     ap.add_argument("--vae", required=True)
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--conditioning")
+    src.add_argument("--conditioning-pair", help="Liquid positive and negative BF16 conditions in one .safetensors file")
     src.add_argument("--engine-prompt")
-    ap.add_argument("--negative", default="")
+    ap.add_argument("--negative")
     ap.add_argument("--width", type=int, default=1024)
     ap.add_argument("--height", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=20)
@@ -104,23 +141,14 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.conditioning_pair is not None and args.negative is not None:
+        ap.error("--conditioning-pair already supplies the negative condition")
 
     s = Server(args.server)
     try:
         s.call("load", {"model": args.bundle, "tier": "high", "dit_file": args.dit, "text_encoder_file": args.te, "vae_file": args.vae})
         s.call("session_open", {"max_rows": 2})
-        prompts = [args.negative] if args.conditioning else [args.engine_prompt, args.negative]
-        encoded = s.call("encode_text", {"prompts": prompts})["conditionings"]
-        if args.conditioning:
-            cond = load_file(args.conditioning)["conditioning"]
-            raw = cond.contiguous().view(__import__("torch").int16).numpy().tobytes()
-            tokens = cond.shape[0]
-            region = scratch(s, len(raw))
-            region.write(region.payload, raw)
-            positive = s.call("conditioning_import", {"shm": region.info["name"], "dtype": "bf16", "shape": [tokens, 4096]})
-            negative = encoded[0]
-        else:
-            positive, negative = encoded
+        positive, negative = conditions(s, args)
         w, h = args.width, args.height
         latent_bytes = 128 * (h // 16) * (w // 16) * 4
         noise = scratch(s, latent_bytes)

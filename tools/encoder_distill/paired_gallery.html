@@ -1,0 +1,49 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liquid · H@ROUND@ 图像配对复核</title>
+<style>
+:root{--ink:#172b32;--paper:#f6f5ef;--line:#cad4ce;--teal:#056957;--muted:#536962;--red:#983921}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.65 system-ui,"PingFang SC",sans-serif}main{max-width:1170px;padding:32px 5% 80px;margin:auto}header,footer,.nav,.caption{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header,footer{font:600 12px/1.4 ui-monospace,monospace;letter-spacing:.09em}header{border-bottom:1px solid var(--ink);padding-bottom:15px}footer{border-top:1px solid var(--line);padding-top:17px;margin-top:42px;color:var(--muted)}h1{font-size:clamp(30px,5vw,52px);letter-spacing:-.04em;line-height:1.23;margin:34px 0 15px}h2{font-size:24px;margin:34px 0 12px}p{margin:12px 0;max-width:58em}.sub{font-size:18px}.hint,small{font-size:14px;color:var(--muted)}.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:22px 0 30px}.metric{border-top:3px solid var(--teal);padding:12px 0}.metric strong{display:block;font-size:clamp(18px,3.3vw,31px);letter-spacing:-.04em;color:var(--teal);line-height:1.5}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:15px}th,td{padding:9px 12px;text-align:right;border-bottom:1px solid var(--line)}th{background:#e7ece6;font-weight:500;color:#38544c}td:first-child,th:first-child{text-align:left}tr.active{color:var(--teal);background:#e0efe5;font-weight:650}.nav{margin-top:16px;align-items:stretch}select,button{font:inherit;border:1px solid #839c91;color:inherit;padding:7px 14px;border-radius:6px;background:#fffcf7;cursor:pointer}select{flex:1;min-width:120px}button:hover,button:focus-visible{background:var(--teal);color:white}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.tile{margin:0}img{display:block;width:100%;aspect-ratio:1;object-fit:contain;cursor:zoom-in;border-radius:6px;background:white}.caption{font-size:15px;margin-top:6px}.success{color:var(--teal)}.fail{color:var(--red)}.prompt{margin:15px 0 20px;padding-left:16px;border-left:3px solid #b77a48}.prompt p{margin:4px 0}.prompt b{color:var(--muted);font-size:13px;margin-right:9px}dialog{max-width:95vw;border:0;padding:14px;background:var(--paper);border-radius:9px}dialog::backdrop{background:#001610aa}dialog img{width:min(84vw,75vh);cursor:zoom-out}summary{cursor:pointer;font-weight:bold;padding:13px 0}details{margin-top:20px;border-top:1px solid var(--line)}
+@media(max-width:720px){main{padding:20px 15px 48px}.grid,.grid.two{gap:13px;grid-template-columns:repeat(2,minmax(0,1fr))}.metrics{gap:9px}.metric small{font-size:12px}h2{font-size:21px}.caption{gap:3px}table{font-size:14px}td,th{padding:7px}select{flex-basis:100%;order:-1}.nav button{flex:1}small{font-size:13px}}
+</style></head><body><main>
+<header><span>MOSS IMAGE　 /　 LIQUID　 /　 H@ROUND@</span><span>KIRARIN　·　开发实验</span></header>
+<div id="intro"></div>
+<section><h2>同题看图</h2><div class="nav"><button id="prev">← 上一题</button><select id="choice" aria-label="选择提示和种子"></select><button id="next">下一题 →</button></div><div class="prompt" id="prompts"></div><div id="gallery" class="grid"></div>
+<p class="hint">数字依次是视觉模型分别数出的两类物品件数。四项检查按第一类数量、第二类数量、第一类颜色、第二类颜色排列。两种问法可能给出不同判断。点图可放大。预览经 WebP 压缩，证据包保留原图。</p></section>
+<div id="analysis"></div><footer><span>BASE　 ·　 A100 80 GB　 ·　 512 × 512　 ·　 20 STEPS</span><span>离线报告　 /　 H@ROUND@</span></footer></main>
+<dialog id="zoom"><img id="big" alt="大图"><div class="caption"><span id="desc"></span><button id="close">关闭</button></div></dialog>
+<script id="records" type="application/json">@DATA@</script>
+<script>
+const el=id=>document.getElementById(id), D=JSON.parse(el('records').textContent), h11=D.h===11, pages=D.pages
+const names={'Qwen':'Qwen 教师','H6-key':'H6 原版',number:'换数量位置',noun:'换名词位置',prefix:'换前缀',tail:'换后文','Qwen-rows':'Qwen · 指代','Qwen-named':'Qwen · 点名','Liquid-rows':'Liquid · 指代','Liquid-named':'Liquid · 点名',reference:'原路径',conv:'仅卷积',fla:'仅 FLA',both:'双开',zh:'中文',en:'英文',all:'合计',pair0:'风筝与茶壶',pair1:'香蕉与滑板车',pair2:'信封与纽扣',pair3:'胡萝卜与手提包'}
+const table=(data,fields,heads,active)=>'<div class="scroll"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+data.map(r=>'<tr class="'+(r[fields[0]]===active?'active':'')+'">'+fields.map(k=>'<td>'+(names[r[k]]??r[k])+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+const metrics=arr=>'<div class="metrics">'+arr.map(([t,v])=>'<div class="metric"><small>'+t+'</small><strong>'+v+'</strong></div>').join('')+'</div>'
+const hit=b=>Number(b)?'<span class="success">✓</span>':'<span class="fail">×</span>'
+const S=D.scores, columns=['arm','free','colour','strict','edit','ends'],heads=['条件','自由报数','两色','四项全对','独立加一','两端全对']
+if(h11){
+el('intro').innerHTML='<h1>第一步更像教师，<br>最后数对的图仍是 15 张</h1><p class="sub">试着把教师在两个名词位置的 Refiner 输出换进 Liquid。首步响应明显改善，但自由报数改对 5 张、改错 5 张。这次借用了教师信息，只用于诊断。</p>'+metrics([['首步单编辑得分','36.45 → 57.98%'],['两类数量同时正确','15 → 15 / 32'],['数量与颜色四项全对','9 → 12 / 32']])+table(S,['arm','edge','mixed',...columns.slice(1)],['条件','首步单编辑','首步交互',...heads.slice(1)],'noun')+'<p class="hint">固定种子 9511。同一批 8 组、32 张图和 32 条编辑边。首步得分等于 1 减总误差能量与教师差分能量的比值。负数表示比预测无变化更差。独立加一要求另一类数量不变，两端全对还要求两张图的实际计数都符合提示。</p>'
+el('analysis').innerHTML='<h2>从 H9、H10 回看干预</h2><p>在全部 64 道题上，H9-D 编辑成功 29 次，但两端全对只有 24 次。H10-joint 的首步交互得分从对照的 −1.21% 升至 7.49%，严格全对却从 17 降至 16。H10 把两处额外损失相加，不能独立归因。</p>'+table(D.history,columns,heads,'H6-key')+'<p class="hint">H9-A 和 H10-0 的基准图逐张一致。两轮各有 384 张图。H11 新增 128 张，本页只在 32 个相同条件上作六路对照。</p><h2>场景差异有多大</h2><p>把编辑对象、语言和另一类数量固定，再区分平均偏差与场景间的波动。H6 的首步单编辑误差中，79.49% 来自场景间差异。换名词后，这部分的绝对误差从 0.00237 降到 0.00152。物品、颜色和模板同时变化，无法锁定单一来源。</p><p>助手复核了隐藏分支和目标数量的 48 张图，有 17 张无法确定两类件数。其余 31 张中，助手与视觉模型在 19 张上给出了完全相同的数字，在 24 张上对是否同时正确判断一致。</p><h2>恢复历史实验</h2>'+table(D.kernels.map(k=>({...k,warm_s:(+k.warm_s).toFixed(3),first_s:(+k.first_s).toFixed(3),max_l2:(100*k.max_l2).toFixed(3)+'%',matches:k.matches+'/64'})),['mode','matches','first_s','warm_s','max_l2'],['可用扩展','旧哈希一致','首轮秒','热测中位秒','最大相对 L2'],'both')+'<p class="hint">同一 A100 上逐条编码 64 条教师文本。每种配置独立进程，热测三轮。双开节省约 10.6% 编码时间。用于旧实验的子进程独立隔离扩展，保留全部哈希检查。</p>'
+}else{
+const q=S.find(x=>x.arm==='Liquid-rows'),n=S.find(x=>x.arm==='Liquid-named'),p=D.pairs[0],decision=D.info.decision,rev=D.info.review
+el('intro').innerHTML='<h1>分成两排时，直接写物品名<br>能让多少张图全部达标？</h1><p class="sub">在四对新物品、两种语言和两个种子上比较指代与点名。主指标要求自由报数、两类颜色、行序和画面完整性同时通过。</p>'+metrics([['Liquid 主指标',q.placed+' → '+n.placed+' / 64'],['同题变化','改善 '+p.win+' · 退步 '+p.loss],['两端数量全对',q.ends+' → '+n.ends+' / 64']])+table(S,['arm','placed','order',...columns.slice(1)],['条件','主指标','行序',...heads.slice(1)],'Liquid-named')+'<p class="hint">每行 64 张图和 64 条编辑边。四项全对单独使用是非题检查数量与颜色，并要求画面完整。独立加一允许起点计数有误，两端全对要求两张图中两类数量都准确。</p>'
+el('analysis').innerHTML='<h2>按语言、种子及物品对复查</h2>'+table(D.pairs,['group','n','rows','named','win','loss','delta'],['Liquid','图对','指代','点名','改善','退步','净增'],'all')+'<p>按预设规则，'+(decision.keep_optional?'保留点名作为明确要求分排时的可选写法。':'本轮点名未通过保留条件，默认格式保持原样。')+'四个物品对的双侧符号翻转检验 p = '+decision.Liquid.p_two_sided+'。只有四组，无法对一般提示下结论。改写也改变了长度和名称重复次数。</p><p class="hint">助手遮蔽分支复核 32 张图，能读清两种数量的有 '+rev.clear+' 张，其中 '+rev.same_counts+' 张与视觉模型读数完全相同。行序判断一致 '+rev.agree_order+' / '+rev.known_order+'。仅用于复核。</p><h2>Mac 部署样例</h2><p>H6 发布版配合本地 SFT 8bit 生成器，16 图采样与解码中位 '+D.mac_s+' 秒。种子 13711。下列 8 对仅供查看，未并入 Base 成绩。</p><div id="mac" class="grid two"></div>'
+}
+function tile(root,title,photo,text=''){
+ const fig=document.createElement('figure'),img=document.createElement('img'),cap=document.createElement('figcaption')
+ fig.className='tile';cap.className='caption';img.src='data:image/webp;base64,'+photo;img.alt=title;img.tabIndex=0;img.setAttribute('role','button')
+ img.onclick=()=>{el('big').src=img.src;el('desc').textContent=title;el('zoom').showModal()}
+ img.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();img.click()}}
+ cap.innerHTML='<b>'+title+'</b>'+text;fig.append(img,cap);root.append(fig)
+}
+if(!h11){el('gallery').classList.add('two');for(const [id,obj] of Object.entries(D.mac)){const q=pages.find(r=>r.id===id);for(const [form,img] of Object.entries(obj))tile(el('mac'),q.title+' · '+(form==='named'?'点名':'指代'),img)}}
+const choice=el('choice')
+pages.forEach((q,i)=>choice.add(new Option((i+1)+' / '+pages.length+'　'+q.title+'　·　'+q.seed,i)))
+function show(i){
+ i=(i+pages.length)%pages.length;choice.value=String(i);const q=pages[i];el('gallery').replaceChildren();el('prompts').replaceChildren()
+ q.prompts.forEach((text,i)=>{let p=document.createElement('p'),label=document.createElement('b');label.textContent=h11?'提示':i===0?'指代':'点名';p.append(label,document.createTextNode(text));el('prompts').append(p)})
+ for(const r of q.cards){let result='<small>报数 '+[r.observed_a,r.observed_b].map(x=>x==='-1'?'?':x).join(' / ')+' '+hit(r.free)+'　四项 '+r.flags.split('').map(hit).join('')+(h11?'':'　行序 '+hit(r.order))+'</small>';tile(el('gallery'),names[r.arm],r.photo,result)}
+}
+choice.onchange=()=>show(+choice.value);el('prev').onclick=()=>show(+choice.value-1);el('next').onclick=()=>show(+choice.value+1)
+document.addEventListener('keydown',e=>{if(el('zoom').open||e.target===choice)return;if(e.key==='ArrowRight')el('next').click();if(e.key==='ArrowLeft')el('prev').click()})
+el('close').onclick=el('big').onclick=()=>el('zoom').close();show(0)
+</script></body></html>

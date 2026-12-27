@@ -1,0 +1,1299 @@
+"""Qwen3.5-0.8B (L0-L19) + Looped Dual-Track COMB Encoder Architectures.
+
+Implements 5 controlled ablation arms on the exact MOSS teacher token grid (vocab=248,320):
+  - arm0_full24:        Full 24L Qwen3.5-0.8B text-only + projection readout (vanilla baseline)
+  - arm1_bidir4:        Pruned L0-L19 + 4 untied Bidirectional QK-Norm Transformer blocks
+  - arm2_loop_bidir:    Pruned L0-L19 + 1 weight-shared Looped Bidirectional block (anchor re-injection)
+  - arm3_loop_comb:     Pruned L0-L19 + 1 weight-shared Looped Dual-Track COMB block
+                        (Salience-Gated Slot Read + Non-Commutative Gated-Bilinear Slot Operators
+                         + Gated Slot->Token Write-Back + do(slot) causal intervention hook)
+  - arm4_loop_comb_seft: Same architecture as arm3_loop_comb, trained with SEFT-28 cross-scene
+                        contrast + zero-effect invariance + slot counterfactual supervision.
+
+Design invariants from SEFT & COMB research:
+  1. NO step-index embeddings in looped blocks -> true stationary Markov kernel enabling
+     test-time loop scaling T in {1, 2, 4, 6, 8}.
+  2. H_0 anchor re-injection + QK-RMSNorm + zero-init residual gates prevent loop drift/collapse.
+  3. NO hard discrete symbol classifier attached directly to the bottleneck (SEFT-14/24 warning);
+     convergence/halting diagnostics are detached (COMB Stage 4).
+  4. Exact 1-to-1 token alignment with MOSS Qwen3.5-9B tokenizer (zero resampling, zero static lex table).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+QWEN08_REPO = "Qwen/Qwen3.5-0.8B"
+QWEN08_REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+
+VALID_ARMS = (
+    "arm0_full24",
+    "arm1_bidir4",
+    "arm2_loop_bidir",
+    "arm3_loop_comb",
+    "arm4_loop_comb_seft",
+    # v2 Keep-24L parameter-matched arms (~30.5M added on top of intact L0-L23)
+    "v2_keep24_base",
+    "v2_keep24_bidir2",
+    "v2_keep24_comb_v2",
+)
+
+# MOSS chat template token IDs (identical in Qwen3.5-0.8B and MOSS-Image 9B)
+MOSS_PREFIX_STR = "<|im_start|>user\n"
+MOSS_SUFFIX_STR = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+MOSS_PREFIX_IDS = (248045, 846, 198)
+MOSS_SUFFIX_IDS = (248046, 198, 248045, 74455, 198, 248068, 198)
+
+
+def moss_format_prompt(prompt: str) -> str:
+    text = prompt.strip()
+    if text.startswith("<tool_response>") and text.endswith("</tool_response>"):
+        raise ValueError("MOSS rejects a tool response as the only user prompt")
+    return MOSS_PREFIX_STR + text + MOSS_SUFFIX_STR
+
+
+def build_role_ids(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
+    """Assign exact template role IDs:
+    0 = body tokens, 1..3 = 3 prefix tokens, 4..10 = 7 chat suffix tokens, 0 on pad.
+    """
+    device = lengths.device
+    bsz = lengths.shape[0]
+    roles = torch.zeros(bsz, max_len, dtype=torch.long, device=device)
+    for b in range(bsz):
+        n = int(lengths[b].item())
+        if n < 10:
+            raise ValueError(f"MOSS prompt must have >= 10 tokens (3 prefix + 7 suffix), got {n}")
+        roles[b, 0] = 1
+        roles[b, 1] = 2
+        roles[b, 2] = 3
+        roles[b, n - 7 : n] = torch.arange(4, 11, device=device)
+    return roles
+
+
+@dataclass(frozen=True)
+class EncoderConfig:
+    arm: str = "arm3_loop_comb"
+    dim: int = 1024
+    out_dim: int = 4096
+    heads: int = 8
+    mlp_dim: int = 3584
+    readout_hidden: int = 2048
+    keep_layers: int = 20  # 24 for full24 / v2_keep24_*, 20 for v1 pruned arms
+    bidir_depth: int = 4   # 4 for arm1_bidir4, 2 for v2_keep24_bidir2
+    num_slots: int = 12    # K active working-memory COMB slots (+1 Sink slot in COMB-v2)
+    num_ops: int = 4       # M_op asymmetric gated-bilinear operators
+    op_hidden: int = 512   # 512 for v1, 384 for param-matched COMB-v2
+    slot_mlp_dim: int = 2048  # 2048 for v1, 1536 for param-matched COMB-v2
+    local_mlp_dim: int = 2560  # local token FFN in COMB-v2 (parameter-matched ~30.6M total)
+    conv_kernel: int = 5   # local depthwise conv receptive field in COMB-v2
+    default_loops: int = 4
+    dropout: float = 0.0
+    backbone_mode: str = "lora"  # 'lora' | 'partial' | 'frozen' | 'full'
+    lora_rank: int = 32
+    lora_alpha: float = 64.0
+    lora_from_layer: int = 0
+    unfreeze_from_layer: int = 16  # used when backbone_mode == 'partial'
+
+    def validate(self) -> None:
+        if self.arm not in VALID_ARMS:
+            raise ValueError(f"Unknown arm: {self.arm}")
+        if self.dim % (2 * self.heads) != 0:
+            raise ValueError("dim must be divisible by 2 * heads")
+        if self.arm in ("arm0_full24", "v2_keep24_base", "v2_keep24_bidir2", "v2_keep24_comb_v2") and self.keep_layers != 24:
+            raise ValueError(f"{self.arm} requires keep_layers=24")
+        if self.backbone_mode not in ("lora", "partial", "frozen", "full"):
+            raise ValueError(f"Unknown backbone_mode: {self.backbone_mode}")
+
+    @property
+    def is_looped(self) -> bool:
+        return self.arm in ("arm2_loop_bidir", "arm3_loop_comb", "arm4_loop_comb_seft", "v2_keep24_comb_v2")
+
+    @property
+    def has_comb(self) -> bool:
+        return self.arm in ("arm3_loop_comb", "arm4_loop_comb_seft", "v2_keep24_comb_v2")
+
+    @property
+    def is_comb_v2(self) -> bool:
+        return self.arm == "v2_keep24_comb_v2"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def default_config_for_arm(arm: str, **overrides: Any) -> EncoderConfig:
+    base: dict[str, Any] = {"arm": arm}
+    if arm in ("arm0_full24", "v2_keep24_base", "v2_keep24_bidir2", "v2_keep24_comb_v2"):
+        base["keep_layers"] = 24
+    else:
+        base["keep_layers"] = 20
+    if arm == "v2_keep24_bidir2":
+        base["bidir_depth"] = 2
+    elif arm == "v2_keep24_comb_v2":
+        # Parameter-matched (~30.6M) against v2_keep24_bidir2 (~30.4M) at dim=1024
+        base["op_hidden"] = 384
+        base["slot_mlp_dim"] = 1536
+        base["local_mlp_dim"] = 2560
+    base.update(overrides)
+    cfg = EncoderConfig(**base)
+    cfg.validate()
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Zero-Dependency LoRA Wrapper (mergeable for zero-overhead export)
+# ---------------------------------------------------------------------------
+
+
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, rank: int = 32, alpha: float = 64.0):
+        super().__init__()
+        self.base = base
+        self.rank = rank
+        self.scaling = alpha / rank
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        dev = base.weight.device
+        self.lora_a = nn.Parameter(torch.empty(rank, base.in_features, device=dev, dtype=torch.float32))
+        self.lora_b = nn.Parameter(torch.zeros(base.out_features, rank, device=dev, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        delta = F.linear(F.linear(x.float(), self.lora_a), self.lora_b) * self.scaling
+        return out + delta.to(out.dtype)
+
+    @torch.no_grad()
+    def merged_linear(self) -> nn.Linear:
+        w = self.base.weight.float() + (self.lora_b @ self.lora_a) * self.scaling
+        merged = nn.Linear(
+            self.base.in_features,
+            self.base.out_features,
+            bias=self.base.bias is not None,
+            device=self.base.weight.device,
+            dtype=self.base.weight.dtype,
+        )
+        merged.weight.copy_(w.to(self.base.weight.dtype))
+        if self.base.bias is not None:
+            merged.bias.copy_(self.base.bias)
+        return merged
+
+
+LORA_TARGET_NAMES = frozenset(
+    {
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "in_proj_qkv",
+        "in_proj_z",
+        "out_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    }
+)
+
+
+def apply_backbone_adaptation(backbone: nn.Module, cfg: EncoderConfig) -> dict[str, int]:
+    """Configure freeze / LoRA / partial unfreeze on Qwen3.5-0.8B text backbone."""
+    for p in backbone.parameters():
+        p.requires_grad_(False)
+
+    layers = getattr(backbone, "layers", None)
+    if layers is None:
+        raise AttributeError("Backbone must expose `.layers` ModuleList")
+
+    wrapped = 0
+    if cfg.backbone_mode == "full":
+        for name, p in backbone.named_parameters():
+            if not name.startswith("embed_tokens"):
+                p.requires_grad_(True)
+    elif cfg.backbone_mode == "partial":
+        for idx in range(cfg.unfreeze_from_layer, len(layers)):
+            for p in layers[idx].parameters():
+                p.requires_grad_(True)
+        if hasattr(backbone, "norm"):
+            for p in backbone.norm.parameters():
+                p.requires_grad_(True)
+    elif cfg.backbone_mode == "lora":
+        for idx in range(cfg.lora_from_layer, len(layers)):
+            layer = layers[idx]
+            for parent_name, parent_mod in list(layer.named_modules()):
+                for child_name, child in list(parent_mod.named_children()):
+                    if child_name in LORA_TARGET_NAMES and isinstance(child, nn.Linear):
+                        setattr(parent_mod, child_name, LoRALinear(child, cfg.lora_rank, cfg.lora_alpha))
+                        wrapped += 1
+        if hasattr(backbone, "norm"):
+            for p in backbone.norm.parameters():
+                p.requires_grad_(True)
+    elif cfg.backbone_mode == "frozen":
+        pass
+
+    trainable = sum(p.numel() for p in backbone.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in backbone.parameters())
+    return {"backbone_total": total, "backbone_trainable": trainable, "lora_modules": wrapped}
+
+
+# ---------------------------------------------------------------------------
+# Building Blocks: RMSNorm, 1D RoPE, SwiGLU, Bidir Block, Looped Dual-Track COMB
+# ---------------------------------------------------------------------------
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
+        return (y * self.weight.float()).to(x.dtype)
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden: int, dropout: float = 0.0):
+        super().__init__()
+        self.gate_up = nn.Linear(dim, 2 * hidden, bias=False)
+        self.down = nn.Linear(hidden, dim, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        g, u = self.gate_up(x).chunk(2, dim=-1)
+        return self.drop(self.down(F.silu(g) * u))
+
+
+def compute_1d_rope(seq_len: int, head_dim: int, device: torch.device, base: float = 10000.0):
+    half = head_dim // 2
+    inv_freq = base ** (-torch.arange(half, device=device, dtype=torch.float32) / half)
+    pos = torch.arange(seq_len, device=device, dtype=torch.float32)
+    freqs = pos[:, None] * inv_freq[None, :]  # [S, half]
+    freqs = torch.cat([freqs, freqs], dim=-1)  # [S, head_dim]
+    return freqs.sin()[None, None, :, :], freqs.cos()[None, None, :, :]
+
+
+def apply_1d_rope(x: torch.Tensor, sin: torch.Tensor, cos: torch.Tensor) -> torch.Tensor:
+    # x: [B, H, S, D]
+    a, b = x.chunk(2, dim=-1)
+    rot = torch.cat([-b, a], dim=-1)
+    return (x.float() * cos + rot.float() * sin).to(x.dtype)
+
+
+class BidirTransformerBlock(nn.Module):
+    """Pre-Norm Bidirectional Self-Attention with QK-RMSNorm, 1D RoPE, and SwiGLU FFN."""
+
+    def __init__(self, dim: int, heads: int, mlp_dim: int, dropout: float = 0.0):
+        super().__init__()
+        self.dim = dim
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.norm1 = RMSNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.o_proj = nn.Linear(dim, dim, bias=False)
+        self.norm2 = RMSNorm(dim)
+        self.ffn = SwiGLU(dim, mlp_dim, dropout=dropout)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        sin: torch.Tensor,
+        cos: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, s, d = x.shape
+        q, k, v = (
+            self.qkv(self.norm1(x))
+            .view(b, s, 3, self.heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(0)
+        )
+        q = apply_1d_rope(self.q_norm(q), sin, cos)
+        k = apply_1d_rope(self.k_norm(k), sin, cos)
+        attn_mask = None if valid_mask is None else valid_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+        out = out.transpose(1, 2).reshape(b, s, d)
+        x = x + self.drop(self.o_proj(out))
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class LoopedBidirBlock(nn.Module):
+    """Arm 2: Weight-shared Looped Bidirectional Block with H_0 anchor re-injection (no step emb)."""
+
+    def __init__(self, cfg: EncoderConfig):
+        super().__init__()
+        self.anchor_weight = nn.Parameter(torch.full((cfg.dim,), 0.5))
+        self.block = BidirTransformerBlock(cfg.dim, cfg.heads, cfg.mlp_dim, cfg.dropout)
+        self.step_gate = nn.Parameter(torch.zeros(cfg.dim))
+
+    def forward_step(
+        self,
+        h_t: torch.Tensor,
+        h_0: torch.Tensor,
+        sin: torch.Tensor,
+        cos: torch.Tensor,
+        valid_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        inp = h_t + self.anchor_weight.to(h_t.dtype) * h_0
+        updated = self.block(inp, sin, cos, valid_mask)
+        delta = updated - inp
+        return h_t + torch.tanh(self.step_gate).to(h_t.dtype) * delta
+
+
+class NonCommutativeSlotOperatorBank(nn.Module):
+    """COMB Non-Commutative Gated-Bilinear Slot Operator Bank.
+
+    For each slot k in {0..K-1}:
+      1. Softly routes TWO distinct ordered slot arguments (u_a, u_b) via separate Q_a, Q_b heads
+         so swapping A and B strictly changes (u_a, u_b).
+      2. Applies M_op asymmetric gated-bilinear operators:
+            T_m(u_a, u_b) = W_{m,out}( SiLU(W_{m,a} u_a) * (W_{m,b} u_b) + W_{m,diff}(u_a - u_b) )
+      3. Routes across the M_op operators via soft softmax router g_m(m_k, u_a, u_b).
+    """
+
+    def __init__(self, dim: int, num_ops: int = 4, op_hidden: int = 512):
+        super().__init__()
+        self.dim = dim
+        self.num_ops = num_ops
+        self.op_hidden = op_hidden
+        self.norm = RMSNorm(dim)
+        # Ordered dual-argument soft routing (non-commutative: Q_a != Q_b)
+        self.q_a = nn.Linear(dim, dim, bias=False)
+        self.q_b = nn.Linear(dim, dim, bias=False)
+        self.k_slot = nn.Linear(dim, dim, bias=False)
+        self.q_a_norm = RMSNorm(dim)
+        self.q_b_norm = RMSNorm(dim)
+        self.k_norm = RMSNorm(dim)
+
+        # Parallel M_op asymmetric operator weights
+        self.w_a = nn.Linear(dim, num_ops * op_hidden, bias=False)
+        self.w_b = nn.Linear(dim, num_ops * op_hidden, bias=False)
+        self.w_diff = nn.Linear(dim, num_ops * op_hidden, bias=False)
+        # Per-operator output projection: [M_op, op_hidden, dim]
+        self.w_out = nn.Parameter(torch.empty(num_ops, op_hidden, dim))
+        nn.init.normal_(self.w_out, std=1.0 / math.sqrt(op_hidden))
+
+        # Soft operator router over [m_k, u_a, u_b]
+        self.router = nn.Linear(3 * dim, num_ops, bias=True)
+        nn.init.zeros_(self.router.bias)
+
+    def forward(self, slots: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        # slots: [B, K, D]
+        b, k, d = slots.shape
+        x = self.norm(slots)
+        ks = self.k_norm(self.k_slot(x))  # [B, K, D]
+        qa = self.q_a_norm(self.q_a(x))   # [B, K, D]
+        qb = self.q_b_norm(self.q_b(x))   # [B, K, D]
+
+        scale = 1.0 / math.sqrt(d)
+        pa = torch.softmax(torch.bmm(qa.float(), ks.float().transpose(1, 2)) * scale, dim=-1).to(x.dtype)
+        pb = torch.softmax(torch.bmm(qb.float(), ks.float().transpose(1, 2)) * scale, dim=-1).to(x.dtype)
+        u_a = torch.bmm(pa, x)  # [B, K, D]
+        u_b = torch.bmm(pb, x)  # [B, K, D]
+
+        # Asymmetric bilinear + difference composition for all M_op operators in parallel
+        ha = self.w_a(u_a).view(b, k, self.num_ops, self.op_hidden)
+        hb = self.w_b(u_b).view(b, k, self.num_ops, self.op_hidden)
+        hd = self.w_diff(u_a - u_b).view(b, k, self.num_ops, self.op_hidden)
+        mid = F.silu(ha) * hb + hd  # [B, K, M_op, H]
+        # Project each operator back to D: einsum 'bkmh,mhd->bkmd'
+        op_out = torch.einsum("bkmh,mhd->bkmd", mid.float(), self.w_out.float()).to(x.dtype)
+
+        router_logits = self.router(torch.cat([x, u_a, u_b], dim=-1)).float()
+        op_weights = torch.softmax(router_logits, dim=-1)  # [B, K, M_op]
+        delta = (op_out.float() * op_weights.unsqueeze(-1)).sum(dim=2).to(x.dtype)  # [B, K, D]
+        return delta, {"p_a": pa.detach(), "p_b": pb.detach(), "op_weights": op_weights.detach()}
+
+
+class CrossAttention(nn.Module):
+    """Multi-head Cross-Attention with QK-RMSNorm."""
+
+    def __init__(self, dim: int, heads: int, dropout: float = 0.0):
+        super().__init__()
+        self.dim = dim
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.norm_q = RMSNorm(dim)
+        self.norm_kv = RMSNorm(dim)
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(dim, dim, bias=False)
+        self.v_proj = nn.Linear(dim, dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.o_proj = nn.Linear(dim, dim, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        kv: torch.Tensor,
+        kv_mask: torch.Tensor | None = None,
+        kv_salience: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, nq, d = query.shape
+        nkv = kv.shape[1]
+        q = self.q_proj(self.norm_q(query)).view(b, nq, self.heads, self.head_dim).transpose(1, 2)
+        kv_n = self.norm_kv(kv)
+        k = self.k_proj(kv_n).view(b, nkv, self.heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv_n).view(b, nkv, self.heads, self.head_dim).transpose(1, 2)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        if kv_salience is not None:
+            # Salience gate gamma in [0, 1] softly gates both keys and values (COMB Salience-Gated Read)
+            g = kv_salience[:, None, :, None].to(k.dtype)
+            k = k * g
+            v = v * g
+        attn_mask = None if kv_mask is None else kv_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+        out = out.transpose(1, 2).reshape(b, nq, d)
+        return self.drop(self.o_proj(out))
+
+
+class LoopedDualTrackCombBlock(nn.Module):
+    """Arm 3 & 4: Stationary Weight-Shared Looped Dual-Track COMB Block.
+
+    Main Track: Token Residual Stream H_t [B, S, D] (anchored to H_0 at every step).
+    Aux Track:  Continuous COMB Working-Memory Slots M_t [B, K, D].
+    Zero step-index embeddings -> generalizes to unseen test-time depths T in {1..8}.
+    """
+
+    def __init__(self, cfg: EncoderConfig):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.dim
+        self.slot_init = nn.Parameter(torch.randn(1, cfg.num_slots, d) * 0.02)
+        self.anchor_weight = nn.Parameter(torch.full((d,), 0.5))
+
+        # 1. Token bidirectional context step
+        self.token_block = BidirTransformerBlock(d, cfg.heads, cfg.mlp_dim, cfg.dropout)
+        self.token_step_gate = nn.Parameter(torch.full((d,), 0.25))
+
+        # 2. COMB Salience-Gated Token -> Slot Read
+        self.salience_norm = RMSNorm(d)
+        self.salience_head = nn.Linear(d, 1, bias=True)
+        nn.init.zeros_(self.salience_head.weight)
+        nn.init.constant_(self.salience_head.bias, 1.0)  # start near sigmoid(1.0)=0.73 so signal flows
+        self.slot_read = CrossAttention(d, cfg.heads, cfg.dropout)
+        self.read_gate = nn.Parameter(torch.full((d,), 0.25))
+
+        # 3. COMB Non-Commutative Gated-Bilinear Slot Operator Bank + Slot FFN
+        self.slot_ops = NonCommutativeSlotOperatorBank(d, cfg.num_ops, cfg.op_hidden)
+        self.op_gate = nn.Parameter(torch.zeros(d))  # zero-init for smooth stationary residual growth
+        self.slot_norm = RMSNorm(d)
+        self.slot_ffn = SwiGLU(d, cfg.slot_mlp_dim, cfg.dropout)
+
+        # 4. Slot -> Token Gated Write-Back (zero-init residual gate)
+        self.token_writeback = CrossAttention(d, cfg.heads, cfg.dropout)
+        self.writeback_gate = nn.Parameter(torch.zeros(d))
+
+    def initial_slots(self, batch_size: int, dtype: torch.dtype) -> torch.Tensor:
+        return self.slot_init.expand(batch_size, -1, -1).to(dtype).clone()
+
+    def forward_step(
+        self,
+        step_idx: int,
+        h_t: torch.Tensor,
+        h_0: torch.Tensor,
+        m_t: torch.Tensor,
+        sin: torch.Tensor,
+        cos: torch.Tensor,
+        valid_mask: torch.Tensor | None,
+        intervene_slots: Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        # 1. Anchor-reinjected bidirectional token update
+        inp = h_t + self.anchor_weight.to(h_t.dtype) * h_0
+        h_upd = self.token_block(inp, sin, cos, valid_mask)
+        h_mid = h_t + torch.tanh(self.token_step_gate).to(h_t.dtype) * (h_upd - inp)
+
+        # 2. Salience-Gated Token -> Slot Read
+        gamma = torch.sigmoid(self.salience_head(self.salience_norm(h_mid)).squeeze(-1).float())
+        if valid_mask is not None:
+            gamma = gamma * valid_mask.float()
+        m_read = m_t + torch.tanh(self.read_gate).to(m_t.dtype) * self.slot_read(
+            m_t, h_mid, kv_mask=valid_mask, kv_salience=gamma
+        )
+
+        # 3. Non-Commutative Slot Operator Bank + Slot FFN
+        op_delta, op_diag = self.slot_ops(m_read)
+        m_next = m_read + torch.tanh(self.op_gate).to(m_read.dtype) * op_delta
+        m_next = m_next + self.slot_ffn(self.slot_norm(m_next))
+
+        # Optional COMB causal intervention hook: do(slot_k <- v)
+        if intervene_slots is not None:
+            m_next = intervene_slots(step_idx, m_next, gamma)
+
+        # 4. Slot -> Token Gated Write-Back (flows into both nouns AND the 7-token chat suffix)
+        wb = self.token_writeback(h_mid, m_next, kv_mask=None, kv_salience=None)
+        h_next = h_mid + torch.tanh(self.writeback_gate).to(h_mid.dtype) * wb
+
+        # Detached convergence diagnostic (zero bottleneck pollution)
+        with torch.no_grad():
+            diff_n = (h_next.float() - h_t.float()).norm(dim=-1)
+            base_n = h_t.float().norm(dim=-1).clamp_min(1e-6)
+            if valid_mask is not None:
+                rel_delta = (diff_n * valid_mask.float()).sum() / valid_mask.float().sum().clamp_min(1.0)
+                rel_delta = rel_delta / (
+                    (base_n * valid_mask.float()).sum() / valid_mask.float().sum().clamp_min(1.0)
+                ).clamp_min(1e-6)
+            else:
+                rel_delta = (diff_n / base_n).mean()
+
+        diag = {
+            "rel_delta": float(rel_delta.item()),
+            "salience_mean": float(
+                (gamma.sum() / valid_mask.float().sum().clamp_min(1.0)).item()
+                if valid_mask is not None
+                else gamma.mean().item()
+            ),
+            **op_diag,
+        }
+        return h_next, m_next, gamma, diag
+
+
+# ---------------------------------------------------------------------------
+# v2 Keep-24L Blocks: Zero-Init Residual Bidir & LocalxGlobal Sink-Slot COMB-v2
+# ---------------------------------------------------------------------------
+
+
+class ZeroInitResidualBidirBlock(nn.Module):
+    """Bidirectional QK-Norm Transformer block with zero-initialized residual gates.
+    Starts as an exact identity map on top of intact pretrained L0-L23!
+    """
+
+    def __init__(self, dim: int, heads: int, mlp_dim: int, dropout: float = 0.0):
+        super().__init__()
+        self.dim = dim
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.norm1 = RMSNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.o_proj = nn.Linear(dim, dim, bias=False)
+        self.attn_gate = nn.Parameter(torch.zeros(dim))
+        self.norm2 = RMSNorm(dim)
+        self.ffn = SwiGLU(dim, mlp_dim, dropout=dropout)
+        self.ffn_gate = nn.Parameter(torch.zeros(dim))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        sin: torch.Tensor,
+        cos: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, s, d = x.shape
+        q, k, v = (
+            self.qkv(self.norm1(x))
+            .view(b, s, 3, self.heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(0)
+        )
+        q = apply_1d_rope(self.q_norm(q), sin, cos)
+        k = apply_1d_rope(self.k_norm(k), sin, cos)
+        attn_mask = None if valid_mask is None else valid_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+        out = out.transpose(1, 2).reshape(b, s, d)
+        x = x + torch.tanh(self.attn_gate).to(x.dtype) * self.drop(self.o_proj(out))
+        x = x + torch.tanh(self.ffn_gate).to(x.dtype) * self.ffn(self.norm2(x))
+        return x
+
+
+class CompetitiveSinkSlotRead(nn.Module):
+    """Slot-Attention competitive token->slot binding with a dedicated SINK slot.
+
+    Every valid token distributes unit mass across {K active slots + 1 SINK slot} via
+    softmax over the slot axis (dim=1):
+      - Background/filler tokens dump mass into the SINK slot (never enters operators or writeback).
+      - Entity/attribute/layout tokens compete into distinct active slots (zero L1 collapse!).
+      - Computes exact normalized sentence position centroids p_k in [0, 1] per active slot.
+    """
+
+    def __init__(self, dim: int, num_slots: int = 12):
+        super().__init__()
+        self.dim = dim
+        self.num_slots = num_slots
+        self.norm_s = RMSNorm(dim)
+        self.norm_t = RMSNorm(dim)
+        self.q_slot = nn.Linear(dim, dim, bias=False)
+        self.k_tok = nn.Linear(dim, dim, bias=False)
+        self.v_tok = nn.Linear(dim, dim, bias=False)
+        self.o_slot = nn.Linear(dim, dim, bias=False)
+        self.q_norm = RMSNorm(dim)
+        self.k_norm = RMSNorm(dim)
+        # Learnable logit scale (temperature) initialized to sqrt(dim) ~ 1.0 after RMSNorm
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(8.0)))
+
+    def forward(
+        self,
+        active_slots: torch.Tensor,
+        sink_slot: torch.Tensor,
+        tokens: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # active_slots: [B, K, D], sink_slot: [B, 1, D], tokens: [B, S, D], valid_mask: [B, S]
+        b, k, d = active_slots.shape
+        s = tokens.shape[1]
+        all_slots = torch.cat([active_slots, sink_slot], dim=1)  # [B, K+1, D]
+
+        q = self.q_norm(self.q_slot(self.norm_s(all_slots)))  # [B, K+1, D]
+        tn = self.norm_t(tokens)
+        kt = self.k_norm(self.k_tok(tn))  # [B, S, D]
+        vt = self.v_tok(tn)               # [B, S, D]
+
+        scale = self.logit_scale.exp().clamp(1.0, 32.0) / math.sqrt(d)
+        logits = torch.bmm(q.float(), kt.float().transpose(1, 2)) * scale  # [B, K+1, S]
+        # Competitive softmax ACROSS SLOTS (dim=1): every token sums to 1 over {Slot 0..K-1, SINK}
+        assign_all = torch.softmax(logits, dim=1) * valid_mask[:, None, :].float()  # [B, K+1, S]
+
+        active_assign = assign_all[:, :k, :]  # [B, K, S]
+        sink_assign = assign_all[:, k:, :]    # [B, 1, S]
+        sink_mass = sink_assign.sum() / valid_mask.float().sum().clamp_min(1.0)
+
+        # Weighted mean per active slot over tokens it claimed
+        denom = active_assign.sum(dim=-1, keepdim=True).clamp_min(1e-6)  # [B, K, 1]
+        read_weights = active_assign / denom  # [B, K, S]
+        slot_in = self.o_slot(torch.bmm(read_weights.to(vt.dtype), vt))  # [B, K, D]
+
+        # Exact normalized sentence position centroid p_k in [0, 1] for each active slot
+        lengths = valid_mask.float().sum(dim=1, keepdim=True).clamp_min(2.0)  # [B, 1]
+        pos = torch.arange(s, device=tokens.device, dtype=torch.float32)[None, :] / (lengths - 1.0)
+        pos = pos.clamp(0.0, 1.0) * valid_mask.float()  # [B, S]
+        centroids = (read_weights * pos[:, None, :]).sum(dim=-1)  # [B, K]
+        return slot_in, active_assign, centroids, sink_mass
+
+
+class PositionAwareNonCommutativeSlotBank(nn.Module):
+    """Non-Commutative Gated-Bilinear Slot Operator Bank with explicit relative sentence order.
+
+    Injects each slot's sentence centroid p_k into slot features AND injects pairwise relative
+    order (p_a - p_b) directly into the two distinct ordered pointer logits (Q_a, Q_b),
+    explicitly empowering discourse-order reasoning ("first group on top" vs "A on top").
+    """
+
+    def __init__(self, dim: int, num_ops: int = 4, op_hidden: int = 384, pos_bands: int = 16):
+        super().__init__()
+        self.dim = dim
+        self.num_ops = num_ops
+        self.op_hidden = op_hidden
+        self.pos_bands = pos_bands
+        self.register_buffer(
+            "pos_freq",
+            torch.exp(torch.linspace(0.0, math.log(16.0), pos_bands, dtype=torch.float32)) * math.pi,
+        )
+        self.pos_proj = nn.Linear(2 * pos_bands, dim, bias=False)
+        nn.init.normal_(self.pos_proj.weight, std=0.02)
+
+        self.norm = RMSNorm(dim)
+        self.q_a = nn.Linear(dim, dim, bias=False)
+        self.q_b = nn.Linear(dim, dim, bias=False)
+        self.k_slot = nn.Linear(dim, dim, bias=False)
+        self.q_a_norm = RMSNorm(dim)
+        self.q_b_norm = RMSNorm(dim)
+        self.k_norm = RMSNorm(dim)
+
+        # Asymmetric relative-order attention bias MLPs for pointer A vs pointer B
+        self.order_bias_a = nn.Sequential(nn.Linear(3, 16), nn.SiLU(), nn.Linear(16, 1))
+        self.order_bias_b = nn.Sequential(nn.Linear(3, 16), nn.SiLU(), nn.Linear(16, 1))
+        nn.init.zeros_(self.order_bias_a[-1].weight)
+        nn.init.zeros_(self.order_bias_a[-1].bias)
+        nn.init.zeros_(self.order_bias_b[-1].weight)
+        nn.init.zeros_(self.order_bias_b[-1].bias)
+
+        self.w_a = nn.Linear(dim, num_ops * op_hidden, bias=False)
+        self.w_b = nn.Linear(dim, num_ops * op_hidden, bias=False)
+        self.w_diff = nn.Linear(dim, num_ops * op_hidden, bias=False)
+        self.w_out = nn.Parameter(torch.empty(num_ops, op_hidden, dim))
+        nn.init.normal_(self.w_out, std=1.0 / math.sqrt(op_hidden))
+
+        self.router = nn.Linear(3 * dim, num_ops, bias=True)
+        nn.init.zeros_(self.router.bias)
+
+    def forward(
+        self, slots: torch.Tensor, centroids: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        # slots: [B, K, D], centroids: [B, K] in [0, 1]
+        b, k, d = slots.shape
+        phase = centroids.float().unsqueeze(-1) * self.pos_freq[None, None, :]  # [B, K, B_p]
+        p_emb = self.pos_proj(torch.cat([phase.sin(), phase.cos()], dim=-1).to(slots.dtype))
+        x = self.norm(slots) + p_emb
+
+        ks = self.k_norm(self.k_slot(x))
+        qa = self.q_a_norm(self.q_a(x))
+        qb = self.q_b_norm(self.q_b(x))
+
+        # Pairwise relative sentence order delta_p[i, j] = p_i - p_j in [-1, 1]
+        dp = centroids.float()[:, :, None] - centroids.float()[:, None, :]  # [B, K, K]
+        ord_feat = torch.stack([dp, dp.abs(), torch.tanh(4.0 * dp)], dim=-1).to(slots.dtype)
+        ba = self.order_bias_a(ord_feat).squeeze(-1).float()  # [B, K, K]
+        bb = self.order_bias_b(ord_feat).squeeze(-1).float()  # [B, K, K]
+
+        scale = 1.0 / math.sqrt(d)
+        pa = torch.softmax(torch.bmm(qa.float(), ks.float().transpose(1, 2)) * scale + ba, dim=-1).to(x.dtype)
+        pb = torch.softmax(torch.bmm(qb.float(), ks.float().transpose(1, 2)) * scale + bb, dim=-1).to(x.dtype)
+        u_a = torch.bmm(pa, x)
+        u_b = torch.bmm(pb, x)
+
+        ha = self.w_a(u_a).view(b, k, self.num_ops, self.op_hidden)
+        hb = self.w_b(u_b).view(b, k, self.num_ops, self.op_hidden)
+        hd = self.w_diff(u_a - u_b).view(b, k, self.num_ops, self.op_hidden)
+        mid = F.silu(ha) * hb + hd
+        op_out = torch.einsum("bkmh,mhd->bkmd", mid.float(), self.w_out.float()).to(x.dtype)
+
+        op_weights = torch.softmax(self.router(torch.cat([x, u_a, u_b], dim=-1)).float(), dim=-1)
+        delta = (op_out.float() * op_weights.unsqueeze(-1)).sum(dim=2).to(x.dtype)
+        return delta, {"op_weights": op_weights.detach()}
+
+
+class OwnershipGuidedWriteBack(nn.Module):
+    """Multi-head QK-Norm Cross-Attention writing active COMB slots back to tokens.
+
+    - Body tokens (`role == 0`) receive an ownership logit bias `scale * log(A^T + 1e-4)` so
+      resolved slot bindings return sharply to the exact entity tokens claimed by each slot.
+    - Template / 7-token chat suffix tokens (`role != 0`) receive zero ownership bias so they
+      freely aggregate across ALL K active slots (never SINK).
+    """
+
+    def __init__(self, dim: int, heads: int, dropout: float = 0.0):
+        super().__init__()
+        self.dim = dim
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.norm_q = RMSNorm(dim)
+        self.norm_kv = RMSNorm(dim)
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(dim, dim, bias=False)
+        self.v_proj = nn.Linear(dim, dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.o_proj = nn.Linear(dim, dim, bias=False)
+        self.ownership_scale = nn.Parameter(torch.tensor(0.5))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        slots: torch.Tensor,
+        active_assign: torch.Tensor,
+        role_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        # tokens: [B, S, D], slots: [B, K, D], active_assign: [B, K, S], role_ids: [B, S]
+        b, s, d = tokens.shape
+        k = slots.shape[1]
+        q = self.q_norm(self.q_proj(self.norm_q(tokens)).view(b, s, self.heads, self.head_dim).transpose(1, 2))
+        sn = self.norm_kv(slots)
+        ks = self.k_norm(self.k_proj(sn).view(b, k, self.heads, self.head_dim).transpose(1, 2))
+        vs = self.v_proj(sn).view(b, k, self.heads, self.head_dim).transpose(1, 2)
+
+        # Ownership bias on body tokens only: [B, 1, S, K]
+        is_body = (role_ids == 0).float()[:, :, None]  # [B, S, 1]
+        own_log = torch.log(active_assign.transpose(1, 2).float().clamp_min(1e-4))  # [B, S, K]
+        bias = (self.ownership_scale.float().clamp(-2.0, 4.0) * own_log * is_body)[:, None, :, :].to(q.dtype)
+
+        out = F.scaled_dot_product_attention(q, ks, vs, attn_mask=bias, is_causal=False)
+        out = out.transpose(1, 2).reshape(b, s, d)
+        return self.drop(self.o_proj(out))
+
+
+class StateContractionGate(nn.Module):
+    """Low-rank state-dependent contraction gate alpha_t = sigmoid(MLP([h, delta])) in (0, 1).
+    Initialized with bias = -1.5 (sigmoid ~ 0.18 > 0) so slot gradients flow from step 1
+    while smoothly damping updates at larger T to prevent fixed-point overshoot.
+    """
+
+    def __init__(self, dim: int, hidden: int = 64):
+        super().__init__()
+        self.norm = RMSNorm(2 * dim)
+        self.fc1 = nn.Linear(2 * dim, hidden, bias=True)
+        self.fc2 = nn.Linear(hidden, dim, bias=True)
+        nn.init.normal_(self.fc2.weight, std=0.01)
+        nn.init.constant_(self.fc2.bias, -1.5)
+
+    def forward(self, h: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        z = self.norm(torch.cat([h, delta], dim=-1))
+        return torch.sigmoid(self.fc2(F.silu(self.fc1(z))).float()).to(h.dtype)
+
+
+class LoopedCombV2Block(nn.Module):
+    """COMB-v2: Local-Token x Global Position-Aware Competitive Sink-Slot Looped Block (~30.6M).
+
+    Fixes all 4 measured bottlenecks of v1 COMB:
+      1. Runs on top of INTACT L0-L23 (never amputates pretrained top layers).
+      2. ZERO global token self-attention bypass: Token track has ONLY local Conv1d(k=5) + SwiGLU,
+         forcing ALL long-range bidirectional / layout / binding / suffix routing through COMB slots!
+      3. Competitive Softmax-over-Slots + dedicated SINK slot (replaces naked L1 -> zero collapse).
+      4. Explicit sentence position centroids + pairwise relative order in non-commutative slot
+         operators + ownership-guided write-back + state-dependent contraction gate!
+    """
+
+    def __init__(self, cfg: EncoderConfig):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.dim
+        # K active slots + 1 dedicated SINK slot
+        self.slot_init = nn.Parameter(torch.randn(1, cfg.num_slots, d) * 0.05)
+        self.sink_init = nn.Parameter(torch.zeros(1, 1, d))
+        self.anchor_weight = nn.Parameter(torch.full((d,), 0.4))
+
+        # 1. Strictly LOCAL token track (k=5 depthwise conv + SwiGLU, NO global self-attention!)
+        self.local_norm1 = RMSNorm(d)
+        self.local_conv = nn.Conv1d(
+            d, d, kernel_size=cfg.conv_kernel, padding=cfg.conv_kernel // 2, groups=d, bias=True
+        )
+        nn.init.zeros_(self.local_conv.bias)
+        self.local_norm2 = RMSNorm(d)
+        self.local_ffn = SwiGLU(d, cfg.local_mlp_dim, cfg.dropout)
+        self.local_gate = nn.Parameter(torch.full((d,), 0.15))
+
+        # 2. Competitive Sink-Slot Read
+        self.slot_read = CompetitiveSinkSlotRead(d, cfg.num_slots)
+        self.read_gate = nn.Parameter(torch.full((d,), 0.25))
+
+        # 3. Position-Aware Non-Commutative Slot Operator Bank + Slot FFN
+        self.slot_ops = PositionAwareNonCommutativeSlotBank(d, cfg.num_ops, cfg.op_hidden)
+        self.op_gate = nn.Parameter(torch.full((d,), 0.20))
+        self.slot_norm = RMSNorm(d)
+        self.slot_ffn = SwiGLU(d, cfg.slot_mlp_dim, cfg.dropout)
+
+        # 4. Ownership-Guided Write-Back + State-Dependent Contraction Gate (non-zero init ~ 0.18!)
+        self.writeback = OwnershipGuidedWriteBack(d, cfg.heads, cfg.dropout)
+        self.contraction_gate = StateContractionGate(d, hidden=64)
+
+    def initial_slots(self, batch_size: int, dtype: torch.dtype) -> torch.Tensor:
+        return self.slot_init.expand(batch_size, -1, -1).to(dtype).clone()
+
+    def forward_step(
+        self,
+        step_idx: int,
+        h_t: torch.Tensor,
+        h_0: torch.Tensor,
+        m_t: torch.Tensor,
+        valid_mask: torch.Tensor,
+        role_ids: torch.Tensor,
+        intervene_slots: Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        # 1. Anchor-reinjected LOCAL token refinement (masked depthwise Conv1d k=5 + SwiGLU)
+        x_in = h_t + self.anchor_weight.to(h_t.dtype) * h_0
+        vm = valid_mask[:, :, None].to(x_in.dtype)
+        x_c = self.local_norm1(x_in) * vm
+        conv_out = self.local_conv(x_c.transpose(1, 2)).transpose(1, 2) * vm
+        ffn_out = self.local_ffn(self.local_norm2(x_in)) * vm
+        h_loc = h_t + torch.tanh(self.local_gate).to(h_t.dtype) * (conv_out + ffn_out)
+
+        # 2. Competitive Token -> {K active slots + 1 SINK} Binding
+        sink = self.sink_init.expand(h_t.shape[0], -1, -1).to(m_t.dtype)
+        slot_in, active_assign, centroids, sink_mass = self.slot_read(m_t, sink, h_loc, valid_mask)
+        m_read = m_t + torch.tanh(self.read_gate).to(m_t.dtype) * slot_in
+
+        # 3. Position-Aware Non-Commutative Slot Reasoning + Slot FFN
+        op_delta, op_diag = self.slot_ops(m_read, centroids)
+        m_next = m_read + torch.tanh(self.op_gate).to(m_read.dtype) * op_delta
+        m_next = m_next + self.slot_ffn(self.slot_norm(m_next))
+
+        # Optional COMB causal intervention hook: do(slot <- v)
+        if intervene_slots is not None:
+            m_next = intervene_slots(step_idx, m_next, active_assign)
+
+        # 4. Ownership-Guided Body Write-Back + Global Suffix Aggregation + Contraction Gate
+        wb_delta = self.writeback(h_loc, m_next, active_assign, role_ids)
+        alpha = self.contraction_gate(h_loc, wb_delta)
+        h_next = h_loc + alpha * wb_delta
+
+        # Slot cosine-orthogonality diversity penalty (encourages K slots to stay distinct)
+        m_unit = F.normalize(m_next.float(), dim=-1)
+        gram = torch.bmm(m_unit, m_unit.transpose(1, 2))  # [B, K, K]
+        k = m_next.shape[1]
+        off_diag = gram - torch.eye(k, device=gram.device)[None, :, :]
+        slot_div = off_diag.square().sum(dim=(1, 2)).mean() / max(k * (k - 1), 1)
+
+        # Differentiable fixed-point contraction norm ||h_next - h_t||^2 / ||h_t||^2
+        diff_sq = (h_next.float() - h_t.float()).square().mean(dim=-1)
+        base_sq = h_t.float().square().mean(dim=-1).clamp_min(1e-6)
+        fp_ratio = ((diff_sq / base_sq) * valid_mask.float()).sum() / valid_mask.float().sum().clamp_min(1.0)
+
+        with torch.no_grad():
+            rel_delta = float(fp_ratio.sqrt().item())
+            alpha_mean = float(
+                (alpha.float().mean(dim=-1) * valid_mask.float()).sum().item()
+                / valid_mask.float().sum().clamp_min(1.0).item()
+            )
+            active_frac = float(
+                active_assign.sum().item() / valid_mask.float().sum().clamp_min(1.0).item()
+            )
+        diag = {
+            "rel_delta": rel_delta,
+            "sink_mass": float(sink_mass.detach().item()),
+            "active_mass": active_frac,
+            "alpha_mean": alpha_mean,
+            "slot_div": float(slot_div.detach().item()),
+            **op_diag,
+        }
+        return h_next, m_next, slot_div, fp_ratio, diag
+
+
+class ProjectionReadout(nn.Module):
+    """Role-conditioned RMSNorm + SwiGLU projection from 1024 -> 4096 with teacher role priors."""
+
+    def __init__(self, dim: int, hidden: int, out_dim: int):
+        super().__init__()
+        self.register_buffer("role_mean", torch.zeros(11, out_dim))
+        self.register_buffer("role_scale", torch.ones(11, 1))
+        self.role_emb = nn.Embedding(11, dim)
+        nn.init.normal_(self.role_emb.weight, std=0.02)
+        self.norm = RMSNorm(dim)
+        self.gate_up = nn.Linear(dim, 2 * hidden, bias=False)
+        self.out = nn.Linear(hidden, out_dim, bias=True)
+        nn.init.normal_(self.out.weight, std=0.01)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, h: torch.Tensor, role_ids: torch.Tensor) -> torch.Tensor:
+        x = self.norm(h + self.role_emb(role_ids).to(h.dtype))
+        g, u = self.gate_up(x).chunk(2, dim=-1)
+        pred = self.out(F.silu(g) * u).float()
+        return self.role_mean[role_ids].float() + pred * self.role_scale[role_ids].float()
+
+    @torch.no_grad()
+    def fit_role_priors(self, teacher_states: torch.Tensor, role_ids: torch.Tensor, valid: torch.Tensor) -> None:
+        """Fit role means & RMS scales on training tokens ONLY."""
+        y = teacher_states.float()
+        r = role_ids
+        m = valid.bool()
+        flat_y = y[m]
+        flat_r = r[m]
+        mean = torch.zeros_like(self.role_mean, dtype=torch.float64)
+        scale = torch.ones_like(self.role_scale, dtype=torch.float64)
+        for rid in range(11):
+            sel = flat_r == rid
+            if sel.any():
+                sub = flat_y[sel].double()
+                mu = sub.mean(dim=0)
+                var = (sub - mu).square().mean().clamp_min(1e-4)
+                mean[rid] = mu
+                scale[rid, 0] = var.sqrt()
+        self.role_mean.copy_(mean.float())
+        self.role_scale.copy_(scale.float())
+
+
+# ---------------------------------------------------------------------------
+# Full Model Wrapper: Qwen3.5-0.8B Text Backbone + Selected Arm Head
+# ---------------------------------------------------------------------------
+
+
+def load_qwen08_text_backbone(
+    keep_layers: int = 20,
+    *,
+    device: str | torch.device = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+    local_files_only: bool = False,
+) -> nn.Module:
+    """Load ONLY the text language model from Qwen/Qwen3.5-0.8B (dropping vision & MTP towers)
+    and cleanly prune top layers above `keep_layers`.
+    """
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file
+    from transformers import AutoConfig, Qwen3_5TextModel
+
+    cfg_path = hf_hub_download(
+        QWEN08_REPO, "config.json", revision=QWEN08_REVISION, local_files_only=local_files_only
+    )
+    raw_cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    full_cfg = AutoConfig.from_pretrained(
+        QWEN08_REPO, revision=QWEN08_REVISION, local_files_only=local_files_only
+    )
+    text_cfg = full_cfg.text_config
+    assert text_cfg.hidden_size == 1024 and text_cfg.num_hidden_layers == 24
+    if not 1 <= keep_layers <= 24:
+        raise ValueError(f"keep_layers must be in [1, 24], got {keep_layers}")
+
+    # Trim config BEFORE instantiating to avoid allocating dropped layers!
+    text_cfg.num_hidden_layers = keep_layers
+    text_cfg.layer_types = list(raw_cfg["text_config"]["layer_types"][:keep_layers])
+    model = Qwen3_5TextModel(text_cfg)
+
+    # Load exact text weights directly from single safetensors file (skipping visual.* & mtp.*)
+    weight_file = hf_hub_download(
+        QWEN08_REPO,
+        "model.safetensors-00001-of-00001.safetensors",
+        revision=QWEN08_REVISION,
+        local_files_only=local_files_only,
+    )
+    raw_sd = load_file(weight_file, device="cpu")
+    prefix = "model.language_model."
+    text_sd: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if not k.startswith(prefix):
+            continue
+        sub = k[len(prefix) :]
+        if sub.startswith("layers."):
+            layer_idx = int(sub.split(".")[1])
+            if layer_idx >= keep_layers:
+                continue
+        # Preserve FP32 on GDN decay parameters (A_log, dt_bias) per Qwen3.5 config!
+        if sub.endswith((".A_log", ".dt_bias")):
+            text_sd[sub] = v.float()
+        else:
+            text_sd[sub] = v.to(dtype=dtype)
+    del raw_sd
+
+    model.to(dtype=dtype)
+    for name, p in model.named_parameters():
+        if name.endswith((".A_log", ".dt_bias")):
+            p.data = p.data.float()
+    missing, unexpected = model.load_state_dict(text_sd, strict=False)
+    real_missing = [k for k in missing if not k.endswith(".inv_freq")]
+    if real_missing or unexpected:
+        raise RuntimeError(
+            f"Qwen3.5-0.8B text load mismatch: missing={real_missing}, unexpected={unexpected}"
+        )
+    return model.to(device=device)
+
+
+class ToyBackbone(nn.Module):
+    """Tiny fast CPU backbone with identical interface for unit testing without HF downloads."""
+
+    def __init__(self, vocab_size: int = 248320, dim: int = 1024, num_layers: int = 2):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab_size, dim)
+        self.layers = nn.ModuleList(
+            [
+                nn.ModuleDict(
+                    {
+                        "self_attn": nn.ModuleDict(
+                            {
+                                "q_proj": nn.Linear(dim, dim, bias=False),
+                                "o_proj": nn.Linear(dim, dim, bias=False),
+                            }
+                        ),
+                        "mlp": nn.ModuleDict(
+                            {
+                                "gate_proj": nn.Linear(dim, dim, bias=False),
+                                "down_proj": nn.Linear(dim, dim, bias=False),
+                            }
+                        ),
+                    }
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.norm = RMSNorm(dim)
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, **kwargs):
+        x = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            x = x + 0.1 * layer["self_attn"]["o_proj"](F.silu(layer["self_attn"]["q_proj"](x)))
+            x = x + 0.1 * layer["mlp"]["down_proj"](F.silu(layer["mlp"]["gate_proj"](x)))
+        x = self.norm(x)
+        return type("Out", (), {"last_hidden_state": x})()
+
+
+class MossCombEncoder(nn.Module):
+    """Unified MOSS text encoder supporting all 5 controlled ablation arms."""
+
+    def __init__(self, cfg: EncoderConfig, backbone: nn.Module):
+        super().__init__()
+        cfg.validate()
+        self.cfg = cfg
+        self.backbone = backbone
+        self.adapt_stats = apply_backbone_adaptation(self.backbone, cfg)
+
+        if cfg.arm in ("arm0_full24", "v2_keep24_base"):
+            self.head_blocks = None
+        elif cfg.arm == "arm1_bidir4":
+            self.head_blocks = nn.ModuleList(
+                [
+                    BidirTransformerBlock(cfg.dim, cfg.heads, cfg.mlp_dim, cfg.dropout)
+                    for _ in range(cfg.bidir_depth)
+                ]
+            )
+        elif cfg.arm == "v2_keep24_bidir2":
+            self.head_blocks = nn.ModuleList(
+                [
+                    ZeroInitResidualBidirBlock(cfg.dim, cfg.heads, cfg.mlp_dim, cfg.dropout)
+                    for _ in range(cfg.bidir_depth)
+                ]
+            )
+        elif cfg.arm == "arm2_loop_bidir":
+            self.head_blocks = LoopedBidirBlock(cfg)
+        elif cfg.arm in ("arm3_loop_comb", "arm4_loop_comb_seft"):
+            self.head_blocks = LoopedDualTrackCombBlock(cfg)
+        elif cfg.arm == "v2_keep24_comb_v2":
+            self.head_blocks = LoopedCombV2Block(cfg)
+        else:
+            raise ValueError(cfg.arm)
+
+        self.readout = ProjectionReadout(cfg.dim, cfg.readout_hidden, cfg.out_dim)
+
+    def parameter_summary(self) -> dict[str, int]:
+        total = sum(p.numel() for p in self.parameters())
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        head = sum(p.numel() for p in self.readout.parameters())
+        if self.head_blocks is not None:
+            head += sum(p.numel() for p in self.head_blocks.parameters())
+        return {
+            "total_params": total,
+            "trainable_params": trainable,
+            "head_params": head,
+            **self.adapt_stats,
+        }
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        role_ids: torch.Tensor,
+        *,
+        num_loops: int | None = None,
+        return_all_steps: bool = False,
+        intervene_slots: Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> dict[str, Any]:
+        """Forward pass on exact MOSS token grid.
+
+        Returns dict with:
+          - 'pred': final [B, S, 4096] float32 conditioning tensor
+          - 'step_preds': list of [B, S, 4096] per loop step (when return_all_steps=True)
+          - 'salience': list of [B, S] salience gates per step (COMB arms only)
+          - 'slots': final [B, K, D] COMB working-memory slots (COMB arms only)
+          - 'diagnostics': per-step convergence & operator routing stats
+        """
+        valid = attention_mask.bool()
+        # Run Qwen3.5-0.8B text backbone (use_cache=False; long mask for transformers 5.x compatibility)
+        bb_out = self.backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask.long(),
+            use_cache=False,
+            return_dict=True,
+        )
+        h_0 = bb_out.last_hidden_state  # [B, S, 1024]
+        b, s, _ = h_0.shape
+        head_dim = self.cfg.dim // self.cfg.heads
+        sin, cos = compute_1d_rope(s, head_dim, h_0.device)
+
+        step_preds: list[torch.Tensor] = []
+        salience_list: list[torch.Tensor] = []
+        diagnostics: list[dict[str, Any]] = []
+        slots: torch.Tensor | None = None
+        slot_div_loss = h_0.new_zeros((), dtype=torch.float32)
+        fp_loss = h_0.new_zeros((), dtype=torch.float32)
+
+        if self.cfg.arm in ("arm0_full24", "v2_keep24_base"):
+            h = h_0
+            pred = self.readout(h, role_ids)
+            if return_all_steps:
+                step_preds.append(pred)
+        elif self.cfg.arm in ("arm1_bidir4", "v2_keep24_bidir2"):
+            h = h_0
+            for blk in self.head_blocks:
+                h = blk(h, sin, cos, valid)
+            pred = self.readout(h, role_ids)
+            if return_all_steps:
+                step_preds.append(pred)
+        elif self.cfg.arm == "arm2_loop_bidir":
+            t_steps = num_loops if num_loops is not None else self.cfg.default_loops
+            h = h_0
+            for step_idx in range(t_steps):
+                h_prev = h
+                h = self.head_blocks.forward_step(h, h_0, sin, cos, valid)
+                with torch.no_grad():
+                    rel_d = (
+                        (h.float() - h_prev.float()).norm(dim=-1).mean()
+                        / h_prev.float().norm(dim=-1).mean().clamp_min(1e-6)
+                    )
+                diagnostics.append({"step": step_idx + 1, "rel_delta": float(rel_d.item())})
+                if return_all_steps or step_idx == t_steps - 1:
+                    p_t = self.readout(h, role_ids)
+                    step_preds.append(p_t)
+            pred = step_preds[-1]
+        elif self.cfg.arm == "v2_keep24_comb_v2":
+            t_steps = num_loops if num_loops is not None else self.cfg.default_loops
+            h = h_0
+            slots = self.head_blocks.initial_slots(b, h.dtype)
+            div_terms: list[torch.Tensor] = []
+            last_fp = fp_loss
+            for step_idx in range(t_steps):
+                h, slots, s_div, fp_r, diag = self.head_blocks.forward_step(
+                    step_idx, h, h_0, slots, valid, role_ids, intervene_slots=intervene_slots
+                )
+                div_terms.append(s_div)
+                last_fp = fp_r
+                diagnostics.append({"step": step_idx + 1, **diag})
+                if return_all_steps or step_idx == t_steps - 1:
+                    p_t = self.readout(h, role_ids)
+                    step_preds.append(p_t)
+            pred = step_preds[-1]
+            slot_div_loss = sum(div_terms) / max(len(div_terms), 1)
+            fp_loss = last_fp
+        else:
+            # v1 arm3_loop_comb / arm4_loop_comb_seft
+            t_steps = num_loops if num_loops is not None else self.cfg.default_loops
+            h = h_0
+            slots = self.head_blocks.initial_slots(b, h.dtype)
+            for step_idx in range(t_steps):
+                h, slots, gamma, diag = self.head_blocks.forward_step(
+                    step_idx, h, h_0, slots, sin, cos, valid, intervene_slots=intervene_slots
+                )
+                salience_list.append(gamma)
+                diagnostics.append({"step": step_idx + 1, **diag})
+                if return_all_steps or step_idx == t_steps - 1:
+                    p_t = self.readout(h, role_ids)
+                    step_preds.append(p_t)
+            pred = step_preds[-1]
+
+        return {
+            "pred": pred,
+            "step_preds": step_preds,
+            "salience": salience_list,
+            "slots": slots,
+            "slot_div_loss": slot_div_loss,
+            "fp_loss": fp_loss,
+            "diagnostics": diagnostics,
+        }
+
+    def trainable_state_dict(self) -> dict[str, torch.Tensor]:
+        """Extract compact delta checkpoint (head + LoRA / unfrozen weights + buffers).
+        Strips `._orig_mod.` if submodules were wrapped by `torch.compile`.
+        """
+        keep = {}
+        trainable_names = {
+            k.replace("._orig_mod.", ".") for k, p in self.named_parameters() if p.requires_grad
+        }
+        for k, v in self.state_dict().items():
+            clean_k = k.replace("._orig_mod.", ".")
+            if (
+                clean_k in trainable_names
+                or clean_k.startswith(("head_blocks.", "readout."))
+                or "lora_" in clean_k
+            ):
+                keep[clean_k] = v.detach().cpu().contiguous()
+        return keep
+
+    def load_trainable_state_dict(self, sd: dict[str, torch.Tensor]) -> None:
+        # Handle loading clean checkpoints into either plain or torch.compile-wrapped submodules
+        # at any nesting depth (e.g. `head_blocks.0._orig_mod.*` or `head_blocks.slot_ops._orig_mod.*`).
+        cur_keys = set(self.state_dict().keys())
+        clean_to_cur = {k.replace("._orig_mod.", "."): k for k in cur_keys}
+        remapped: dict[str, torch.Tensor] = {}
+        for k, v in sd.items():
+            clean_k = k.replace("._orig_mod.", ".")
+            remapped[clean_to_cur.get(clean_k, clean_k)] = v
+        missing, unexpected = self.load_state_dict(remapped, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected keys in delta checkpoint: {unexpected[:10]}")
+        bad_missing = [
+            k
+            for k in missing
+            if k.replace("._orig_mod.", ".").startswith(("head_blocks.", "readout."))
+            or "lora_" in k
+        ]
+        if bad_missing:
+            raise RuntimeError(f"Missing required keys in delta checkpoint: {bad_missing[:10]}")
