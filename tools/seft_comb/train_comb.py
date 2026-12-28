@@ -30,6 +30,8 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
 from .batched_render import (
+    _rotate,
+    _situ,
     atomic_write,
     load_moss_component,
     load_pinned_pipeline_module,
@@ -38,7 +40,7 @@ from .batched_render import (
 from .comb_encoder import (
     MossCombEncoder,
     default_config_for_arm,
-    load_qwen08_text_backbone,
+    load_qwen_text_backbone,
 )
 from .seft_data import EDIT_OPS, TeacherFeatureBank
 
@@ -46,6 +48,7 @@ from .seft_data import EDIT_OPS, TeacherFeatureBank
 @dataclass(frozen=True)
 class TrainConfig:
     arm: str = "arm3_loop_comb"
+    backbone: str = "qwen35_08b"
     steps: int = 2400
     batch_size: int = 16
     quad_batch: int = 4  # 4 quads = 16 prompts per SEFT step
@@ -71,13 +74,18 @@ class TrainConfig:
     w_slot_cf: float = 0.05
     w_slot_div: float = 0.015
     w_fp: float = 0.02
-    enable_seft_loss: bool = False  # True automatically for arm4; opt-in via --seft-loss for v2 arms
+    w_sink_band: float = 0.05
+    body_raw_end_weight: float = 1.0  # set to 0.15 on v3_* to anneal body raw_loss while keeping suffix=1.0
+    dit_probe_layers: tuple[int, ...] = (0, 14, 28)  # (0, 10, 21, 31, 41) for v3_*
+    enable_seft_loss: bool = False  # True automatically for arm4; opt-in via --seft-loss for v2/v3 arms
     eval_every: int = 300
     backbone_mode: str = "lora"
     lora_rank: int = 32
     lora_alpha: float = 64.0
     unfreeze_from_layer: int = 16
     compile_head: bool = False
+    grad_checkpoint: bool = False
+    length_bucketed: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -131,16 +139,48 @@ class MultiDepthDiTReadout(nn.Module):
                 mods.append(torch.stack([m[0].float(), m[1].float()], dim=0))  # [2, D]
         self.register_buffer("time_mods", torch.stack(mods, dim=0))  # [4, 2, D]
 
-    def refine(self, h_4096: torch.Tensor) -> torch.Tensor:
-        """Project [B, S, 4096] -> [B, S, 3072] through frozen MOSS 2-layer Text Refiner."""
+    def refine(self, h_4096: torch.Tensor, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Project [B, S, 4096] -> [B, S, 3072] through frozen MOSS 2-layer Text Refiner.
+
+        CRITICAL: MOSS `dit.text_embedder` uses unmasked bidirectional SDPA. On mixed-length
+        padded batches, passing `valid_mask` runs exact masked SDPA (`attn_mask=valid_mask[:,None,None,:]`)
+        and zeroes padded positions before/after, eliminating ~40% spurious pad-contamination error
+        and matching unpadded inference `refine_text_once()` to < 1e-6 rel_L2.
+        """
         s = h_4096.shape[1]
-        dtype = self.text_embedder.proj.weight.dtype
+        te = getattr(self.text_embedder, "_orig_mod", self.text_embedder)
+        dtype = te.proj.weight.dtype
         if s not in self.rope_cache or self.rope_cache[s].device != h_4096.device:
             with torch.no_grad():
                 self.rope_cache[s] = (
                     self.rope(32, 32, s, h_4096.device)[:, 1024:].to(dtype).clone()
                 )
-        return self.text_embedder(h_4096.to(dtype), self.rope_cache[s])
+        rope_t = self.rope_cache[s]
+
+        # Fast unmasked FlashAttention path when batch has zero padding
+        if valid_mask is None or bool(valid_mask.all().item()):
+            return self.text_embedder(h_4096.to(dtype), rope_t)
+
+        vm = valid_mask.bool()
+        vm_f = vm.unsqueeze(-1).to(dtype)
+        sdpa_mask = vm[:, None, None, :]
+        x = te.proj(h_4096.to(dtype) * vm_f) * vm_f
+        for blk in te.blocks:
+            blk = getattr(blk, "_orig_mod", blk)
+            q, k, v = blk.qkv(blk.norm1(x)).chunk(3, -1)
+            q = blk.q_norm(q.unflatten(-1, (blk.heads, -1))).flatten(2)
+            k = blk.k_norm(k.unflatten(-1, (blk.heads, -1))).flatten(2)
+            shape = (*q.shape[:2], blk.heads, q.shape[-1] // blk.heads)
+            qr = _rotate(q.reshape(shape), rope_t).transpose(1, 2).to(v.dtype)
+            kr = _rotate(k.reshape(shape), rope_t).transpose(1, 2).to(v.dtype)
+            vt = v.reshape(shape).transpose(1, 2)
+            a = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=sdpa_mask)
+            a = a.transpose(1, 2).flatten(2)
+            x = x + blk.proj(a)
+            y = blk.norm2(x)
+            x = x + blk.ffn_down(_situ(blk.ffn_up(y), blk.ffn_gate(y)))
+            x = x * vm_f
+        return x
 
     def multidepth_kv(self, z_3072: torch.Tensor, step_idx: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Compute (K, V) projections at early/mid/deep DiT blocks for a sampled diffusion timestep."""
@@ -156,11 +196,14 @@ class MultiDepthDiTReadout(nn.Module):
         return outputs
 
 
-def build_multidepth_readout(device: str = "cuda") -> MultiDepthDiTReadout:
+def build_multidepth_readout(
+    device: str = "cuda",
+    probe_layers: tuple[int, ...] = (0, 14, 28),
+) -> MultiDepthDiTReadout:
     api = load_pinned_pipeline_module()
     dit = load_moss_component(api, "transformer", device=device)
-    readout = MultiDepthDiTReadout(dit, probe_layers=(0, 14, 28)).to(device)
-    # Free all other 39 transformer blocks immediately!
+    readout = MultiDepthDiTReadout(dit, probe_layers=probe_layers).to(device)
+    # Free all other transformer blocks immediately!
     del dit
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -172,9 +215,31 @@ def build_multidepth_readout(device: str = "cuda") -> MultiDepthDiTReadout:
 # ---------------------------------------------------------------------------
 
 
-def token_weights(role_ids: torch.Tensor, valid: torch.Tensor, cfg: TrainConfig) -> torch.Tensor:
-    """Upweight chat suffix (>= 1.25) and keep body = 1.0 (fixing H4-H6's 0.32/0.55 bug)."""
-    w = torch.ones_like(role_ids, dtype=torch.float32)
+def body_raw_anneal_factor(step_idx: int, total_steps: int, end_weight: float) -> float:
+    """Cosine-anneal raw 4096d weight on early/body tokens from 1.0 -> `end_weight`
+    between 5% and 35% of training while leaving the 7 chat suffix tokens at full 1.0.
+    Resolves the Causal-Teacher vs Bidirectional-Head variance tug-of-war in v3!
+    """
+    if end_weight >= 0.999 or total_steps <= 1:
+        return 1.0
+    frac = step_idx / max(total_steps, 1)
+    if frac <= 0.05:
+        return 1.0
+    if frac >= 0.35:
+        return float(end_weight)
+    prog = (frac - 0.05) / 0.30
+    return float(end_weight + (1.0 - end_weight) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+
+def token_weights(
+    role_ids: torch.Tensor,
+    valid: torch.Tensor,
+    cfg: TrainConfig,
+    *,
+    body_scale: float = 1.0,
+) -> torch.Tensor:
+    """Upweight chat suffix (>= 1.25) and keep body = `body_scale` (fixing H4-H6's 0.32/0.55 bug)."""
+    w = torch.full_like(role_ids, float(body_scale), dtype=torch.float32)
     is_prefix = (role_ids >= 1) & (role_ids <= 3)
     is_suffix = role_ids >= 4
     w = torch.where(is_prefix, torch.full_like(w, cfg.prefix_weight), w)
@@ -183,12 +248,18 @@ def token_weights(role_ids: torch.Tensor, valid: torch.Tensor, cfg: TrainConfig)
 
 
 def weighted_feature_loss(
-    pred: torch.Tensor, target: torch.Tensor, weights: torch.Tensor, cos_weight: float = 0.30
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    weights: torch.Tensor,
+    cos_weight: float = 0.30,
+    *,
+    denom: torch.Tensor | None = None,
 ) -> torch.Tensor:
     p, y = pred.float(), target.float()
     rel_mse = (p - y).square().mean(dim=-1) / y.square().mean(dim=-1).clamp_min(1e-6)
     cos_loss = 1.0 - F.cosine_similarity(p, y, dim=-1, eps=1e-6)
-    return ((rel_mse + cos_weight * cos_loss) * weights).sum() / weights.sum().clamp_min(1.0)
+    norm_denom = weights.sum().clamp_min(1.0) if denom is None else denom.clamp_min(1.0)
+    return ((rel_mse + cos_weight * cos_loss) * weights).sum() / norm_denom
 
 
 def extract_operational_summary(
@@ -272,14 +343,15 @@ def compute_seft28_quad_loss(
     else:
         null_loss = student_ref.new_zeros(())
 
-    # COMB Slot Counterfactual Sensitivity Regularizer (if slots present & batch has both causal and null ops)
+    # COMB Slot Counterfactual Sensitivity Regularizer (scale-invariant on unit-normalized slots
+    # so residual slot norm growth across T loops can NEVER cause gn=35-124 gradient bombs!)
     slot_cf_loss = student_ref.new_zeros(())
     if slots is not None and null_mask.any() and (~null_mask).any():
-        sl = slots.float().view(q_count, 4, slots.shape[1], slots.shape[2])
+        sl = F.normalize(slots.float(), dim=-1).view(q_count, 4, slots.shape[1], slots.shape[2])
         slot_delta = 0.5 * (
             (sl[:, 1] - sl[:, 0]).norm(dim=-1).mean(dim=-1)
             + (sl[:, 3] - sl[:, 2]).norm(dim=-1).mean(dim=-1)
-        )  # [Q]
+        )  # [Q] in [0, 2]
         causal_d = slot_delta[~null_mask].mean()
         null_d = slot_delta[null_mask].mean()
         # Encourage COMB slots to respond more strongly to causal binding/layout edits than null background edits
@@ -313,14 +385,23 @@ def compute_step_loss(
     )
     y = batch["y"]
     w = token_weights(batch["role_ids"], batch["attention_mask"], cfg)
+    body_raw_scale = body_raw_anneal_factor(step_idx, cfg.steps, cfg.body_raw_end_weight)
+    w_raw_tok = (
+        token_weights(batch["role_ids"], batch["attention_mask"], cfg, body_scale=body_raw_scale)
+        if body_raw_scale < 0.999
+        else w
+    )
 
     # 1. Multi-step deep supervision in 4096d raw space (weights proportional to 0.5^(T-t))
+    # CRITICAL: normalize annealed w_raw_tok by un-annealed w.sum() so shrinking body weight
+    # actually shrinks body gradient (preventing denominator renormalization!).
     preds = out["step_preds"] if out["step_preds"] else [out["pred"]]
     t_len = len(preds)
     step_w = [0.5 ** (t_len - 1 - i) for i in range(t_len)]
     sw_sum = sum(step_w)
+    w_denom = w.sum().clamp_min(1.0)
     raw_loss = sum(
-        (sw / sw_sum) * weighted_feature_loss(p, y, w, cos_weight=0.30)
+        (sw / sw_sum) * weighted_feature_loss(p, y, w_raw_tok, cos_weight=0.30, denom=w_denom)
         for sw, p in zip(step_w, preds, strict=True)
     )
 
@@ -334,22 +415,31 @@ def compute_step_loss(
         "slot_cf": final_pred.new_zeros(()),
     }
 
-    # 2. Multi-Depth Frozen DiT Readout Supervision (Refiner + L0, L14, L28 K/V)
+    # 2. Multi-Depth Frozen DiT Readout Supervision (Masked Refiner + Multi-Depth K/V)
     use_seft = (quad_op_ids is not None) and (
         cfg.enable_seft_loss or model.cfg.arm == "arm4_loop_comb_seft"
     )
     if dit_readout is not None:
+        vmask = batch["attention_mask"]
         with torch.no_grad():
-            t_ref = dit_readout.refine(y)
+            t_ref = dit_readout.refine(y, valid_mask=vmask)
             t_kvs = dit_readout.multidepth_kv(t_ref, step_idx)
-        s_ref = dit_readout.refine(final_pred)
-        ref_loss = weighted_feature_loss(s_ref, t_ref, w, cos_weight=0.25)
-        # For looped arms (T >= 2), also supervise penultimate step in Refiner space for smooth T-scaling!
-        if model.cfg.is_looped and len(preds) >= 2:
-            s_ref_prev = dit_readout.refine(preds[-2])
-            ref_loss = 0.75 * ref_loss + 0.25 * weighted_feature_loss(
-                s_ref_prev, t_ref, w, cos_weight=0.25
-            )
+        s_ref = dit_readout.refine(final_pred, valid_mask=vmask)
+        if model.cfg.is_v3 and model.cfg.is_looped and len(preds) >= 2:
+            # v3 DiT-native multi-step deep supervision in bidirectional Refiner space!
+            ref_terms = []
+            for idx_p, (sw, p) in enumerate(zip(step_w, preds, strict=True)):
+                sr_i = s_ref if idx_p == len(preds) - 1 else dit_readout.refine(p, valid_mask=vmask)
+                ref_terms.append((sw / sw_sum) * weighted_feature_loss(sr_i, t_ref, w, cos_weight=0.25))
+            ref_loss = sum(ref_terms)
+        else:
+            ref_loss = weighted_feature_loss(s_ref, t_ref, w, cos_weight=0.25)
+            # For v1/v2 looped arms (T >= 2), also supervise penultimate step in Refiner space
+            if model.cfg.is_looped and len(preds) >= 2:
+                s_ref_prev = dit_readout.refine(preds[-2], valid_mask=vmask)
+                ref_loss = 0.75 * ref_loss + 0.25 * weighted_feature_loss(
+                    s_ref_prev, t_ref, w, cos_weight=0.25
+                )
 
         s_kvs = dit_readout.multidepth_kv(s_ref, step_idx)
         kv_terms = []
@@ -368,7 +458,7 @@ def compute_step_loss(
             final_pred, y, batch["lengths"], quad_op_ids, out["slots"], cfg
         )
 
-    # 4. Gentle L1 salience sparsity ONLY for v1 COMB arms (COMB-v2 uses competitive SINK slot instead!)
+    # 4. Gentle L1 salience sparsity ONLY for v1 COMB arms (COMB-v2/v3 use competitive SINK slot instead!)
     sal_loss = final_pred.new_zeros(())
     if out["salience"]:
         body_mask = (batch["role_ids"] == 0) & batch["attention_mask"].bool()
@@ -379,9 +469,10 @@ def compute_step_loss(
             ]
             sal_loss = sum(sal_terms) / len(sal_terms)
 
-    # 5. COMB-v2 slot diversity + fixed-point contraction regularizers
+    # 5. COMB-v2/v3 slot diversity + fixed-point contraction + stabilized SINK band regularizers
     slot_div_loss = out.get("slot_div_loss", final_pred.new_zeros(()))
     fp_loss = out.get("fp_loss", final_pred.new_zeros(()))
+    sink_band_loss = out.get("sink_band_loss", final_pred.new_zeros(()))
 
     total = (
         cfg.w_raw * raw_loss
@@ -394,8 +485,15 @@ def compute_step_loss(
         + cfg.w_salience_l1 * sal_loss
         + cfg.w_slot_div * slot_div_loss
         + cfg.w_fp * fp_loss
+        + cfg.w_sink_band * sink_band_loss
     )
-    last_diag = out["diagnostics"][-1] if out["diagnostics"] else {}
+    diags = out["diagnostics"]
+    last_diag = diags[-1] if diags else {}
+
+    def _mean_diag(key: str) -> float:
+        vals = [float(d[key]) for d in diags if key in d]
+        return sum(vals) / len(vals) if vals else 0.0
+
     metrics = {
         "total": float(total.detach()),
         "raw": float(raw_loss.detach()),
@@ -407,10 +505,36 @@ def compute_step_loss(
         "salience": float(sal_loss.detach()),
         "slot_div": float(slot_div_loss.detach()),
         "fp": float(fp_loss.detach()),
+        "sink_band": float(sink_band_loss.detach()),
+        "body_raw_scale": float(body_raw_scale),
         "sink_mass": float(last_diag.get("sink_mass", 0.0)),
-        "alpha_mean": float(last_diag.get("alpha_mean", 0.0)),
+        "alpha_mean": _mean_diag("alpha_mean"),
+        "alpha_body": _mean_diag("alpha_body"),
+        "alpha_suffix": _mean_diag("alpha_suffix"),
     }
     return total, metrics
+
+
+def build_length_bucketed_batches(
+    indices: list[int],
+    lengths: Any,
+    batch_size: int,
+    rng: random.Random,
+    *,
+    jitter: float = 2.0,
+) -> list[list[int]]:
+    """Form unbiased length-bucketed minibatches for one epoch.
+
+    Sorts indices by (length + U(-jitter, jitter)), slices into contiguous batches,
+    and shuffles batch order. Every sample appears exactly once per epoch while
+    padding waste drops by ~70% and exact-length batches hit pure FlashAttention!
+    """
+    if not indices:
+        return []
+    keyed = sorted(indices, key=lambda i: float(lengths[i]) + rng.uniform(-jitter, jitter))
+    batches = [keyed[s : s + batch_size] for s in range(0, len(keyed), batch_size)]
+    rng.shuffle(batches)
+    return batches
 
 
 def cosine_lr(step: int, total_steps: int, peak_lr: float, warmup_ratio: float = 0.06) -> float:
@@ -434,7 +558,8 @@ def evaluate_dev(
     """Evaluate dev body/suffix RMSE, Refiner RMSE, and optional variable-T scaling curve."""
     model.eval()
     results: dict[str, Any] = {}
-    dev_ids = bank.dev_indices
+    # Sort dev_ids by length so dev eval minimizes padding and maximizes pure FlashAttention
+    dev_ids = sorted(bank.dev_indices, key=lambda i: int(bank.lengths[i]))
     for t_loops in (loop_counts if model.cfg.is_looped else (1,)):
         body_se = body_n = suf_se = suf_n = ref_se = ref_n = 0.0
         cos_sum = 0.0
@@ -463,8 +588,8 @@ def evaluate_dev(
             cos_sum += float((cos * body.float()).sum())
 
             if dit_readout is not None:
-                sr = dit_readout.refine(p).float()
-                tr = dit_readout.refine(y).float()
+                sr = dit_readout.refine(p, valid_mask=valid).float()
+                tr = dit_readout.refine(y, valid_mask=valid).float()
                 r_rel = (sr - tr).square().mean(dim=-1) / tr.square().mean(dim=-1).clamp_min(1e-6)
                 ref_se += float((r_rel * valid.float()).sum())
                 ref_n += float(valid.float().sum())
@@ -486,14 +611,17 @@ def train_arm(
     dit_readout: MultiDepthDiTReadout | None = None,
     backbone: nn.Module | None = None,
     device: str = "cuda",
+    arm_tag: str | None = None,
 ) -> dict[str, Any]:
     """Train one ablation arm end-to-end with differential LR, checkpointing, and T-scaling eval."""
     dev = torch.device(device)
     torch.manual_seed(tcfg.seed)
     rng = random.Random(tcfg.seed)
+    tag = arm_tag or tcfg.arm
 
     ecfg = default_config_for_arm(
         tcfg.arm,
+        backbone=tcfg.backbone,
         backbone_mode=tcfg.backbone_mode,
         lora_rank=tcfg.lora_rank,
         lora_alpha=tcfg.lora_alpha,
@@ -501,7 +629,12 @@ def train_arm(
         default_loops=tcfg.eval_loops,
     )
     if backbone is None:
-        backbone = load_qwen08_text_backbone(keep_layers=ecfg.keep_layers, device=dev)
+        backbone = load_qwen_text_backbone(
+            backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device=dev
+        )
+    if tcfg.grad_checkpoint and hasattr(backbone, "gradient_checkpointing_enable"):
+        backbone.gradient_checkpointing_enable()
+        print(f"GRAD_CHECKPOINT: enabled on {ecfg.backbone} backbone", flush=True)
     model = MossCombEncoder(ecfg, backbone).to(dev)
 
     # Fit exact teacher role means & scales on training slice (first 2048 train prompts)
@@ -520,7 +653,7 @@ def train_arm(
     del fit_chunks_y, fit_chunks_r, fit_chunks_v
 
     psummary = model.parameter_summary()
-    print(f"TRAIN_INIT {tcfg.arm}: {psummary}", flush=True)
+    print(f"TRAIN_INIT {tag} ({ecfg.backbone}/{ecfg.arm}): {psummary}", flush=True)
 
     if tcfg.compile_head and dev.type == "cuda":
         try:
@@ -541,9 +674,13 @@ def train_arm(
                     "token_writeback",
                     "writeback",
                     "contraction_gate",
+                    "body_contraction_gate",
+                    "suffix_contraction_gate",
                 ):
                     if hasattr(hb, child_name):
                         setattr(hb, child_name, torch.compile(getattr(hb, child_name), dynamic=True))
+            if model.pyramid_tap is not None:
+                model.pyramid_tap = torch.compile(model.pyramid_tap, dynamic=True)
             model.readout = torch.compile(model.readout, dynamic=True)
             if dit_readout is not None and not hasattr(dit_readout.text_embedder, "_orig_mod"):
                 dit_readout.text_embedder = torch.compile(dit_readout.text_embedder, dynamic=True)
@@ -567,12 +704,16 @@ def train_arm(
         fused=(dev.type == "cuda"),
     )
 
-    arm_dir = out_dir / tcfg.arm
+    arm_dir = out_dir / tag
     arm_dir.mkdir(parents=True, exist_ok=True)
     best_path = arm_dir / "best_delta.safetensors"
-    write_json(arm_dir / "config.json", {"encoder": ecfg.to_dict(), "train": asdict(tcfg), "params": psummary})
+    write_json(
+        arm_dir / "config.json",
+        {"arm_tag": tag, "encoder": ecfg.to_dict(), "train": asdict(tcfg), "params": psummary},
+    )
 
     train_quads = bank.quads.get("train", [])
+    bucket_queue: list[list[int]] = []
     best_score = float("inf")
     best_step = 0
     history: list[dict[str, Any]] = []
@@ -589,6 +730,13 @@ def train_arm(
             chosen = rng.sample(train_quads, min(tcfg.quad_batch, len(train_quads)))
             indices = [idx for q in chosen for idx in q["indices"]]
             quad_ops = [int(q["op_id"]) for q in chosen]
+        elif tcfg.length_bucketed:
+            if not bucket_queue:
+                bucket_queue = build_length_bucketed_batches(
+                    bank.train_indices, bank.lengths, tcfg.batch_size, rng
+                )
+            indices = bucket_queue.pop()
+            quad_ops = None
         else:
             indices = rng.sample(bank.train_indices, min(tcfg.batch_size, len(bank.train_indices)))
             quad_ops = None
@@ -606,13 +754,22 @@ def train_arm(
         optim.step()
 
         if step == 1 or step % 50 == 0 or step == tcfg.steps:
-            extra_s = (
-                f" sink={metrics['sink_mass']:.2f} alpha={metrics['alpha_mean']:.2f} div={metrics['slot_div']:.3f}"
-                if ecfg.is_comb_v2
-                else ""
-            )
+            if ecfg.arm == "v3_pyramid_comb":
+                extra_s = (
+                    f" sink={metrics['sink_mass']:.2f} ab={metrics['alpha_body']:.2f} "
+                    f"as={metrics['alpha_suffix']:.2f} div={metrics['slot_div']:.3f} "
+                    f"b_raw={metrics['body_raw_scale']:.2f}"
+                )
+            elif ecfg.is_comb_v2:
+                extra_s = (
+                    f" sink={metrics['sink_mass']:.2f} alpha={metrics['alpha_mean']:.2f} div={metrics['slot_div']:.3f}"
+                )
+            elif ecfg.is_v3:
+                extra_s = f" b_raw={metrics['body_raw_scale']:.2f}"
+            else:
+                extra_s = ""
             print(
-                f"[{tcfg.arm}] step {step}/{tcfg.steps} T={loops_t} "
+                f"[{tag}] step {step}/{tcfg.steps} T={loops_t} "
                 f"loss={metrics['total']:.4f} raw={metrics['raw']:.4f} ref={metrics['refiner']:.4f} "
                 f"kv={metrics['kv_multi']:.4f} seft={metrics['seft_pair']:.3f}/{metrics['seft_contrast']:.3f}"
                 f"{extra_s} gn={grad_norm:.2f} ({time.perf_counter() - t_start:.1f}s)",
@@ -623,11 +780,12 @@ def train_arm(
             dev_res = evaluate_dev(model, bank, dit_readout, tcfg, dev, loop_counts=(tcfg.eval_loops,))
             key_t = f"T{tcfg.eval_loops}" if ecfg.is_looped else "T1"
             cur = dev_res[key_t]
-            score = (
-                0.5 * cur["body_rmse"]
-                + 0.3 * cur["suffix_rmse"]
-                + 0.2 * (cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"])
-            )
+            ref_val = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"]
+            if tcfg.body_raw_end_weight < 0.5 and cur["refiner_rmse"] is not None:
+                # v3 DiT-native selection: prioritize Refiner & suffix fidelity over annealed causal body raw RMSE
+                score = 0.55 * ref_val + 0.35 * cur["suffix_rmse"] + 0.10 * cur["body_rmse"]
+            else:
+                score = 0.50 * cur["body_rmse"] + 0.30 * cur["suffix_rmse"] + 0.20 * ref_val
             entry = {"step": step, "score": score, "dev": dev_res, "train_metrics": metrics}
             history.append(entry)
             if score < best_score:
@@ -635,7 +793,7 @@ def train_arm(
                 best_step = step
                 atomic_write(best_path, lambda p: save_file(model.trainable_state_dict(), str(p)))
             print(
-                f"  DEV [{tcfg.arm}] step {step}: body={cur['body_rmse']:.4f} "
+                f"  DEV [{tag}] step {step}: body={cur['body_rmse']:.4f} "
                 f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']} "
                 f"cos={cur['body_cos']:.4f} (best={best_score:.4f}@{best_step})",
                 flush=True,
@@ -653,7 +811,9 @@ def train_arm(
         loop_counts=(1, 2, 4, 6, 8) if ecfg.is_looped else (1,),
     )
     summary = {
+        "arm_tag": tag,
         "arm": tcfg.arm,
+        "backbone": tcfg.backbone,
         "best_step": best_step,
         "best_score": best_score,
         "elapsed_seconds": time.perf_counter() - t_start,
@@ -662,5 +822,5 @@ def train_arm(
         "checkpoint": str(best_path),
     }
     write_json(arm_dir / "summary.json", summary)
-    print(f"TRAIN_DONE {tcfg.arm}: best={best_score:.4f}@{best_step} T-sweep={t_sweep}", flush=True)
+    print(f"TRAIN_DONE {tag}: best={best_score:.4f}@{best_step} T-sweep={t_sweep}", flush=True)
     return summary

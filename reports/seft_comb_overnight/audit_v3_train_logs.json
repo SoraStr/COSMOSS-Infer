@@ -1,0 +1,162 @@
+{
+  "inputs": [
+    "/Users/hexiguan/Downloads/seft-comb-v3-train-logs.zip",
+    "/Users/hexiguan/Downloads/seft-comb-v2-train-logs.zip"
+  ],
+  "reference_arm": "Qwen",
+  "v1_anchor_arm": "arm0_full24",
+  "train_audit": [
+    {
+      "source": "seft-comb-v3-train-logs",
+      "arm": "v3_pyramid_comb",
+      "best_step": 6000,
+      "best_score": 0.34050484422239585,
+      "elapsed_min": 15.60592029248334,
+      "total_params_m": 837.431532,
+      "head_params_m": 44.144044,
+      "trainable_params_m": 85.039532,
+      "body_rmse": 0.4556886661602548,
+      "suffix_rmse": 0.37363906082391307,
+      "refiner_rmse": 0.2984769205781833,
+      "body_cos": 0.8860821710283162,
+      "dev_t_rmse_slope": 0.00036737257046749196,
+      "t_dev_body": {
+        "T1": 0.4558,
+        "T2": 0.4555,
+        "T4": 0.4557,
+        "T6": 0.4567,
+        "T8": 0.4584
+      },
+      "last_sink_mass": 0.5273584723472595,
+      "last_alpha_mean": 0.002609632112527483,
+      "last_alpha_body": 0.0023400427402619647,
+      "last_alpha_suffix": 0.006036405495944477,
+      "last_slot_div": 0.006043852772563696,
+      "last_salience": 0.0
+    },
+    {
+      "source": "seft-comb-v3-train-logs",
+      "arm": "q2b_v3_pyramid_bidir2",
+      "best_step": 6000,
+      "best_score": 0.3177174415938031,
+      "elapsed_min": 12.355226456066672,
+      "total_params_m": 2070.231364,
+      "head_params_m": 125.884932,
+      "trainable_params_m": 188.408324,
+      "body_rmse": 0.42718468341988314,
+      "suffix_rmse": 0.35682216098261993,
+      "refiner_rmse": 0.2729294852870869,
+      "body_cos": 0.9008299584165113,
+      "dev_t_rmse_slope": null,
+      "t_dev_body": {
+        "T1": 0.4272
+      },
+      "last_sink_mass": 0.0,
+      "last_alpha_mean": 0.0,
+      "last_alpha_body": 0.0,
+      "last_alpha_suffix": 0.0,
+      "last_slot_div": 0.0,
+      "last_salience": 0.0
+    },
+    {
+      "source": "seft-comb-v3-train-logs",
+      "arm": "v3_pyramid_bidir2",
+      "best_step": 6000,
+      "best_score": 0.3399109973619901,
+      "elapsed_min": 11.084102162266694,
+      "total_params_m": 837.357892,
+      "head_params_m": 44.070404,
+      "trainable_params_m": 84.965892,
+      "body_rmse": 0.4546683438420211,
+      "suffix_rmse": 0.3733569675108251,
+      "refiner_rmse": 0.2977622260890895,
+      "body_cos": 0.8865669677795662,
+      "dev_t_rmse_slope": null,
+      "t_dev_body": {
+        "T1": 0.4547
+      },
+      "last_sink_mass": 0.0,
+      "last_alpha_mean": 0.0,
+      "last_alpha_body": 0.0,
+      "last_alpha_suffix": 0.0,
+      "last_slot_div": 0.0,
+      "last_salience": 0.0
+    },
+    {
+      "source": "seft-comb-v2-train-logs",
+      "arm": "v2_keep24_base",
+      "best_step": 6000,
+      "best_score": 0.35739649949980146,
+      "elapsed_min": 15.826341541033344,
+      "total_params_m": 805.886784,
+      "head_params_m": 12.599296,
+      "trainable_params_m": 53.494784,
+      "body_rmse": 0.38159208546645973,
+      "suffix_rmse": 0.36951848397618164,
+      "refiner_rmse": 0.27872455786858524,
+      "body_cos": 0.9210910322569609,
+      "dev_t_rmse_slope": null,
+      "t_dev_body": {
+        "T1": 0.3816
+      },
+      "last_sink_mass": 0.0,
+      "last_alpha_mean": 0.0,
+      "last_alpha_body": null,
+      "last_alpha_suffix": null,
+      "last_slot_div": 0.0,
+      "last_salience": 0.0
+    },
+    {
+      "source": "seft-comb-v2-train-logs",
+      "arm": "v2_keep24_bidir2",
+      "best_step": 6000,
+      "best_score": 0.3541707817182041,
+      "elapsed_min": 16.18317459146665,
+      "total_params_m": 836.304192,
+      "head_params_m": 43.016704,
+      "trainable_params_m": 83.912192,
+      "body_rmse": 0.3774356640521018,
+      "suffix_rmse": 0.368011781647556,
+      "refiner_rmse": 0.2752470759894318,
+      "body_cos": 0.9229499254812246,
+      "dev_t_rmse_slope": null,
+      "t_dev_body": {
+        "T1": 0.3774
+      },
+      "last_sink_mass": 0.0,
+      "last_alpha_mean": 0.0,
+      "last_alpha_body": null,
+      "last_alpha_suffix": null,
+      "last_slot_div": 0.0,
+      "last_salience": 0.0
+    },
+    {
+      "source": "seft-comb-v2-train-logs",
+      "arm": "v2_keep24_comb_v2",
+      "best_step": 6000,
+      "best_score": 0.3576912813544517,
+      "elapsed_min": 21.013529977850006,
+      "total_params_m": 836.577576,
+      "head_params_m": 43.290088,
+      "trainable_params_m": 84.185576,
+      "body_rmse": 0.38169017826808005,
+      "suffix_rmse": 0.37085873464906943,
+      "refiner_rmse": 0.27794285912845446,
+      "body_cos": 0.921135036972564,
+      "dev_t_rmse_slope": 0.00026874408535862757,
+      "t_dev_body": {
+        "T1": 0.3856,
+        "T2": 0.3829,
+        "T4": 0.3817,
+        "T6": 0.3835,
+        "T8": 0.3872
+      },
+      "last_sink_mass": 0.02522505261003971,
+      "last_alpha_mean": 0.005059377430311216,
+      "last_alpha_body": null,
+      "last_alpha_suffix": null,
+      "last_slot_div": 0.03677675873041153,
+      "last_salience": 0.0
+    }
+  ]
+}

@@ -33,6 +33,38 @@ import torch.nn.functional as F
 
 QWEN08_REPO = "Qwen/Qwen3.5-0.8B"
 QWEN08_REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+QWEN2B_REPO = "Qwen/Qwen3.5-2B"
+QWEN2B_REVISION = "15852e8c16360a2fea060d615a32b45270f8a8fc"
+
+BACKBONE_SPECS: dict[str, dict[str, Any]] = {
+    "qwen35_08b": {
+        "repo": QWEN08_REPO,
+        "revision": QWEN08_REVISION,
+        "dim": 1024,
+        "heads": 8,
+        "mlp_dim": 3584,
+        "readout_hidden": 2048,
+        "op_hidden": 384,
+        "slot_mlp_dim": 1536,
+        "local_mlp_dim": 2560,
+        "num_layers": 24,
+        "full_attn_layers": (3, 7, 11, 15, 19, 23),
+    },
+    "qwen35_2b": {
+        "repo": QWEN2B_REPO,
+        "revision": QWEN2B_REVISION,
+        "dim": 2048,
+        "heads": 16,
+        "mlp_dim": 5120,
+        "readout_hidden": 3072,
+        "op_hidden": 512,
+        "slot_mlp_dim": 2048,
+        "local_mlp_dim": 3584,
+        "num_layers": 24,
+        "full_attn_layers": (3, 7, 11, 15, 19, 23),
+    },
+}
+VALID_BACKBONES = tuple(BACKBONE_SPECS.keys())
 
 VALID_ARMS = (
     "arm0_full24",
@@ -44,6 +76,9 @@ VALID_ARMS = (
     "v2_keep24_base",
     "v2_keep24_bidir2",
     "v2_keep24_comb_v2",
+    # v3 Keep-24L + 4-tap Full-Attention Pyramid + DiT-Native / Role-Decoupled COMB-v3
+    "v3_pyramid_bidir2",
+    "v3_pyramid_comb",
 )
 
 # MOSS chat template token IDs (identical in Qwen3.5-0.8B and MOSS-Image 9B)
@@ -81,6 +116,7 @@ def build_role_ids(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
 @dataclass(frozen=True)
 class EncoderConfig:
     arm: str = "arm3_loop_comb"
+    backbone: str = "qwen35_08b"
     dim: int = 1024
     out_dim: int = 4096
     heads: int = 8
@@ -90,10 +126,11 @@ class EncoderConfig:
     bidir_depth: int = 4   # 4 for arm1_bidir4, 2 for v2_keep24_bidir2
     num_slots: int = 12    # K active working-memory COMB slots (+1 Sink slot in COMB-v2)
     num_ops: int = 4       # M_op asymmetric gated-bilinear operators
-    op_hidden: int = 512   # 512 for v1, 384 for param-matched COMB-v2
-    slot_mlp_dim: int = 2048  # 2048 for v1, 1536 for param-matched COMB-v2
-    local_mlp_dim: int = 2560  # local token FFN in COMB-v2 (parameter-matched ~30.6M total)
-    conv_kernel: int = 5   # local depthwise conv receptive field in COMB-v2
+    op_hidden: int = 512   # 512 for v1 / 2B, 384 for 0.8B param-matched COMB-v2
+    slot_mlp_dim: int = 2048  # 2048 for v1 / 2B, 1536 for 0.8B param-matched COMB-v2
+    local_mlp_dim: int = 2560  # local token FFN in COMB-v2/v3 (parameter-matched)
+    conv_kernel: int = 5   # local depthwise conv receptive field in COMB-v2/v3
+    pyramid_taps: tuple[int, ...] = (11, 15, 19)  # upper full-attention taps fused with L23 in v3_*
     default_loops: int = 4
     dropout: float = 0.0
     backbone_mode: str = "lora"  # 'lora' | 'partial' | 'frozen' | 'full'
@@ -105,42 +142,96 @@ class EncoderConfig:
     def validate(self) -> None:
         if self.arm not in VALID_ARMS:
             raise ValueError(f"Unknown arm: {self.arm}")
+        if self.backbone not in VALID_BACKBONES:
+            raise ValueError(f"Unknown backbone: {self.backbone}")
         if self.dim % (2 * self.heads) != 0:
             raise ValueError("dim must be divisible by 2 * heads")
-        if self.arm in ("arm0_full24", "v2_keep24_base", "v2_keep24_bidir2", "v2_keep24_comb_v2") and self.keep_layers != 24:
-            raise ValueError(f"{self.arm} requires keep_layers=24")
+        max_layers = BACKBONE_SPECS[self.backbone]["num_layers"]
+        if (
+            self.arm
+            in (
+                "arm0_full24",
+                "v2_keep24_base",
+                "v2_keep24_bidir2",
+                "v2_keep24_comb_v2",
+                "v3_pyramid_bidir2",
+                "v3_pyramid_comb",
+            )
+            and self.keep_layers != max_layers
+        ):
+            raise ValueError(f"{self.arm} requires keep_layers={max_layers}")
         if self.backbone_mode not in ("lora", "partial", "frozen", "full"):
             raise ValueError(f"Unknown backbone_mode: {self.backbone_mode}")
 
     @property
     def is_looped(self) -> bool:
-        return self.arm in ("arm2_loop_bidir", "arm3_loop_comb", "arm4_loop_comb_seft", "v2_keep24_comb_v2")
+        return self.arm in (
+            "arm2_loop_bidir",
+            "arm3_loop_comb",
+            "arm4_loop_comb_seft",
+            "v2_keep24_comb_v2",
+            "v3_pyramid_comb",
+        )
 
     @property
     def has_comb(self) -> bool:
-        return self.arm in ("arm3_loop_comb", "arm4_loop_comb_seft", "v2_keep24_comb_v2")
+        return self.arm in (
+            "arm3_loop_comb",
+            "arm4_loop_comb_seft",
+            "v2_keep24_comb_v2",
+            "v3_pyramid_comb",
+        )
 
     @property
     def is_comb_v2(self) -> bool:
-        return self.arm == "v2_keep24_comb_v2"
+        return self.arm in ("v2_keep24_comb_v2", "v3_pyramid_comb")
+
+    @property
+    def is_v3(self) -> bool:
+        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb")
+
+    @property
+    def uses_pyramid(self) -> bool:
+        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb")
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["pyramid_taps"] = list(self.pyramid_taps)
+        return d
 
 
-def default_config_for_arm(arm: str, **overrides: Any) -> EncoderConfig:
-    base: dict[str, Any] = {"arm": arm}
-    if arm in ("arm0_full24", "v2_keep24_base", "v2_keep24_bidir2", "v2_keep24_comb_v2"):
-        base["keep_layers"] = 24
+def default_config_for_arm(arm: str, backbone: str = "qwen35_08b", **overrides: Any) -> EncoderConfig:
+    if backbone not in BACKBONE_SPECS:
+        raise ValueError(f"Unknown backbone: {backbone}")
+    spec = BACKBONE_SPECS[backbone]
+    base: dict[str, Any] = {
+        "arm": arm,
+        "backbone": backbone,
+        "dim": spec["dim"],
+        "heads": spec["heads"],
+        "mlp_dim": spec["mlp_dim"],
+        "readout_hidden": spec["readout_hidden"],
+    }
+    if arm in (
+        "arm0_full24",
+        "v2_keep24_base",
+        "v2_keep24_bidir2",
+        "v2_keep24_comb_v2",
+        "v3_pyramid_bidir2",
+        "v3_pyramid_comb",
+    ):
+        base["keep_layers"] = spec["num_layers"]
     else:
         base["keep_layers"] = 20
-    if arm == "v2_keep24_bidir2":
+    if arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
         base["bidir_depth"] = 2
-    elif arm == "v2_keep24_comb_v2":
-        # Parameter-matched (~30.6M) against v2_keep24_bidir2 (~30.4M) at dim=1024
-        base["op_hidden"] = 384
-        base["slot_mlp_dim"] = 1536
-        base["local_mlp_dim"] = 2560
+    elif arm in ("v2_keep24_comb_v2", "v3_pyramid_comb"):
+        # Parameter-matched against bidir2 at both 0.8B (~30.6M) and 2B (~98.1M)
+        base["op_hidden"] = spec["op_hidden"]
+        base["slot_mlp_dim"] = spec["slot_mlp_dim"]
+        base["local_mlp_dim"] = spec["local_mlp_dim"]
+    if "pyramid_taps" in overrides and isinstance(overrides["pyramid_taps"], list):
+        overrides["pyramid_taps"] = tuple(overrides["pyramid_taps"])
     base.update(overrides)
     cfg = EncoderConfig(**base)
     cfg.validate()
@@ -671,7 +762,7 @@ class CompetitiveSinkSlotRead(nn.Module):
         pos = torch.arange(s, device=tokens.device, dtype=torch.float32)[None, :] / (lengths - 1.0)
         pos = pos.clamp(0.0, 1.0) * valid_mask.float()  # [B, S]
         centroids = (read_weights * pos[:, None, :]).sum(dim=-1)  # [B, K]
-        return slot_in, active_assign, centroids, sink_mass
+        return slot_in, active_assign, centroids, sink_mass, sink_assign.squeeze(1)
 
 
 class PositionAwareNonCommutativeSlotBank(nn.Module):
@@ -841,9 +932,9 @@ class LoopedCombV2Block(nn.Module):
         super().__init__()
         self.cfg = cfg
         d = cfg.dim
-        # K active slots + 1 dedicated SINK slot
+        # K active slots + 1 dedicated SINK slot (non-zero init avoids 40x RMSNorm(0) step-1 grad spike!)
         self.slot_init = nn.Parameter(torch.randn(1, cfg.num_slots, d) * 0.05)
-        self.sink_init = nn.Parameter(torch.zeros(1, 1, d))
+        self.sink_init = nn.Parameter(torch.randn(1, 1, d) * 0.05)
         self.anchor_weight = nn.Parameter(torch.full((d,), 0.4))
 
         # 1. Strictly LOCAL token track (k=5 depthwise conv + SwiGLU, NO global self-attention!)
@@ -893,7 +984,9 @@ class LoopedCombV2Block(nn.Module):
 
         # 2. Competitive Token -> {K active slots + 1 SINK} Binding
         sink = self.sink_init.expand(h_t.shape[0], -1, -1).to(m_t.dtype)
-        slot_in, active_assign, centroids, sink_mass = self.slot_read(m_t, sink, h_loc, valid_mask)
+        slot_in, active_assign, centroids, sink_mass, _sink_assign = self.slot_read(
+            m_t, sink, h_loc, valid_mask
+        )
         m_read = m_t + torch.tanh(self.read_gate).to(m_t.dtype) * slot_in
 
         # 3. Position-Aware Non-Commutative Slot Reasoning + Slot FFN
@@ -940,6 +1033,180 @@ class LoopedCombV2Block(nn.Module):
             **op_diag,
         }
         return h_next, m_next, slot_div, fp_ratio, diag
+
+
+# ---------------------------------------------------------------------------
+# v3 Blocks: Full-Attention Feature Pyramid Tap & Role-Decoupled COMB-v3
+# ---------------------------------------------------------------------------
+
+
+class FullAttnPyramidTap(nn.Module):
+    """Zero-init gated fusion of upper Full-Attention checkpoints (L11, L15, L19) + final L23.
+
+    Restores sharp mid/upper lexical, numeral, and color representations before LM-head
+    rotation at L23, starting as an exact identity map (`pyramid_gate = 0`).
+    """
+
+    def __init__(self, dim: int, num_taps: int = 4):
+        super().__init__()
+        self.num_taps = num_taps
+        self.tap_norms = nn.ModuleList([RMSNorm(dim) for _ in range(num_taps)])
+        self.tap_logits = nn.Parameter(torch.zeros(num_taps))
+        self.proj = nn.Linear(dim, dim, bias=False)
+        nn.init.normal_(self.proj.weight, std=0.02)
+        self.pyramid_gate = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, taps: list[torch.Tensor]) -> torch.Tensor:
+        if len(taps) != self.num_taps:
+            raise ValueError(f"Expected {self.num_taps} pyramid taps, got {len(taps)}")
+        h_last = taps[-1]
+        weights = torch.softmax(self.tap_logits.float(), dim=0).to(h_last.dtype)
+        fused = sum(weights[i] * self.tap_norms[i](taps[i].to(h_last.dtype)) for i in range(self.num_taps))
+        return h_last + torch.tanh(self.pyramid_gate).to(h_last.dtype) * self.proj(fused)
+
+
+class LoopedCombV3Block(nn.Module):
+    """COMB-v3: Zero-Init Local Conv(k=5) + Stabilized SINK Band + Role-Decoupled Ownership Write-Back.
+
+    Incorporates Round-1 first-principles + DPI findings over COMB-v2:
+      1. Strictly local `Conv1d(k=5)` + `SwiGLU` with ZERO-INIT `local_gate` (no step-1 CJK drift
+         shock, and strictly NO looped `W=16` window that would expand to 64 tokens across T=4!).
+      2. Non-zero `sink_init` (`randn * 0.05`) + gentle SINK band hinge `[0.20, 0.70]`.
+      3. Role-decoupled contraction gates:
+         - Body tokens (`role == 0`): `alpha_body * (1 - sink_assign_i)` so filler tokens routed to
+           SINK receive ~0 write-back while active entity/layout tokens get sharp ownership write-back.
+         - Chat suffix tokens (`role >= 4`): dedicated `alpha_suffix` aggregating freely across all K
+           active slots without sink dampening.
+         - Prefix tokens (`role 1..3`): unperturbed.
+    """
+
+    def __init__(self, cfg: EncoderConfig):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.dim
+        self.slot_init = nn.Parameter(torch.randn(1, cfg.num_slots, d) * 0.05)
+        self.sink_init = nn.Parameter(torch.randn(1, 1, d) * 0.05)
+        self.anchor_weight = nn.Parameter(torch.full((d,), 0.4))
+
+        # 1. Strictly LOCAL token track (zero-init local_gate -> exact identity at step 0!)
+        self.local_norm1 = RMSNorm(d)
+        self.local_conv = nn.Conv1d(
+            d, d, kernel_size=cfg.conv_kernel, padding=cfg.conv_kernel // 2, groups=d, bias=True
+        )
+        nn.init.zeros_(self.local_conv.bias)
+        self.local_norm2 = RMSNorm(d)
+        self.local_ffn = SwiGLU(d, cfg.local_mlp_dim, cfg.dropout)
+        self.local_gate = nn.Parameter(torch.zeros(d))
+
+        # 2. Competitive Sink-Slot Read
+        self.slot_read = CompetitiveSinkSlotRead(d, cfg.num_slots)
+        self.read_gate = nn.Parameter(torch.full((d,), 0.25))
+
+        # 3. Position-Aware Non-Commutative Slot Reasoning + Slot FFN
+        self.slot_ops = PositionAwareNonCommutativeSlotBank(d, cfg.num_ops, cfg.op_hidden)
+        self.op_gate = nn.Parameter(torch.full((d,), 0.20))
+        self.slot_norm = RMSNorm(d)
+        self.slot_ffn = SwiGLU(d, cfg.slot_mlp_dim, cfg.dropout)
+
+        # 4. Ungated Ownership-Masked Write-Back with ControlNet-style Zero-Init o_proj
+        #    (Theorem 6B fundamental fix: removes multiplicative scalar gate saddle `g * o_proj`
+        #     so step 0 is exact identity AND step 0 gets full 1.0x 1st-order dL/do_proj gradient!)
+        self.writeback = OwnershipGuidedWriteBack(d, cfg.heads, cfg.dropout)
+        nn.init.zeros_(self.writeback.o_proj.weight)
+
+    def initial_slots(self, batch_size: int, dtype: torch.dtype) -> torch.Tensor:
+        return self.slot_init.expand(batch_size, -1, -1).to(dtype).clone()
+
+    def forward_step(
+        self,
+        step_idx: int,
+        h_t: torch.Tensor,
+        h_0: torch.Tensor,
+        m_t: torch.Tensor,
+        valid_mask: torch.Tensor,
+        role_ids: torch.Tensor,
+        intervene_slots: Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        # 1. Anchor-reinjected LOCAL token refinement (strictly k=5, zero-init residual gate)
+        x_in = h_t + self.anchor_weight.to(h_t.dtype) * h_0
+        vm = valid_mask[:, :, None].to(x_in.dtype)
+        x_c = self.local_norm1(x_in) * vm
+        conv_out = self.local_conv(x_c.transpose(1, 2)).transpose(1, 2) * vm
+        ffn_out = self.local_ffn(self.local_norm2(x_in)) * vm
+        h_loc = h_t + torch.tanh(self.local_gate).to(h_t.dtype) * (conv_out + ffn_out)
+
+        # 2. Competitive Token -> {K active slots + 1 SINK} Binding
+        sink = self.sink_init.expand(h_t.shape[0], -1, -1).to(m_t.dtype)
+        slot_in, active_assign, centroids, sink_mass, sink_assign = self.slot_read(
+            m_t, sink, h_loc, valid_mask
+        )
+        m_read = m_t + torch.tanh(self.read_gate).to(m_t.dtype) * slot_in
+
+        # 3. Position-Aware Non-Commutative Slot Reasoning + Slot FFN
+        op_delta, op_diag = self.slot_ops(m_read, centroids)
+        m_next = m_read + torch.tanh(self.op_gate).to(m_read.dtype) * op_delta
+        m_next = m_next + self.slot_ffn(self.slot_norm(m_next))
+
+        # Optional COMB causal intervention hook: do(slot <- v)
+        if intervene_slots is not None:
+            m_next = intervene_slots(step_idx, m_next, active_assign)
+
+        # 4. Ungated Ownership-Masked Write-Back (ControlNet-style zero-init o_proj, Theorem 6B)
+        wb_delta = self.writeback(h_loc, m_next, active_assign, role_ids)
+        is_body = ((role_ids == 0) & valid_mask).unsqueeze(-1).to(h_loc.dtype)
+        is_suffix = ((role_ids >= 4) & valid_mask).unsqueeze(-1).to(h_loc.dtype)
+        # Body write-back attenuated smoothly by (1 - sink_assign) so SINK filler tokens stay untouched;
+        # chat suffix tokens freely aggregate all K active slots with scale 1.0!
+        active_tok_mass = (1.0 - sink_assign).clamp(0.0, 1.0).unsqueeze(-1).to(h_loc.dtype)
+        wb_scale = is_body * active_tok_mass + is_suffix
+        eff_wb = wb_scale * wb_delta
+        h_next = h_loc + eff_wb
+
+        # Slot cosine-orthogonality diversity penalty
+        m_unit = F.normalize(m_next.float(), dim=-1)
+        gram = torch.bmm(m_unit, m_unit.transpose(1, 2))
+        k = m_next.shape[1]
+        off_diag = gram - torch.eye(k, device=gram.device)[None, :, :]
+        slot_div = off_diag.square().sum(dim=(1, 2)).mean() / max(k * (k - 1), 1)
+
+        # Stabilized SINK mass band hinge [0.20, 0.70]
+        sink_band = F.relu(0.20 - sink_mass) + F.relu(sink_mass - 0.70)
+
+        # Differentiable fixed-point contraction norm
+        diff_sq = (h_next.float() - h_t.float()).square().mean(dim=-1)
+        base_sq = h_t.float().square().mean(dim=-1).clamp_min(1e-6)
+        fp_ratio = ((diff_sq / base_sq) * valid_mask.float()).sum() / valid_mask.float().sum().clamp_min(1.0)
+
+        with torch.no_grad():
+            rel_delta = float(fp_ratio.sqrt().item())
+            # True gauge-invariant physical relative write-back norms ||eff_wb|| / (||h_loc|| + 1e-6)
+            rel_wb = eff_wb.float().norm(dim=-1) / (h_loc.float().norm(dim=-1) + 1e-6)
+            body_m = ((role_ids == 0) & valid_mask).float()
+            suf_m = ((role_ids >= 4) & valid_mask).float()
+            alpha_body_mean = float(
+                (rel_wb * body_m).sum().item() / body_m.sum().clamp_min(1.0).item()
+            )
+            alpha_suf_mean = float(
+                (rel_wb * suf_m).sum().item() / suf_m.sum().clamp_min(1.0).item()
+            )
+            alpha_mean = float(
+                (rel_wb * valid_mask.float()).sum().item()
+                / valid_mask.float().sum().clamp_min(1.0).item()
+            )
+            active_frac = float(
+                active_assign.sum().item() / valid_mask.float().sum().clamp_min(1.0).item()
+            )
+        diag = {
+            "rel_delta": rel_delta,
+            "sink_mass": float(sink_mass.detach().item()),
+            "active_mass": active_frac,
+            "alpha_mean": alpha_mean,
+            "alpha_body": alpha_body_mean,
+            "alpha_suffix": alpha_suf_mean,
+            "slot_div": float(slot_div.detach().item()),
+            **op_diag,
+        }
+        return h_next, m_next, slot_div, fp_ratio, sink_band, diag
 
 
 class ProjectionReadout(nn.Module):
@@ -990,61 +1257,70 @@ class ProjectionReadout(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def load_qwen08_text_backbone(
-    keep_layers: int = 20,
+def load_qwen_text_backbone(
+    backbone: str = "qwen35_08b",
+    keep_layers: int = 24,
     *,
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     local_files_only: bool = False,
 ) -> nn.Module:
-    """Load ONLY the text language model from Qwen/Qwen3.5-0.8B (dropping vision & MTP towers)
-    and cleanly prune top layers above `keep_layers`.
+    """Load ONLY the text language model from Qwen/Qwen3.5-0.8B or Qwen/Qwen3.5-2B
+    (dropping vision & MTP towers) and optionally prune layers above `keep_layers`.
     """
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
     from transformers import AutoConfig, Qwen3_5TextModel
 
-    cfg_path = hf_hub_download(
-        QWEN08_REPO, "config.json", revision=QWEN08_REVISION, local_files_only=local_files_only
-    )
+    if backbone not in BACKBONE_SPECS:
+        raise ValueError(f"Unknown backbone: {backbone}. Expected one of {VALID_BACKBONES}")
+    spec = BACKBONE_SPECS[backbone]
+    repo = spec["repo"]
+    rev = spec["revision"]
+
+    cfg_path = hf_hub_download(repo, "config.json", revision=rev, local_files_only=local_files_only)
     raw_cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    full_cfg = AutoConfig.from_pretrained(
-        QWEN08_REPO, revision=QWEN08_REVISION, local_files_only=local_files_only
-    )
+    full_cfg = AutoConfig.from_pretrained(repo, revision=rev, local_files_only=local_files_only)
     text_cfg = full_cfg.text_config
-    assert text_cfg.hidden_size == 1024 and text_cfg.num_hidden_layers == 24
-    if not 1 <= keep_layers <= 24:
-        raise ValueError(f"keep_layers must be in [1, 24], got {keep_layers}")
+    assert (
+        text_cfg.hidden_size == spec["dim"] and text_cfg.num_hidden_layers == spec["num_layers"]
+    ), f"Unexpected config for {backbone}: dim={text_cfg.hidden_size}, layers={text_cfg.num_hidden_layers}"
+    if not 1 <= keep_layers <= spec["num_layers"]:
+        raise ValueError(f"keep_layers must be in [1, {spec['num_layers']}], got {keep_layers}")
 
     # Trim config BEFORE instantiating to avoid allocating dropped layers!
     text_cfg.num_hidden_layers = keep_layers
     text_cfg.layer_types = list(raw_cfg["text_config"]["layer_types"][:keep_layers])
     model = Qwen3_5TextModel(text_cfg)
 
-    # Load exact text weights directly from single safetensors file (skipping visual.* & mtp.*)
-    weight_file = hf_hub_download(
-        QWEN08_REPO,
-        "model.safetensors-00001-of-00001.safetensors",
-        revision=QWEN08_REVISION,
-        local_files_only=local_files_only,
-    )
-    raw_sd = load_file(weight_file, device="cpu")
+    # Resolve language_model shard(s) via index.json (handles both 1-shard and multi-shard repos cleanly)
     prefix = "model.language_model."
+    idx_path = hf_hub_download(
+        repo, "model.safetensors.index.json", revision=rev, local_files_only=local_files_only
+    )
+    weight_map = json.loads(Path(idx_path).read_text(encoding="utf-8"))["weight_map"]
+    needed_shards = sorted({fname for k, fname in weight_map.items() if k.startswith(prefix)})
+
     text_sd: dict[str, torch.Tensor] = {}
-    for k, v in raw_sd.items():
-        if not k.startswith(prefix):
-            continue
-        sub = k[len(prefix) :]
-        if sub.startswith("layers."):
-            layer_idx = int(sub.split(".")[1])
-            if layer_idx >= keep_layers:
+    for shard_name in needed_shards:
+        weight_file = hf_hub_download(
+            repo, shard_name, revision=rev, local_files_only=local_files_only
+        )
+        raw_sd = load_file(weight_file, device="cpu")
+        for k, v in raw_sd.items():
+            if not k.startswith(prefix):
                 continue
-        # Preserve FP32 on GDN decay parameters (A_log, dt_bias) per Qwen3.5 config!
-        if sub.endswith((".A_log", ".dt_bias")):
-            text_sd[sub] = v.float()
-        else:
-            text_sd[sub] = v.to(dtype=dtype)
-    del raw_sd
+            sub = k[len(prefix) :]
+            if sub.startswith("layers."):
+                layer_idx = int(sub.split(".")[1])
+                if layer_idx >= keep_layers:
+                    continue
+            # Preserve FP32 on GDN decay parameters (A_log, dt_bias) per Qwen3.5 config!
+            if sub.endswith((".A_log", ".dt_bias")):
+                text_sd[sub] = v.float()
+            else:
+                text_sd[sub] = v.to(dtype=dtype)
+        del raw_sd
 
     model.to(dtype=dtype)
     for name, p in model.named_parameters():
@@ -1054,9 +1330,48 @@ def load_qwen08_text_backbone(
     real_missing = [k for k in missing if not k.endswith(".inv_freq")]
     if real_missing or unexpected:
         raise RuntimeError(
-            f"Qwen3.5-0.8B text load mismatch: missing={real_missing}, unexpected={unexpected}"
+            f"{repo} text load mismatch: missing={real_missing}, unexpected={unexpected}"
         )
     return model.to(device=device)
+
+
+def load_qwen08_text_backbone(
+    keep_layers: int = 20,
+    *,
+    device: str | torch.device = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+    local_files_only: bool = False,
+) -> nn.Module:
+    """Backwards-compatible alias for loading Qwen3.5-0.8B text backbone."""
+    return load_qwen_text_backbone(
+        backbone="qwen35_08b",
+        keep_layers=keep_layers,
+        device=device,
+        dtype=dtype,
+        local_files_only=local_files_only,
+    )
+
+
+class _ToyLayer(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.self_attn = nn.ModuleDict(
+            {
+                "q_proj": nn.Linear(dim, dim, bias=False),
+                "o_proj": nn.Linear(dim, dim, bias=False),
+            }
+        )
+        self.mlp = nn.ModuleDict(
+            {
+                "gate_proj": nn.Linear(dim, dim, bias=False),
+                "down_proj": nn.Linear(dim, dim, bias=False),
+            }
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + 0.1 * self.self_attn["o_proj"](F.silu(self.self_attn["q_proj"](x)))
+        x = x + 0.1 * self.mlp["down_proj"](F.silu(self.mlp["gate_proj"](x)))
+        return x
 
 
 class ToyBackbone(nn.Module):
@@ -1065,34 +1380,13 @@ class ToyBackbone(nn.Module):
     def __init__(self, vocab_size: int = 248320, dim: int = 1024, num_layers: int = 2):
         super().__init__()
         self.embed_tokens = nn.Embedding(vocab_size, dim)
-        self.layers = nn.ModuleList(
-            [
-                nn.ModuleDict(
-                    {
-                        "self_attn": nn.ModuleDict(
-                            {
-                                "q_proj": nn.Linear(dim, dim, bias=False),
-                                "o_proj": nn.Linear(dim, dim, bias=False),
-                            }
-                        ),
-                        "mlp": nn.ModuleDict(
-                            {
-                                "gate_proj": nn.Linear(dim, dim, bias=False),
-                                "down_proj": nn.Linear(dim, dim, bias=False),
-                            }
-                        ),
-                    }
-                )
-                for _ in range(num_layers)
-            ]
-        )
+        self.layers = nn.ModuleList([_ToyLayer(dim) for _ in range(num_layers)])
         self.norm = RMSNorm(dim)
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, **kwargs):
         x = self.embed_tokens(input_ids)
         for layer in self.layers:
-            x = x + 0.1 * layer["self_attn"]["o_proj"](F.silu(layer["self_attn"]["q_proj"](x)))
-            x = x + 0.1 * layer["mlp"]["down_proj"](F.silu(layer["mlp"]["gate_proj"](x)))
+            x = layer(x)
         x = self.norm(x)
         return type("Out", (), {"last_hidden_state": x})()
 
@@ -1107,6 +1401,20 @@ class MossCombEncoder(nn.Module):
         self.backbone = backbone
         self.adapt_stats = apply_backbone_adaptation(self.backbone, cfg)
 
+        # Resolve valid upper Full-Attention pyramid tap indices for v3_* arms
+        if cfg.uses_pyramid:
+            n_layers = len(getattr(self.backbone, "layers", []))
+            valid_taps = tuple(i for i in cfg.pyramid_taps if 0 <= i < n_layers - 1)
+            if not valid_taps and n_layers >= 2:
+                valid_taps = (0,)
+            self.pyramid_tap_indices = valid_taps
+            self.pyramid_tap: FullAttnPyramidTap | None = FullAttnPyramidTap(
+                cfg.dim, num_taps=len(valid_taps) + 1
+            )
+        else:
+            self.pyramid_tap_indices = ()
+            self.pyramid_tap = None
+
         if cfg.arm in ("arm0_full24", "v2_keep24_base"):
             self.head_blocks = None
         elif cfg.arm == "arm1_bidir4":
@@ -1116,7 +1424,7 @@ class MossCombEncoder(nn.Module):
                     for _ in range(cfg.bidir_depth)
                 ]
             )
-        elif cfg.arm == "v2_keep24_bidir2":
+        elif cfg.arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
             self.head_blocks = nn.ModuleList(
                 [
                     ZeroInitResidualBidirBlock(cfg.dim, cfg.heads, cfg.mlp_dim, cfg.dropout)
@@ -1129,6 +1437,8 @@ class MossCombEncoder(nn.Module):
             self.head_blocks = LoopedDualTrackCombBlock(cfg)
         elif cfg.arm == "v2_keep24_comb_v2":
             self.head_blocks = LoopedCombV2Block(cfg)
+        elif cfg.arm == "v3_pyramid_comb":
+            self.head_blocks = LoopedCombV3Block(cfg)
         else:
             raise ValueError(cfg.arm)
 
@@ -1138,6 +1448,8 @@ class MossCombEncoder(nn.Module):
         total = sum(p.numel() for p in self.parameters())
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
         head = sum(p.numel() for p in self.readout.parameters())
+        if self.pyramid_tap is not None:
+            head += sum(p.numel() for p in self.pyramid_tap.parameters())
         if self.head_blocks is not None:
             head += sum(p.numel() for p in self.head_blocks.parameters())
         return {
@@ -1167,14 +1479,29 @@ class MossCombEncoder(nn.Module):
           - 'diagnostics': per-step convergence & operator routing stats
         """
         valid = attention_mask.bool()
-        # Run Qwen3.5-0.8B text backbone (use_cache=False; long mask for transformers 5.x compatibility)
-        bb_out = self.backbone(
-            input_ids=input_ids,
-            attention_mask=attention_mask.long(),
-            use_cache=False,
-            return_dict=True,
-        )
-        h_0 = bb_out.last_hidden_state  # [B, S, 1024]
+        # Run Qwen3.5 text backbone (with lightweight forward hooks if v3 pyramid taps are active)
+        captured: list[torch.Tensor] = []
+        handles = []
+        try:
+            if self.pyramid_tap is not None:
+                for idx in self.pyramid_tap_indices:
+                    def _capture(_mod, _inp, out, _buf=captured):
+                        _buf.append(out[0] if isinstance(out, tuple) else out)
+                    handles.append(self.backbone.layers[idx].register_forward_hook(_capture))
+            bb_out = self.backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask.long(),
+                use_cache=False,
+                return_dict=True,
+            )
+        finally:
+            for hdl in handles:
+                hdl.remove()
+
+        h_0 = bb_out.last_hidden_state  # [B, S, D]
+        if self.pyramid_tap is not None:
+            h_0 = self.pyramid_tap([*captured, h_0])
+
         b, s, _ = h_0.shape
         head_dim = self.cfg.dim // self.cfg.heads
         sin, cos = compute_1d_rope(s, head_dim, h_0.device)
@@ -1185,13 +1512,14 @@ class MossCombEncoder(nn.Module):
         slots: torch.Tensor | None = None
         slot_div_loss = h_0.new_zeros((), dtype=torch.float32)
         fp_loss = h_0.new_zeros((), dtype=torch.float32)
+        sink_band_loss = h_0.new_zeros((), dtype=torch.float32)
 
         if self.cfg.arm in ("arm0_full24", "v2_keep24_base"):
             h = h_0
             pred = self.readout(h, role_ids)
             if return_all_steps:
                 step_preds.append(pred)
-        elif self.cfg.arm in ("arm1_bidir4", "v2_keep24_bidir2"):
+        elif self.cfg.arm in ("arm1_bidir4", "v2_keep24_bidir2", "v3_pyramid_bidir2"):
             h = h_0
             for blk in self.head_blocks:
                 h = blk(h, sin, cos, valid)
@@ -1233,6 +1561,33 @@ class MossCombEncoder(nn.Module):
             pred = step_preds[-1]
             slot_div_loss = sum(div_terms) / max(len(div_terms), 1)
             fp_loss = last_fp
+        elif self.cfg.arm == "v3_pyramid_comb":
+            t_steps = num_loops if num_loops is not None else self.cfg.default_loops
+            h = h_0
+            slots = self.head_blocks.initial_slots(b, h.dtype)
+            div_terms = []
+            band_terms: list[torch.Tensor] = []
+            last_fp = fp_loss
+            for step_idx in range(t_steps):
+                h, slots, s_div, fp_r, s_band, diag = self.head_blocks.forward_step(
+                    step_idx, h, h_0, slots, valid, role_ids, intervene_slots=intervene_slots
+                )
+                div_terms.append(s_div)
+                band_terms.append(s_band)
+                last_fp = fp_r
+                diagnostics.append({"step": step_idx + 1, **diag})
+                if return_all_steps or step_idx == t_steps - 1:
+                    p_t = self.readout(h, role_ids)
+                    step_preds.append(p_t)
+            pred = step_preds[-1]
+            slot_div_loss = sum(div_terms) / max(len(div_terms), 1)
+            sink_band_loss = sum(band_terms) / max(len(band_terms), 1)
+            # Dead-zone contraction hinge only for T >= 4 (exact zero gradient when rel_delta <= 0.15,
+            # preventing naked L2 rate penalty from collapsing alpha -> 0!)
+            if t_steps >= 4:
+                fp_loss = F.relu(last_fp.clamp_min(1e-12).sqrt() - 0.15).square()
+            else:
+                fp_loss = h_0.new_zeros((), dtype=torch.float32)
         else:
             # v1 arm3_loop_comb / arm4_loop_comb_seft
             t_steps = num_loops if num_loops is not None else self.cfg.default_loops
@@ -1256,11 +1611,12 @@ class MossCombEncoder(nn.Module):
             "slots": slots,
             "slot_div_loss": slot_div_loss,
             "fp_loss": fp_loss,
+            "sink_band_loss": sink_band_loss,
             "diagnostics": diagnostics,
         }
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
-        """Extract compact delta checkpoint (head + LoRA / unfrozen weights + buffers).
+        """Extract compact delta checkpoint (head + pyramid + LoRA / unfrozen weights + buffers).
         Strips `._orig_mod.` if submodules were wrapped by `torch.compile`.
         """
         keep = {}
@@ -1271,7 +1627,7 @@ class MossCombEncoder(nn.Module):
             clean_k = k.replace("._orig_mod.", ".")
             if (
                 clean_k in trainable_names
-                or clean_k.startswith(("head_blocks.", "readout."))
+                or clean_k.startswith(("head_blocks.", "readout.", "pyramid_tap."))
                 or "lora_" in clean_k
             ):
                 keep[clean_k] = v.detach().cpu().contiguous()
@@ -1292,7 +1648,7 @@ class MossCombEncoder(nn.Module):
         bad_missing = [
             k
             for k in missing
-            if k.replace("._orig_mod.", ".").startswith(("head_blocks.", "readout."))
+            if k.replace("._orig_mod.", ".").startswith(("head_blocks.", "readout.", "pyramid_tap."))
             or "lora_" in k
         ]
         if bad_missing:

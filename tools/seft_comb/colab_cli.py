@@ -31,10 +31,11 @@ from .batched_render import (
 )
 from .comb_encoder import (
     VALID_ARMS,
+    VALID_BACKBONES,
     EncoderConfig,
     MossCombEncoder,
     build_role_ids,
-    load_qwen08_text_backbone,
+    load_qwen_text_backbone,
 )
 from .factorial_eval import (
     analyze_arms_comparison,
@@ -43,9 +44,12 @@ from .factorial_eval import (
     format_spectrum_summary,
     select_minimax_probe_menu,
 )
+from .liquid_h6_eval import encode_liquid_h6_for_rows
 from .quantize_seft import (
     apply_fake_int4_quantization,
+    collect_output_edit_gn_sensitivities,
     collect_paired_edit_sensitivities,
+    select_balanced_calib_quads,
 )
 from .seft_data import (
     TeacherFeatureBank,
@@ -150,45 +154,71 @@ def _encode_student_for_rows(
     dit_readout=None,
     ablate_slots: bool = False,
     batch_size: int = 16,
+    save_sensitivities_path: Path | None = None,
+    keep_readout_fp16: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Load trained arm checkpoint, optionally apply SEFT INT4 quantization or do(slot=0),
     and encode all eval prompts to [S_i, 4096] BF16 on CPU.
     """
     cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
-    ecfg = EncoderConfig(**cfg_raw["encoder"])
-    backbone = load_qwen08_text_backbone(keep_layers=ecfg.keep_layers, device="cuda")
+    enc_dict = dict(cfg_raw["encoder"])
+    if "pyramid_taps" in enc_dict and isinstance(enc_dict["pyramid_taps"], list):
+        enc_dict["pyramid_taps"] = tuple(enc_dict["pyramid_taps"])
+    ecfg = EncoderConfig(**enc_dict)
+    backbone = load_qwen_text_backbone(
+        backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
+    )
     model = MossCombEncoder(ecfg, backbone).to("cuda")
     delta_sd = load_file(str(arm_dir / "best_delta.safetensors"), device="cuda")
     model.load_trainable_state_dict(delta_sd)
     model.eval()
 
     extra_meta: dict[str, Any] = {
+        "arm_tag": arm_dir.name,
         "arm": ecfg.arm,
+        "backbone": ecfg.backbone,
         "num_loops": num_loops if (num_loops is not None and ecfg.is_looped) else ecfg.default_loops,
         "quantize": quantize_mode,
         "ablate_slots": ablate_slots,
     }
 
-    if quantize_mode in ("rtn", "seft_jacobian"):
+    if quantize_mode in ("rtn", "seft_jacobian", "seft_gn"):
         sens = None
-        if quantize_mode == "seft_jacobian":
+        if quantize_mode in ("seft_jacobian", "seft_gn"):
             if calib_bank is None:
-                raise ValueError("seft_jacobian quantization requires --cache-dir with quad data")
-            dev_quads = calib_bank.quads.get("dev", [])[:16]
+                raise ValueError(f"{quantize_mode} quantization requires --cache-dir with quad data")
+            # Strictly 50/50 ZH/EN op-stratified calibration slice (fixes v1's 12:4 ZH skew!)
+            dev_quads = select_balanced_calib_quads(calib_bank.quads.get("dev", []), target_quads=28)
             calib_batches = []
             for start in range(0, len(dev_quads), 4):
                 sub_q = dev_quads[start : start + 4]
                 ids = [idx for q in sub_q for idx in q["indices"]]
                 calib_batches.append(calib_bank.collate(ids, torch.device("cuda")))
-            sens = collect_paired_edit_sensitivities(
-                model,
-                calib_batches,
-                dit_readout=dit_readout,
-                num_loops=extra_meta["num_loops"],
-            )
+            if quantize_mode == "seft_gn":
+                sens = collect_output_edit_gn_sensitivities(
+                    model,
+                    calib_batches,
+                    dit_readout=dit_readout,
+                    num_loops=extra_meta["num_loops"],
+                )
+            else:
+                sens = collect_paired_edit_sensitivities(
+                    model,
+                    calib_batches,
+                    dit_readout=dit_readout,
+                    num_loops=extra_meta["num_loops"],
+                )
         q_stats = apply_fake_int4_quantization(
-            model, method=quantize_mode, sensitivities=sens, group_size=64
+            model,
+            method=quantize_mode,
+            sensitivities=sens,
+            group_size=64,
+            keep_readout_fp16=keep_readout_fp16,
         )
+        if save_sensitivities_path is not None and sens is not None:
+            sens_fp16 = {k: v.detach().cpu().to(torch.float16).contiguous() for k, v in sens.items()}
+            atomic_write(save_sensitivities_path, lambda p: save_file(sens_fp16, str(p)))
+            extra_meta["sensitivities_path"] = str(save_sensitivities_path)
         extra_meta["quant_stats"] = q_stats
         print(f"QUANTIZED {ecfg.arm} ({quantize_mode}): {q_stats}", flush=True)
 
@@ -237,6 +267,8 @@ def _encode_student_for_rows(
             ("sink_mass", "mean_sink_mass"),
             ("active_mass", "mean_active_mass"),
             ("alpha_mean", "mean_alpha"),
+            ("alpha_body", "mean_alpha_body"),
+            ("alpha_suffix", "mean_alpha_suffix"),
             ("slot_div", "mean_slot_div"),
         ):
             vals = [d[dkey] for d in diag_records if dkey in d]
@@ -436,15 +468,33 @@ def cmd_train(args) -> None:
     cache_dev = _resolve_cache_device(args.cache_device)
     print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
     bank = TeacherFeatureBank(cache_dir, device=cache_dev)
-    dit_readout = None if args.no_dit_readout else build_multidepth_readout("cuda")
+    has_v3 = any(a.startswith("v3_") for a in args.arms)
+    probe_layers = (
+        (0, 10, 21, 31, 41)
+        if (args.dit_probes == 5 or (args.dit_probes == 0 and has_v3))
+        else (0, 14, 28)
+    )
+    dit_readout = (
+        None
+        if args.no_dit_readout
+        else build_multidepth_readout("cuda", probe_layers=probe_layers)
+    )
     out_dir = Path(args.work_dir) / "trained_arms"
     out_dir.mkdir(parents=True, exist_ok=True)
     drive_ckpt = Path(args.drive_root) / "seft-comb" / "trained_arms"
 
     summaries = {}
     for arm in args.arms:
+        arm_tag = f"{args.arm_prefix}{arm}"
+        is_v3_arm = arm.startswith("v3_")
+        body_raw_end = (
+            args.body_raw_end
+            if args.body_raw_end >= 0.0
+            else (0.02 if is_v3_arm else 1.0)
+        )
         tcfg = TrainConfig(
             arm=arm,
+            backbone=args.backbone,
             steps=args.steps,
             batch_size=args.batch_size,
             quad_batch=args.quad_batch,
@@ -458,18 +508,24 @@ def cmd_train(args) -> None:
             unfreeze_from_layer=args.unfreeze_from,
             eval_every=args.eval_every,
             compile_head=args.compile,
+            grad_checkpoint=args.grad_checkpoint,
             enable_seft_loss=args.seft_loss,
             w_seft_pair=args.w_seft_pair,
             w_seft_contrast=args.w_seft_contrast,
             w_seft_null=args.w_seft_null,
+            body_raw_end_weight=body_raw_end,
+            dit_probe_layers=probe_layers,
+            length_bucketed=not args.no_length_bucket,
         )
-        summaries[arm] = train_arm(bank, out_dir, tcfg, dit_readout=dit_readout, device="cuda")
+        summaries[arm_tag] = train_arm(
+            bank, out_dir, tcfg, dit_readout=dit_readout, device="cuda", arm_tag=arm_tag
+        )
         # Mirror compact delta checkpoint + summary to Drive immediately after each arm!
         if drive_ckpt.parent.parent.is_dir():
-            dst_arm = drive_ckpt / arm
+            dst_arm = drive_ckpt / arm_tag
             dst_arm.mkdir(parents=True, exist_ok=True)
             for fname in ("best_delta.safetensors", "config.json", "summary.json", "history.json"):
-                src_f = out_dir / arm / fname
+                src_f = out_dir / arm_tag / fname
                 if src_f.is_file():
                     atomic_write(dst_arm / fname, lambda p, _s=src_f: p.write_bytes(_s.read_bytes()))
             print(f"BACKUP_TO_DRIVE: {dst_arm}", flush=True)
@@ -479,18 +535,30 @@ def cmd_train(args) -> None:
     _archive_results(out_dir, "seft-comb-train-logs.zip", Path(args.drive_root) / "seft-comb")
 
 
+def _resolve_arm_dir(arm: str, trained_dirs: list[Path], drive_root: Path) -> Path:
+    """Resolve an arm checkpoint dir across one or more local trained_dirs plus Drive fallback."""
+    search_roots = list(trained_dirs)
+    drive_arms = drive_root / "seft-comb" / "trained_arms"
+    if drive_arms not in search_roots:
+        search_roots.append(drive_arms)
+    for root in search_roots:
+        cand = root / arm
+        if (cand / "best_delta.safetensors").is_file() and (cand / "config.json").is_file():
+            return cand
+    raise FileNotFoundError(
+        f"Checkpoint not found for {arm}; searched {[str(r / arm) for r in search_roots]}"
+    )
+
+
 def cmd_eval_arms(args) -> None:
-    """Evaluate Qwen + trained arms (plus optional T-sweep, do(slot=0), and SEFT INT4) via batched render + VLM judge."""
+    """Evaluate Qwen + trained arms (mixing 0.8B/2B seamlessly + Liquid_H6 + T-sweep + do(slot=0) + INT4)."""
     rows = _build_eval_rows(args.families, include_wild=not args.no_wild, full_256=args.full_256)
     eval_dir = Path(args.work_dir) / args.eval_name
     eval_dir.mkdir(parents=True, exist_ok=True)
     write_json(eval_dir / "rows.json", rows)
 
-    trained_root = Path(args.trained_dir)
-    if not trained_root.is_dir():
-        alt = Path(args.drive_root) / "seft-comb" / "trained_arms"
-        if alt.is_dir():
-            trained_root = alt
+    raw_dirs = args.trained_dir if isinstance(args.trained_dir, list) else [args.trained_dir]
+    trained_dirs = [Path(d) for d in raw_dirs]
 
     qwen_conds, neg_cond = _encode_teacher_for_rows(rows, eval_dir / "cond_cache")
     conditions: dict[str, dict[str, torch.Tensor]] = {r["id"]: {} for r in rows}
@@ -500,8 +568,19 @@ def cmd_eval_arms(args) -> None:
     # Optional calibration bank & DiT readout for SEFT-17/18 INT4 calibration
     calib_bank = None
     dit_readout = None
-    if args.quantize_arms and "seft_jacobian" in args.quant_methods:
-        calib_bank = TeacherFeatureBank(Path(args.cache_dir), device="cpu")
+    if args.quantize_arms and any(m in ("seft_jacobian", "seft_gn") for m in args.quant_methods):
+        cache_dir = Path(args.cache_dir)
+        if not (cache_dir / "cache_meta.json").is_file():
+            for alt_cache in (Path("/content/seft-comb-cache-full31k"), Path("/content/seft-comb-cache-full")):
+                if (alt_cache / "cache_meta.json").is_file():
+                    print(f"CALIB_CACHE_FALLBACK: using {alt_cache} (requested {cache_dir} missing)", flush=True)
+                    cache_dir = alt_cache
+                    break
+            else:
+                raise FileNotFoundError(
+                    f"INT4 calibration requires teacher cache with cache_meta.json; not found at {cache_dir}"
+                )
+        calib_bank = TeacherFeatureBank(cache_dir, device="cpu")
         dit_readout = build_multidepth_readout("cuda")
 
     for arm in args.arms:
@@ -512,9 +591,18 @@ def cmd_eval_arms(args) -> None:
             arm_meta["Qwen"] = {"arm": "Qwen3.5-9B"}
             continue
 
-        arm_dir = trained_root / arm
-        if not (arm_dir / "best_delta.safetensors").is_file():
-            raise FileNotFoundError(f"Checkpoint not found for {arm}: {arm_dir}")
+        if arm == "Liquid_H6":
+            liq_dir = Path(args.liquid_h6_dir) if args.liquid_h6_dir else None
+            conds, meta = encode_liquid_h6_for_rows(
+                rows, Path(args.drive_root), release_dir=liq_dir, device="cuda"
+            )
+            arm_names.append("Liquid_H6")
+            arm_meta["Liquid_H6"] = meta
+            for r in rows:
+                conditions[r["id"]]["Liquid_H6"] = conds[r["id"]]
+            continue
+
+        arm_dir = _resolve_arm_dir(arm, trained_dirs, Path(args.drive_root))
 
         # Standard eval
         conds, meta = _encode_student_for_rows(rows, arm_dir, num_loops=args.eval_loops)
@@ -546,10 +634,15 @@ def cmd_eval_arms(args) -> None:
             for r in rows:
                 conditions[r["id"]][tag] = c_ab[r["id"]]
 
-        # Optional SEFT 17-18 INT4 quantization comparison (rtn vs seft_jacobian)
+        # Optional SEFT 17-18 INT4 quantization comparison (rtn vs seft_jacobian vs seft_gn)
         if arm in args.quantize_arms:
             for qm in args.quant_methods:
                 tag = f"{arm}_int4_{qm}"
+                sens_out = (
+                    arm_dir / f"sensitivities_{qm}.safetensors"
+                    if (args.save_sensitivities and qm in ("seft_jacobian", "seft_gn"))
+                    else None
+                )
                 c_q, m_q = _encode_student_for_rows(
                     rows,
                     arm_dir,
@@ -557,7 +650,17 @@ def cmd_eval_arms(args) -> None:
                     quantize_mode=qm,
                     calib_bank=calib_bank,
                     dit_readout=dit_readout,
+                    save_sensitivities_path=sens_out,
+                    keep_readout_fp16=not args.quantize_readout,
                 )
+                # Mirror saved sensitivities to Drive alongside arm checkpoint for local MLX export
+                if sens_out is not None and sens_out.is_file():
+                    drive_arm = Path(args.drive_root) / "seft-comb" / "trained_arms" / arm
+                    if drive_arm.parent.parent.parent.is_dir():
+                        drive_arm.mkdir(parents=True, exist_ok=True)
+                        dst_s = drive_arm / sens_out.name
+                        atomic_write(dst_s, lambda p, _s=sens_out: p.write_bytes(_s.read_bytes()))
+                        print(f"BACKUP_SENS_TO_DRIVE: {dst_s}", flush=True)
                 arm_names.append(tag)
                 arm_meta[tag] = m_q
                 for r in rows:
@@ -626,6 +729,8 @@ def build_parser() -> argparse.ArgumentParser:
     p3 = sub.add_parser("train", help="Train Qwen3.5-0.8B + Looped COMB ablation arms")
     add_common(p3)
     p3.add_argument("--arms", nargs="+", choices=list(VALID_ARMS), default=list(VALID_ARMS))
+    p3.add_argument("--backbone", choices=list(VALID_BACKBONES), default="qwen35_08b")
+    p3.add_argument("--arm-prefix", default="", help="Optional prefix for saved arm dir names (e.g. 'q2b_')")
     p3.add_argument("--steps", type=int, default=2400)
     p3.add_argument("--batch-size", type=int, default=16)
     p3.add_argument("--quad-batch", type=int, default=4)
@@ -639,6 +744,10 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--eval-every", type=int, default=300)
     p3.add_argument("--seed", type=int, default=2026)
     p3.add_argument("--no-dit-readout", action="store_true")
+    p3.add_argument("--dit-probes", type=int, choices=[0, 3, 5], default=0, help="0=auto (5 for v3_*, 3 otherwise)")
+    p3.add_argument("--body-raw-end", type=float, default=-1.0, help="<0=auto (0.02 for v3_*, 1.0 otherwise)")
+    p3.add_argument("--grad-checkpoint", action="store_true", help="Enable backbone gradient checkpointing")
+    p3.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
     p3.add_argument("--seft-loss", action="store_true", help="Enable SEFT-28 cross-scene loss on quad batches for all arms")
     p3.add_argument("--w-seft-pair", type=float, default=0.35)
     p3.add_argument("--w-seft-contrast", type=float, default=0.10)
@@ -656,7 +765,8 @@ def build_parser() -> argparse.ArgumentParser:
     p4 = sub.add_parser("eval-arms", help="Batched SEFT 12-13 eval + T-scaling + INT4 comparison")
     add_common(p4)
     p4.add_argument("--eval-name", default="eval_main")
-    p4.add_argument("--trained-dir", default="/content/seft-comb-work/trained_arms")
+    p4.add_argument("--trained-dir", nargs="+", default=["/content/seft-comb-work/trained_arms"], help="One or more trained_arms directories (with Drive fallback)")
+    p4.add_argument("--liquid-h6-dir", default="", help="Optional explicit path to Liquid-H6 release dir")
     p4.add_argument("--arms", nargs="+", default=["Qwen", *VALID_ARMS])
     p4.add_argument("--families", type=int, nargs="+", default=[0])
     p4.add_argument("--seeds", type=int, nargs="+", default=[13711])
@@ -666,6 +776,8 @@ def build_parser() -> argparse.ArgumentParser:
     p4.add_argument("--do-slot-ablation", action="store_true")
     p4.add_argument("--quantize-arms", nargs="*", default=[])
     p4.add_argument("--quant-methods", nargs="*", default=["rtn", "seft_jacobian"])
+    p4.add_argument("--quantize-readout", action="store_true", help="Quantize readout.* to INT4 too (default keeps tiny readout in FP16)")
+    p4.add_argument("--save-sensitivities", action="store_true", help="Save calibrated FP16 sensitivities alongside arm checkpoint for MLX export")
     p4.add_argument("--dit-batch", type=int, default=8)
     p4.add_argument("--vae-batch", type=int, default=4)
     p4.add_argument("--judge-batch", type=int, default=24)
