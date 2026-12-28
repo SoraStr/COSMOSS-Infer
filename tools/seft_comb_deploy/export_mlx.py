@@ -32,10 +32,12 @@ from safetensors import safe_open
 
 from .mlx_encoder import VALID_ARMS, SeftCombMLXModel, sha256_file
 from .quant_mlx import (
+    VALID_MIXED_PROFILES,
     apply_quantized_modules,
-    pack_seft_int4_to_mlx,
-    quantize_tensor_int4_rtn_np,
-    quantize_tensor_int4_seft_np,
+    pack_seft_to_mlx,
+    quantize_tensor_rtn_np,
+    quantize_tensor_seft_np,
+    resolve_module_quant_bits,
 )
 
 BACKBONE_OFFSET_NORM_SUFFIXES = (
@@ -250,17 +252,20 @@ def convert_to_mlx_weights(
     group_size: int = 64,
     quantize_embeddings: bool = True,
     keep_readout_fp16: bool = True,
+    mixed_precision: str = "none",
     alpha_grid: tuple[float, ...] = (0.92, 0.96, 1.00),
     weight_dtype: mx.Dtype = mx.bfloat16,
     head_dtype: mx.Dtype = mx.bfloat16,
 ) -> tuple[dict[str, mx.array], dict[str, Any]]:
     """Convert merged weights to exact MLX weights with low peak RAM (streaming per tensor),
-    applying optional RTN / SEFT-Jacobian / SEFT-GN INT4 quantization.
+    applying optional RTN / SEFT-Jacobian / SEFT-GN INT4 or mixed INT4+INT8 quantization.
     """
     if quantize_method not in ("none", "rtn", "seft_jacobian", "seft_gn"):
         raise ValueError(f"Unknown quantize_method: {quantize_method}")
     if quantize_method in ("seft_jacobian", "seft_gn") and sensitivities is None:
         raise ValueError(f"{quantize_method} requires sensitivities dict")
+    if mixed_precision not in VALID_MIXED_PROFILES:
+        raise ValueError(f"Unknown mixed_precision: {mixed_precision}")
 
     clean_sens: dict[str, Any] = (
         {_clean_key(k): v for k, v in sensitivities.items()}
@@ -281,6 +286,9 @@ def convert_to_mlx_weights(
 
     mlx_weights: dict[str, mx.array] = {}
     quantized_modules: list[str] = []
+    module_bits: dict[str, int] = {}
+    int4_count = 0
+    int8_count = 0
     seft_hits = 0
     rtn_hits = 0
     rel_weight_errs: list[float] = []
@@ -310,27 +318,33 @@ def convert_to_mlx_weights(
             fp_bytes += t.nbytes
             continue
 
-        # 3. Quantizable Linear / Embedding weights
+        # 3. Quantizable Linear / Embedding weights (supports pure INT4 and mixed INT4+INT8!)
         if quantize_method != "none" and k.endswith(".weight"):
             mod_path = k[: -len(".weight")]
-            skip_readout = keep_readout_fp16 and mod_path.startswith("readout.")
-            is_lin = (mod_path in linear_modules) and (not skip_readout)
+            is_lin = mod_path in linear_modules
             is_emb = (
                 mod_path in embed_modules
                 and quantize_embeddings
                 and arr.size > 100_000
             )
-            if (is_lin or is_emb) and arr.ndim == 2 and arr.shape[1] % group_size == 0:
+            mod_bits = (
+                resolve_module_quant_bits(
+                    mod_path, keep_readout_fp16=keep_readout_fp16, mixed_precision=mixed_precision
+                )
+                if is_lin
+                else (4 if is_emb else 16)
+            )
+            if mod_bits in (4, 8) and (is_lin or is_emb) and arr.ndim == 2 and arr.shape[1] % group_size == 0:
                 if is_lin and quantize_method in ("seft_jacobian", "seft_gn") and k in clean_sens:
                     s_arr = _to_f32_np(clean_sens.pop(k))
-                    q_i8, sc_fp16, deq = quantize_tensor_int4_seft_np(
-                        arr, s_arr, group_size=group_size, alpha_grid=alpha_grid
+                    q_i8, sc_fp16, deq = quantize_tensor_seft_np(
+                        arr, s_arr, group_size=group_size, bits=mod_bits, alpha_grid=alpha_grid
                     )
                     del s_arr
                     seft_hits += 1
                 else:
-                    q_i8, sc_fp16, deq = quantize_tensor_int4_rtn_np(
-                        arr, group_size=group_size
+                    q_i8, sc_fp16, deq = quantize_tensor_rtn_np(
+                        arr, group_size=group_size, bits=mod_bits
                     )
                     rtn_hits += 1
 
@@ -338,13 +352,18 @@ def convert_to_mlx_weights(
                 if norm_w > 1e-8:
                     rel_weight_errs.append(float(np.linalg.norm(deq - arr) / norm_w))
 
-                packed_u32, scales_mx, biases_mx = pack_seft_int4_to_mlx(
-                    q_i8, sc_fp16, scale_dtype=mx.float16
+                packed_u32, scales_mx, biases_mx = pack_seft_to_mlx(
+                    q_i8, sc_fp16, bits=mod_bits, scale_dtype=mx.float16
                 )
                 mlx_weights[f"{mod_path}.weight"] = packed_u32
                 mlx_weights[f"{mod_path}.scales"] = scales_mx
                 mlx_weights[f"{mod_path}.biases"] = biases_mx
                 quantized_modules.append(mod_path)
+                module_bits[mod_path] = mod_bits
+                if mod_bits == 8:
+                    int8_count += 1
+                else:
+                    int4_count += 1
                 q_bytes += packed_u32.nbytes + scales_mx.nbytes + biases_mx.nbytes
                 continue
 
@@ -372,6 +391,7 @@ def convert_to_mlx_weights(
     total_bytes = q_bytes + fp_bytes
     quant_info = {
         "method": quantize_method,
+        "mixed_precision": mixed_precision,
         "bits": 4 if quantize_method != "none" else 16,
         "group_size": group_size,
         "mode": "affine",
@@ -379,7 +399,10 @@ def convert_to_mlx_weights(
         "keep_readout_fp16": keep_readout_fp16,
         "alpha_grid": list(alpha_grid),
         "quantized_modules": sorted(quantized_modules),
+        "module_bits": {k: module_bits[k] for k in sorted(module_bits)} if int8_count > 0 else {},
         "quantized_count": len(quantized_modules),
+        "int4_layers": int4_count,
+        "int8_layers": int8_count,
         "seft_layers": seft_hits,
         "rtn_layers": rtn_hits,
         "mean_weight_rel_l2": (
@@ -404,6 +427,7 @@ def export_bundle(
     group_size: int = 64,
     quantize_embeddings: bool = True,
     keep_readout_fp16: bool = True,
+    mixed_precision: str = "auto",
     alpha_grid: tuple[float, ...] = (0.92, 0.96, 1.00),
     head_dtype: str = "bf16",
     empty_negative_path: str | Path | None = None,
@@ -417,6 +441,16 @@ def export_bundle(
     encoder_cfg = dict(cfg_doc["encoder"] if "encoder" in cfg_doc else cfg_doc)
     if encoder_cfg["arm"] not in VALID_ARMS:
         raise ValueError(f"Unsupported arm in config.json: {encoder_cfg['arm']}")
+
+    qat_doc = cfg_doc.get("qat") if isinstance(cfg_doc, dict) else None
+    eff_mixed = mixed_precision
+    if eff_mixed == "auto":
+        eff_mixed = str(qat_doc.get("mixed_precision", "none")) if isinstance(qat_doc, dict) else "none"
+    eff_quant = quantize
+    if eff_quant == "auto":
+        eff_quant = "rtn" if isinstance(qat_doc, dict) else "seft_gn"
+    if isinstance(qat_doc, dict):
+        group_size = int(qat_doc.get("group_size", group_size))
 
     if str(base_model) == "auto":
         bb_name = encoder_cfg.get("backbone", "qwen35_08b")
@@ -433,8 +467,8 @@ def export_bundle(
     sens_lazy = None
     if sensitivities_path is not None:
         sens_lazy = mx.load(str(Path(sensitivities_path).expanduser().resolve()))
-    elif quantize in ("seft_jacobian", "seft_gn"):
-        auto_sens = arm_path / f"sensitivities_{quantize}.safetensors"
+    elif eff_quant in ("seft_jacobian", "seft_gn"):
+        auto_sens = arm_path / f"sensitivities_{eff_quant}.safetensors"
         if auto_sens.is_file():
             sens_lazy = mx.load(str(auto_sens))
 
@@ -445,11 +479,12 @@ def export_bundle(
     mlx_weights, quant_info = convert_to_mlx_weights(
         merged_f32,
         template,
-        quantize_method=quantize,
+        quantize_method=eff_quant,
         sensitivities=sens_lazy,
         group_size=group_size,
         quantize_embeddings=quantize_embeddings,
         keep_readout_fp16=keep_readout_fp16,
+        mixed_precision=eff_mixed,
         alpha_grid=alpha_grid,
         weight_dtype=mx.bfloat16,
         head_dtype=h_dt,
@@ -457,7 +492,7 @@ def export_bundle(
     del merged_f32, sens_lazy
 
     # Dry-run strict weight load right now so export fails fast on any schema mismatch!
-    if quantize != "none":
+    if eff_quant != "none":
         apply_quantized_modules(
             template,
             quant_info["quantized_modules"],
@@ -465,6 +500,7 @@ def export_bundle(
             bits=4,
             mode="affine",
             embed_dtype=mx.bfloat16,
+            module_bits=quant_info.get("module_bits") or None,
         )
     template.load_weights(list(mlx_weights.items()), strict=True)
     del template
@@ -526,7 +562,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--arm-dir", required=True, help="Colab trained arm dir containing config.json + best_delta.safetensors")
     p.add_argument("--output", required=True, help="Destination MLX bundle directory")
-    p.add_argument("--quantize", choices=["none", "rtn", "seft_jacobian", "seft_gn"], default="seft_gn")
+    p.add_argument("--quantize", choices=["auto", "none", "rtn", "seft_jacobian", "seft_gn"], default="auto")
+    p.add_argument("--mixed-precision", choices=["auto", "none", "attn_head_int8"], default="auto")
     p.add_argument("--sensitivities", help="Optional sensitivities_{seft_jacobian|seft_gn}.safetensors (auto-detected in --arm-dir if present)")
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--no-quantize-embeddings", action="store_true")
@@ -549,6 +586,7 @@ def main(argv: list[str] | None = None) -> None:
         group_size=a.group_size,
         quantize_embeddings=not a.no_quantize_embeddings,
         keep_readout_fp16=not a.quantize_readout,
+        mixed_precision=a.mixed_precision,
         head_dtype=a.head_dtype,
         empty_negative_path=a.empty_negative,
         tokenizer_path=a.tokenizer,
@@ -556,7 +594,8 @@ def main(argv: list[str] | None = None) -> None:
     q = manifest["quantization"]
     print(
         f"EXPORTED {manifest['encoder']['arm']} -> {a.output} | "
-        f"quant={q['method']} ({q['quantized_count']} layers, seft={q['seft_layers']}, rtn={q['rtn_layers']}) | "
+        f"quant={q['method']} mixed={q.get('mixed_precision','none')} "
+        f"(int4={q.get('int4_layers',0)}, int8={q.get('int8_layers',0)}, seft={q['seft_layers']}, rtn={q['rtn_layers']}) | "
         f"size={q['total_weight_mb']:.1f} MiB ({q['total_weight_gb']:.3f} GiB) | "
         f"lora_merged={manifest['merge']['lora_merged']}",
         flush=True,

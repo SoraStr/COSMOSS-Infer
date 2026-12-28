@@ -16,8 +16,41 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .comb_encoder import LoRALinear, MossCombEncoder
+
+VALID_MIXED_PROFILES = ("none", "attn_head_int8")
+
+
+def resolve_module_quant_bits(
+    mod_name: str,
+    *,
+    keep_readout_fp16: bool = True,
+    mixed_precision: str = "none",
+) -> int:
+    """Resolve target bit-width (16, 8, or 4) for a named Linear module.
+
+    - `keep_readout_fp16=True` holds `readout.*` in FP16/BF16 (16-bit).
+    - `mixed_precision='attn_head_int8'` keeps critical global spatial-routing projections
+      (the 6 Full-Attention `.self_attn.*` layers + `pyramid_tap.*` + top `head_blocks.*`)
+      in per-group symmetric INT8 while quantizing all 18 GDN layers, MLPs, and `embed_tokens`
+      to INT4.
+    """
+    if mixed_precision not in VALID_MIXED_PROFILES:
+        raise ValueError(
+            f"Unknown mixed_precision={mixed_precision!r}; expected one of {VALID_MIXED_PROFILES}"
+        )
+    clean = mod_name.replace("._orig_mod.", ".")
+    if keep_readout_fp16 and clean.startswith("readout."):
+        return 16
+    if mixed_precision == "attn_head_int8":
+        if (
+            clean.startswith(("head_blocks.", "pyramid_tap."))
+            or ".self_attn." in clean
+        ):
+            return 8
+    return 4
 
 
 def select_balanced_calib_quads(
@@ -103,63 +136,77 @@ def merge_all_lora_inplace(module: nn.Module) -> int:
     return count
 
 
-def quantize_tensor_int4_rtn(
-    weight: torch.Tensor, group_size: int = 64
+def quantize_tensor_rtn(
+    weight: torch.Tensor, group_size: int = 64, *, bits: int = 4
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Symmetric signed INT4 [-7, 7] per-group RTN quantization.
+    """Symmetric signed per-group RTN quantization (`bits=4` -> [-7,7], `bits=8` -> [-127,127]).
 
     Returns:
-      - q_int8: int8 tensor in [-7, 7] of same shape as weight
+      - q_int8: int8 tensor in [-qmax, qmax] of same shape as weight
       - scales: fp16 scales of shape [out, num_groups]
       - dequant: float32 reconstructed weight of same shape
     """
+    if bits not in (4, 8):
+        raise ValueError(f"Unsupported bits={bits}; expected 4 or 8")
+    qmax = (1 << (bits - 1)) - 1  # 7 for INT4, 127 for INT8
     w = weight.detach().float()
     orig_shape = w.shape
     if w.ndim != 2 or w.shape[1] % group_size != 0:
         # Fallback: quantize along flattened last dim padded to group_size
-        return _quantize_fallback(w, group_size)
+        return _quantize_fallback(w, group_size, qmax=qmax)
 
     rows, cols = w.shape
     ng = cols // group_size
     wg = w.view(rows, ng, group_size)
     peak = wg.abs().amax(dim=-1, keepdim=True)
-    scale = (peak / 7.0).clamp_min(1e-7).half()
-    q = (wg / scale.float()).round().clamp(-7, 7).to(torch.int8)
+    scale = (peak / float(qmax)).clamp_min(1e-7).half()
+    q = (wg / scale.float()).round().clamp(-qmax, qmax).to(torch.int8)
     deq = (q.float() * scale.float()).view(orig_shape)
     return q.view(orig_shape), scale.squeeze(-1), deq
 
 
-def _quantize_fallback(w: torch.Tensor, group_size: int):
+def quantize_tensor_int4_rtn(
+    weight: torch.Tensor, group_size: int = 64
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Symmetric signed INT4 [-7, 7] per-group RTN quantization."""
+    return quantize_tensor_rtn(weight, group_size=group_size, bits=4)
+
+
+def _quantize_fallback(w: torch.Tensor, group_size: int, *, qmax: int = 7):
     flat = w.reshape(-1)
     pad = (-flat.numel()) % group_size
     if pad:
         flat = torch.cat([flat, flat.new_zeros(pad)])
     wg = flat.view(-1, group_size)
-    scale = (wg.abs().amax(dim=-1, keepdim=True) / 7.0).clamp_min(1e-7).half()
-    q = (wg / scale.float()).round().clamp(-7, 7).to(torch.int8)
+    scale = (wg.abs().amax(dim=-1, keepdim=True) / float(qmax)).clamp_min(1e-7).half()
+    q = (wg / scale.float()).round().clamp(-qmax, qmax).to(torch.int8)
     deq = (q.float() * scale.float()).reshape(-1)[: w.numel()].view(w.shape)
     return q.reshape(-1)[: w.numel()].view(w.shape), scale.squeeze(-1), deq
 
 
-def quantize_tensor_int4_seft(
+def quantize_tensor_seft(
     weight: torch.Tensor,
     sensitivity: torch.Tensor,
     group_size: int = 64,
     *,
+    bits: int = 4,
     alpha_grid: tuple[float, ...] = (0.92, 0.96, 1.00),
     coord_rounds: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """SEFT 17-18 Intervention-Aware INT4 Quantization.
+    """SEFT 17-18 Intervention-Aware per-group INT4/INT8 quantization.
 
     1. Optimal scale clipping per group minimizing sensitivity-weighted quadratic error
        sum_i S_i * (W_i - deq(W_i))^2 (protects high-edit-Jacobian weights from clipping/rounding!).
     2. Coordinate-descent floor/ceil refinement on group scale + rounding sign bias so
        paired-edit sensitivity error is minimized with zero extra bits stored!
     """
+    if bits not in (4, 8):
+        raise ValueError(f"Unsupported bits={bits}; expected 4 or 8")
+    qmax = (1 << (bits - 1)) - 1
     w = weight.detach().float()
-    s = sensitivity.detach().float().clamp_min(1e-12)
+    s = sensitivity.detach().float().nan_to_num(nan=1.0, posinf=65504.0, neginf=1e-12).clamp(1e-12, 1e6)
     if w.ndim != 2 or w.shape[1] % group_size != 0:
-        return quantize_tensor_int4_rtn(w, group_size)
+        return quantize_tensor_rtn(w, group_size, bits=bits)
 
     rows, cols = w.shape
     ng = cols // group_size
@@ -168,14 +215,14 @@ def quantize_tensor_int4_seft(
 
     peak = wg.abs().amax(dim=-1, keepdim=True)  # [R, G, 1]
     best_err = torch.full((rows, ng), float("inf"), device=w.device, dtype=torch.float32)
-    best_scale = (peak / 7.0).clamp_min(1e-7).half()
+    best_scale = (peak / float(qmax)).clamp_min(1e-7).half()
     best_q = torch.zeros_like(wg, dtype=torch.int8)
 
     # Search clipped scales (SEFT-17 weighted Jacobian error minimization)
     for alpha in alpha_grid:
-        sc = ((peak * alpha) / 7.0).clamp_min(1e-7).half()
+        sc = ((peak * alpha) / float(qmax)).clamp_min(1e-7).half()
         sc_f = sc.float()
-        q = (wg / sc_f).round().clamp(-7, 7).to(torch.int8)
+        q = (wg / sc_f).round().clamp(-qmax, qmax).to(torch.int8)
         err = (sg * (wg - q.float() * sc_f).square()).sum(dim=-1)  # [R, G]
         better = err < best_err
         best_err = torch.where(better, err, best_err)
@@ -188,7 +235,7 @@ def quantize_tensor_int4_seft(
         num = (sg * wg * qf).sum(dim=-1, keepdim=True)
         den = (sg * qf.square()).sum(dim=-1, keepdim=True).clamp_min(1e-12)
         cand_sc = (num / den).abs().clamp_min(1e-7).half()
-        cand_q = (wg / cand_sc.float()).round().clamp(-7, 7).to(torch.int8)
+        cand_q = (wg / cand_sc.float()).round().clamp(-qmax, qmax).to(torch.int8)
         cand_err = (sg * (wg - cand_q.float() * cand_sc.float()).square()).sum(dim=-1)
         better = cand_err < best_err
         best_err = torch.where(better, cand_err, best_err)
@@ -197,6 +244,25 @@ def quantize_tensor_int4_seft(
 
     deq = (best_q.float() * best_scale.float()).view(rows, cols)
     return best_q.view(rows, cols), best_scale.squeeze(-1), deq
+
+
+def quantize_tensor_int4_seft(
+    weight: torch.Tensor,
+    sensitivity: torch.Tensor,
+    group_size: int = 64,
+    *,
+    alpha_grid: tuple[float, ...] = (0.92, 0.96, 1.00),
+    coord_rounds: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """SEFT 17-18 Intervention-Aware INT4 Quantization."""
+    return quantize_tensor_seft(
+        weight,
+        sensitivity,
+        group_size=group_size,
+        bits=4,
+        alpha_grid=alpha_grid,
+        coord_rounds=coord_rounds,
+    )
 
 
 def collect_paired_edit_sensitivities(
@@ -443,28 +509,39 @@ def apply_fake_int4_quantization(
     group_size: int = 64,
     quantize_embeddings: bool = True,
     keep_readout_fp16: bool = True,
+    mixed_precision: str = "none",
 ) -> dict[str, Any]:
-    """Quantize model weights in-place to exact INT4 dequantized values (for bit-accurate GPU eval)
-    and report exact packed INT4 byte footprint!
+    """Quantize model weights in-place to exact INT4 / mixed INT4+INT8 dequantized values
+    (for bit-accurate GPU eval) and report exact packed byte footprint!
 
-    `keep_readout_fp16=True` preserves the tiny direct-to-4096d `readout.*` projection in FP16
-    (+18 MiB @ 0.8B, +36 MiB @ 2B) to avoid 11% weight error directly at the MOSS DiT interface.
+    - `keep_readout_fp16=True` preserves the tiny direct-to-4096d `readout.*` projection in FP16
+      (+18 MiB @ 0.8B) to avoid weight error directly at the MOSS DiT interface.
+    - `mixed_precision='attn_head_int8'` upgrades the 6 Full-Attention `.self_attn.*` layers,
+      `pyramid_tap.*`, and top `head_blocks.*` to per-group symmetric INT8 (`[-127, 127]`, +30 MiB)
+      while keeping all 18 GDN layers, 24 MLPs, and `embed_tokens` in INT4.
     """
     if method not in ("rtn", "seft_jacobian", "seft_gn"):
         raise ValueError(f"Unknown INT4 method: {method}")
     if method in ("seft_jacobian", "seft_gn") and sensitivities is None:
         raise ValueError(f"{method} requires sensitivities dict")
+    if mixed_precision not in VALID_MIXED_PROFILES:
+        raise ValueError(f"Unknown mixed_precision: {mixed_precision}")
 
     merged = merge_all_lora_inplace(model)
     total_q_bytes = 0
     total_fp_bytes = 0
     quantized_layers = 0
+    int4_layers = 0
+    int8_layers = 0
     fp16_kept_layers = 0
     rel_weight_errs = []
 
     for name, mod in model.named_modules():
         if isinstance(mod, nn.Linear):
-            if keep_readout_fp16 and name.startswith("readout."):
+            bits = resolve_module_quant_bits(
+                name, keep_readout_fp16=keep_readout_fp16, mixed_precision=mixed_precision
+            )
+            if bits == 16:
                 total_fp_bytes += mod.weight.numel() * 2
                 if mod.bias is not None:
                     total_fp_bytes += mod.bias.numel() * 2
@@ -473,23 +550,31 @@ def apply_fake_int4_quantization(
             w_orig = mod.weight.detach().float().clone()
             pname = f"{name}.weight"
             if method in ("seft_jacobian", "seft_gn") and pname in sensitivities:
-                q, sc, deq = quantize_tensor_int4_seft(w_orig, sensitivities[pname], group_size)
+                q, sc, deq = quantize_tensor_seft(
+                    w_orig, sensitivities[pname], group_size, bits=bits
+                )
             else:
-                q, sc, deq = quantize_tensor_int4_rtn(w_orig, group_size)
+                q, sc, deq = quantize_tensor_rtn(w_orig, group_size, bits=bits)
             mod.weight.copy_(deq.to(mod.weight.dtype))
             err = float((deq - w_orig).norm() / w_orig.norm().clamp_min(1e-8))
             rel_weight_errs.append(err)
-            # Packed INT4 = 0.5 byte/weight + 2 bytes/scale
-            total_q_bytes += (q.numel() + 1) // 2 + sc.numel() * 2
+            # Packed INT4 = 0.5 byte/weight, INT8 = 1 byte/weight, plus 2 bytes/FP16 scale
+            w_bytes = (q.numel() + 1) // 2 if bits == 4 else q.numel()
+            total_q_bytes += w_bytes + sc.numel() * 2
             quantized_layers += 1
+            if bits == 8:
+                int8_layers += 1
+            else:
+                int4_layers += 1
             if mod.bias is not None:
                 total_fp_bytes += mod.bias.numel() * 2
         elif isinstance(mod, nn.Embedding) and quantize_embeddings and mod.weight.numel() > 100_000:
             w_orig = mod.weight.detach().float()
-            q, sc, deq = quantize_tensor_int4_rtn(w_orig, group_size)
+            q, sc, deq = quantize_tensor_rtn(w_orig, group_size, bits=4)
             mod.weight.copy_(deq.to(mod.weight.dtype))
             total_q_bytes += (q.numel() + 1) // 2 + sc.numel() * 2
             quantized_layers += 1
+            int4_layers += 1
         elif isinstance(mod, nn.Embedding):
             total_fp_bytes += mod.weight.numel() * 2
 
@@ -506,12 +591,212 @@ def apply_fake_int4_quantization(
     total_bytes = total_q_bytes + total_fp_bytes
     return {
         "method": method,
+        "mixed_precision": mixed_precision,
         "group_size": group_size,
         "keep_readout_fp16": keep_readout_fp16,
         "merged_lora": merged,
         "quantized_layers": quantized_layers,
+        "int4_layers": int4_layers,
+        "int8_layers": int8_layers,
         "fp16_kept_layers": fp16_kept_layers,
         "mean_weight_rel_l2": sum(rel_weight_errs) / max(len(rel_weight_errs), 1),
         "packed_int4_mb": total_bytes / (1024 * 1024),
         "packed_int4_gb": total_bytes / (1024**3),
     }
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Straight-Through Estimator (STE) QAT Wrappers (Bit-Exact with MLX)
+# ---------------------------------------------------------------------------
+
+
+class STEQuantLinear(nn.Module):
+    """Per-group symmetric INT4/INT8 Straight-Through Estimator Linear for QAT.
+
+    Matches `quantize_tensor_rtn(..., bits=bits, group_size=group_size)` bit-for-bit on forward
+    while maintaining full FP32 shadow weights for AdamW updates!
+    """
+
+    def __init__(self, base: nn.Linear, *, bits: int = 4, group_size: int = 64):
+        super().__init__()
+        if bits not in (4, 8):
+            raise ValueError(f"Unsupported QAT bits={bits}")
+        self.in_features = base.in_features
+        self.out_features = base.out_features
+        self.bits = bits
+        self.qmax = (1 << (bits - 1)) - 1
+        self.group_size = group_size
+        self.orig_dtype = base.weight.dtype
+        # Shadow master weight in FP32 so small QAT AdamW updates never underflow
+        self.weight = nn.Parameter(base.weight.detach().float().clone())
+        if base.bias is not None:
+            self.bias = nn.Parameter(base.bias.detach().float().clone())
+        else:
+            self.register_parameter("bias", None)
+
+    def _quantize_ste(self) -> torch.Tensor:
+        w = self.weight.float()
+        rows, cols = w.shape
+        if cols % self.group_size != 0:
+            return w
+        ng = cols // self.group_size
+        wg = w.view(rows, ng, self.group_size)
+        with torch.no_grad():
+            scale = (wg.abs().amax(dim=-1, keepdim=True) / float(self.qmax)).clamp_min(1e-7).half().float()
+            q = (wg / scale).round().clamp(-self.qmax, self.qmax)
+            w_q = (q * scale).view(rows, cols)
+        return w + (w_q - w).detach()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_ste = self._quantize_ste().to(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w_ste, b)
+
+    @torch.no_grad()
+    def to_plain_linear(self, *, snap_weights: bool = True) -> nn.Linear:
+        out = nn.Linear(
+            self.in_features,
+            self.out_features,
+            bias=self.bias is not None,
+            device=self.weight.device,
+            dtype=self.orig_dtype,
+        )
+        if snap_weights:
+            _, _, deq = quantize_tensor_rtn(self.weight, self.group_size, bits=self.bits)
+            out.weight.copy_(deq.to(self.orig_dtype))
+        else:
+            out.weight.copy_(self.weight.to(self.orig_dtype))
+        if self.bias is not None and out.bias is not None:
+            out.bias.copy_(self.bias.to(self.orig_dtype))
+        return out
+
+
+class STEQuantEmbedding(nn.Module):
+    """Frozen INT4-dequantized Embedding wrapper so QAT adapts all 24L + head to INT4 vocab noise."""
+
+    def __init__(self, base: nn.Embedding, *, group_size: int = 64):
+        super().__init__()
+        self._orig_emb = base
+        self.num_embeddings = base.num_embeddings
+        self.embedding_dim = base.embedding_dim
+        self.padding_idx = base.padding_idx
+        self.group_size = group_size
+        with torch.no_grad():
+            _, _, deq = quantize_tensor_rtn(base.weight, group_size=group_size, bits=4)
+        self.register_buffer("q_weight", deq.to(base.weight.dtype).contiguous())
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return F.embedding(input_ids, self.q_weight, padding_idx=self.padding_idx)
+
+    def to_plain_embedding(self) -> nn.Embedding:
+        return self._orig_emb
+
+
+def _set_module_by_name(root: nn.Module, name: str, new_mod: nn.Module) -> None:
+    parts = name.split(".")
+    parent: Any = root
+    for p in parts[:-1]:
+        parent = parent[int(p)] if p.isdigit() and isinstance(parent, nn.ModuleList) else getattr(parent, p)
+    leaf = parts[-1]
+    if leaf.isdigit() and isinstance(parent, nn.ModuleList):
+        parent[int(leaf)] = new_mod
+    else:
+        setattr(parent, leaf, new_mod)
+
+
+@torch.no_grad()
+def wrap_model_for_ste_qat(
+    model: MossCombEncoder,
+    *,
+    group_size: int = 64,
+    keep_readout_fp16: bool = True,
+    mixed_precision: str = "attn_head_int8",
+    quantize_embeddings: bool = True,
+    seft_warm_sensitivities: dict[str, torch.Tensor] | None = None,
+) -> dict[str, int]:
+    """Merge any LoRA adapters and wrap all quantized Linear layers in `STEQuantLinear`
+    (plus frozen INT4 `STEQuantEmbedding`) for end-to-end STE QAT!
+
+    If `seft_warm_sensitivities` is provided, nudges initial shadow weights toward the
+    Theorem-5 SEFT-GN optimal group scales before QAT begins.
+    """
+    merged = merge_all_lora_inplace(model)
+    n_int4 = 0
+    n_int8 = 0
+    n_fp16 = 0
+    n_emb = 0
+    targets: list[tuple[str, nn.Module]] = []
+    for name, mod in list(model.named_modules()):
+        if isinstance(mod, (nn.Linear, nn.Embedding)):
+            targets.append((name, mod))
+
+    for name, mod in targets:
+        if isinstance(mod, nn.Linear):
+            bits = resolve_module_quant_bits(
+                name, keep_readout_fp16=keep_readout_fp16, mixed_precision=mixed_precision
+            )
+            if bits == 16:
+                if mod.weight.dtype != torch.float32:
+                    mod.weight.data = mod.weight.data.float()
+                if mod.bias is not None and mod.bias.dtype != torch.float32:
+                    mod.bias.data = mod.bias.data.float()
+                mod.weight.requires_grad_(True)
+                if mod.bias is not None:
+                    mod.bias.requires_grad_(True)
+                n_fp16 += 1
+                continue
+            if mod.weight.shape[1] % group_size != 0:
+                continue
+            # Optional Theorem-5 SEFT-GN scale warm-start: clip extreme non-sensitive outliers gently
+            pname = f"{name}.weight"
+            if seft_warm_sensitivities is not None and pname in seft_warm_sensitivities:
+                w_orig = mod.weight.detach().float()
+                _, sc_seft, _ = quantize_tensor_seft(
+                    w_orig, seft_warm_sensitivities[pname], group_size=group_size, bits=bits
+                )
+                qmax = float((1 << (bits - 1)) - 1)
+                lim = (sc_seft.float().unsqueeze(-1) * qmax).expand(
+                    w_orig.shape[0], w_orig.shape[1] // group_size, group_size
+                ).reshape_as(w_orig)
+                mod.weight.copy_(w_orig.clamp(-lim, lim).to(mod.weight.dtype))
+            ste_mod = STEQuantLinear(mod, bits=bits, group_size=group_size)
+            _set_module_by_name(model, name, ste_mod)
+            if bits == 8:
+                n_int8 += 1
+            else:
+                n_int4 += 1
+        elif isinstance(mod, nn.Embedding) and quantize_embeddings and mod.weight.numel() > 100_000:
+            _set_module_by_name(model, name, STEQuantEmbedding(mod, group_size=group_size))
+            n_emb += 1
+
+    # Ensure non-embedding norms/gates/A_log/dt_bias remain trainable in FP32 during QAT
+    for name, p in model.named_parameters():
+        if name.startswith("backbone.embed_tokens"):
+            p.requires_grad_(False)
+        else:
+            if p.dtype != torch.float32:
+                p.data = p.data.float()
+            p.requires_grad_(True)
+
+    return {
+        "merged_lora": merged,
+        "ste_int4": n_int4,
+        "ste_int8": n_int8,
+        "fp16_readout": n_fp16,
+        "frozen_int4_emb": n_emb,
+    }
+
+
+@torch.no_grad()
+def unwrap_ste_qat_inplace(model: MossCombEncoder, *, snap_weights: bool = True) -> int:
+    """Restore `STEQuantLinear` -> `nn.Linear` (optionally snapped to exact INT4/INT8 grid)
+    and `STEQuantEmbedding` -> original `nn.Embedding`.
+    """
+    unwrapped = 0
+    for name, mod in list(model.named_modules()):
+        if isinstance(mod, STEQuantLinear):
+            _set_module_by_name(model, name, mod.to_plain_linear(snap_weights=snap_weights))
+            unwrapped += 1
+        elif isinstance(mod, STEQuantEmbedding):
+            _set_module_by_name(model, name, mod.to_plain_embedding())
+    return unwrapped

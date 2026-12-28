@@ -38,9 +38,19 @@ from .batched_render import (
     write_json,
 )
 from .comb_encoder import (
+    EncoderConfig,
     MossCombEncoder,
     default_config_for_arm,
     load_qwen_text_backbone,
+)
+from .quantize_seft import (
+    VALID_MIXED_PROFILES,
+    collect_output_edit_gn_sensitivities,
+    quantize_tensor_rtn,
+    select_balanced_calib_quads,
+    STEQuantLinear,
+    unwrap_ste_qat_inplace,
+    wrap_model_for_ste_qat,
 )
 from .seft_data import EDIT_OPS, TeacherFeatureBank
 
@@ -75,9 +85,10 @@ class TrainConfig:
     w_slot_div: float = 0.015
     w_fp: float = 0.02
     w_sink_band: float = 0.05
-    body_raw_end_weight: float = 1.0  # set to 0.15 on v3_* to anneal body raw_loss while keeping suffix=1.0
-    dit_probe_layers: tuple[int, ...] = (0, 14, 28)  # (0, 10, 21, 31, 41) for v3_*
-    enable_seft_loss: bool = False  # True automatically for arm4; opt-in via --seft-loss for v2/v3 arms
+    body_raw_end_weight: float = 1.0  # set to 0.25 on v4_* (0.02 on v3_*) to anneal body raw_loss while keeping suffix=1.0
+    dit_probe_layers: tuple[int, ...] = (0, 14, 28)  # (0..41) with sample_probes_per_step=5 for v4_*
+    sample_probes_per_step: int = 0  # 0 = use all probe_layers; >0 = stratified random subset per step
+    enable_seft_loss: bool = False  # True automatically for arm4; opt-in via --seft-loss for v2/v3/v4 arms
     eval_every: int = 300
     backbone_mode: str = "lora"
     lora_rank: int = 32
@@ -86,6 +97,13 @@ class TrainConfig:
     compile_head: bool = False
     grad_checkpoint: bool = False
     length_bucketed: bool = True
+    # Optional end-to-end STE QAT post-training phase (saves clean sibling dir `<arm_tag>_qat`)
+    qat_steps: int = 0
+    qat_lr_scale: float = 0.20
+    qat_mixed_precision: str = "attn_head_int8"
+    qat_group_size: int = 64
+    qat_eval_every: int = 200
+    qat_warm_seft_gn: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -104,14 +122,21 @@ class MultiDepthDiTReadout(nn.Module):
     Total VRAM: < 250 MiB!
     """
 
-    def __init__(self, dit, probe_layers: tuple[int, ...] = (0, 14, 28)):
+    def __init__(
+        self,
+        dit,
+        probe_layers: tuple[int, ...] = (0, 14, 28),
+        *,
+        sample_probes_per_step: int = 0,
+    ):
         super().__init__()
         self.text_embedder = dit.text_embedder.eval().requires_grad_(False)
         self.rope = dit.rope
-        self.probe_layers = probe_layers
+        self.probe_layers = tuple(probe_layers)
+        self.sample_probes_per_step = int(sample_probes_per_step)
         self.heads = dit.layers[0].heads
         self.probes = nn.ModuleList()
-        for idx in probe_layers:
+        for idx in self.probe_layers:
             blk = dit.layers[idx]
             probe = nn.ModuleDict(
                 {
@@ -182,12 +207,32 @@ class MultiDepthDiTReadout(nn.Module):
             x = x * vm_f
         return x
 
+    def select_probe_indices(self, step_idx: int) -> list[int]:
+        """Select active probe indices for `step_idx`.
+
+        When `sample_probes_per_step > 0` and `< len(probes)` (e.g. 5 of all 42 DiT layers),
+        performs deterministic stratified random depth sampling so student & teacher see the
+        EXACT same 5 strata on `step_idx` while covering all 42 layers uniformly over training!
+        """
+        total = len(self.probes)
+        k = self.sample_probes_per_step
+        if k <= 0 or k >= total:
+            return list(range(total))
+        rng = random.Random(step_idx * 1_000_003 + 17)
+        chosen: list[int] = []
+        for s_i in range(k):
+            lo = (s_i * total) // k
+            hi = ((s_i + 1) * total) // k
+            chosen.append(rng.randrange(lo, max(lo + 1, hi)))
+        return chosen
+
     def multidepth_kv(self, z_3072: torch.Tensor, step_idx: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Compute (K, V) projections at early/mid/deep DiT blocks for a sampled diffusion timestep."""
+        """Compute (K, V) projections at sampled early/mid/deep DiT blocks for a sampled timestep."""
         tm = self.time_mods[step_idx % self.time_mods.shape[0]]
         shift_a, scale_a = tm[0], tm[1]
         outputs: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for probe in self.probes:
+        for p_idx in self.select_probe_indices(step_idx):
+            probe = self.probes[p_idx]
             w_dtype = probe["k"].weight.dtype
             h = (probe["norm1"](z_3072).float() * (1.0 + scale_a) + shift_a).to(w_dtype)
             k = probe["k_norm"](probe["k"](h).unflatten(-1, (self.heads, -1))).flatten(2)
@@ -199,10 +244,16 @@ class MultiDepthDiTReadout(nn.Module):
 def build_multidepth_readout(
     device: str = "cuda",
     probe_layers: tuple[int, ...] = (0, 14, 28),
+    *,
+    sample_probes_per_step: int = 0,
 ) -> MultiDepthDiTReadout:
     api = load_pinned_pipeline_module()
     dit = load_moss_component(api, "transformer", device=device)
-    readout = MultiDepthDiTReadout(dit, probe_layers=probe_layers).to(device)
+    if probe_layers == (-1,):
+        probe_layers = tuple(range(len(dit.layers)))
+    readout = MultiDepthDiTReadout(
+        dit, probe_layers=probe_layers, sample_probes_per_step=sample_probes_per_step
+    ).to(device)
     # Free all other transformer blocks immediately!
     del dit
     if torch.cuda.is_available():
@@ -603,6 +654,266 @@ def evaluate_dev(
     return results
 
 
+def _build_adamw_param_groups(
+    model: MossCombEncoder,
+    *,
+    head_lr: float,
+    backbone_lr: float,
+    weight_decay: float,
+) -> list[dict[str, Any]]:
+    """Build differential-LR AdamW groups with zero weight decay on 1D/norm/bias/GDN decay params."""
+    head_decay, head_nodecay = [], []
+    bb_decay, bb_nodecay = [], []
+    for n, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        clean = n.replace("._orig_mod.", ".")
+        no_decay = (
+            p.ndim <= 1
+            or clean.endswith((".bias", ".A_log", ".dt_bias"))
+            or "norm" in clean
+            or "embed" in clean
+        )
+        if clean.startswith("backbone."):
+            (bb_nodecay if no_decay else bb_decay).append(p)
+        else:
+            (head_nodecay if no_decay else head_decay).append(p)
+
+    groups: list[dict[str, Any]] = []
+    if head_decay:
+        groups.append({"params": head_decay, "lr": head_lr, "base_lr": head_lr, "weight_decay": weight_decay})
+    if head_nodecay:
+        groups.append({"params": head_nodecay, "lr": head_lr, "base_lr": head_lr, "weight_decay": 0.0})
+    if bb_decay:
+        groups.append({"params": bb_decay, "lr": backbone_lr, "base_lr": backbone_lr, "weight_decay": weight_decay})
+    if bb_nodecay:
+        groups.append({"params": bb_nodecay, "lr": backbone_lr, "base_lr": backbone_lr, "weight_decay": 0.0})
+    return groups
+
+
+def _unwrap_compiled_submodules(model: MossCombEncoder) -> None:
+    """Restore raw nn.Module references if `torch.compile` wrapped submodules (needed before QAT)."""
+    hb = model.head_blocks
+    if isinstance(hb, nn.ModuleList):
+        for idx in range(len(hb)):
+            if hasattr(hb[idx], "_orig_mod"):
+                hb[idx] = hb[idx]._orig_mod
+    elif hb is not None:
+        for child_name in list(hb._modules.keys()):
+            child = getattr(hb, child_name)
+            if child is not None and hasattr(child, "_orig_mod"):
+                setattr(hb, child_name, child._orig_mod)
+    if model.pyramid_tap is not None and hasattr(model.pyramid_tap, "_orig_mod"):
+        model.pyramid_tap = model.pyramid_tap._orig_mod
+    if hasattr(model.readout, "_orig_mod"):
+        model.readout = model.readout._orig_mod
+
+
+@torch.no_grad()
+def _snapped_qat_state_dict(model: MossCombEncoder) -> dict[str, torch.Tensor]:
+    """Export snapped INT4/INT8 QAT weights without mutating live FP32 shadow weights in memory."""
+    sd = model.trainable_state_dict()
+    for name, mod in model.named_modules():
+        if isinstance(mod, STEQuantLinear):
+            clean = name.replace("._orig_mod.", ".")
+            w_key = f"{clean}.weight"
+            _, _, deq = quantize_tensor_rtn(mod.weight, mod.group_size, bits=mod.bits)
+            if clean.startswith("backbone."):
+                sd[w_key] = deq.detach().cpu().to(torch.bfloat16).contiguous()
+            else:
+                sd[w_key] = deq.detach().cpu().to(torch.float32).contiguous()
+    return sd
+
+
+def run_ste_qat_phase(
+    model: MossCombEncoder,
+    bank: TeacherFeatureBank,
+    out_dir: Path,
+    tcfg: TrainConfig,
+    *,
+    dit_readout: MultiDepthDiTReadout | None = None,
+    device: str = "cuda",
+    arm_tag: str | None = None,
+) -> dict[str, Any]:
+    """Run end-to-end STE QAT on a trained model, saving a clean sibling dir `<arm_tag>_qat`."""
+    if tcfg.qat_mixed_precision not in VALID_MIXED_PROFILES:
+        raise ValueError(f"Unknown qat_mixed_precision: {tcfg.qat_mixed_precision}")
+    dev = torch.device(device)
+    rng = random.Random(tcfg.seed + 7777)
+    base_tag = arm_tag or tcfg.arm
+    qat_tag = f"{base_tag}_qat"
+    _unwrap_compiled_submodules(model)
+
+    # Optional Theorem-5 SEFT-GN warm-start before wrapping STEQuantLinear
+    warm_sens = None
+    if tcfg.qat_warm_seft_gn and bank.quads.get("dev"):
+        dev_quads = select_balanced_calib_quads(bank.quads.get("dev", []), target_quads=28)
+        if dev_quads:
+            calib_batches = []
+            for start in range(0, len(dev_quads), 4):
+                sub_q = dev_quads[start : start + 4]
+                ids = [idx for q in sub_q for idx in q["indices"]]
+                calib_batches.append(bank.collate(ids, dev))
+            warm_sens = collect_output_edit_gn_sensitivities(
+                model, calib_batches, dit_readout=dit_readout, num_loops=tcfg.eval_loops
+            )
+            print(f"QAT_SEFT_GN_WARMSTART {qat_tag}: calibrated {len(warm_sens)} layers", flush=True)
+
+    wrap_stats = wrap_model_for_ste_qat(
+        model,
+        group_size=tcfg.qat_group_size,
+        keep_readout_fp16=True,
+        mixed_precision=tcfg.qat_mixed_precision,
+        quantize_embeddings=True,
+        seft_warm_sensitivities=warm_sens,
+    )
+    del warm_sens
+    # After merge + QAT, checkpoint holds all 24L + head weights -> record backbone_mode='full'
+    qat_ecfg = EncoderConfig(**{**model.cfg.to_dict(), "pyramid_taps": model.cfg.pyramid_taps, "backbone_mode": "full"})
+    print(f"QAT_INIT {qat_tag}: {wrap_stats}", flush=True)
+
+    qat_head_lr = tcfg.head_lr * tcfg.qat_lr_scale
+    qat_bb_lr = tcfg.backbone_lr * tcfg.qat_lr_scale
+    param_groups = _build_adamw_param_groups(
+        model, head_lr=qat_head_lr, backbone_lr=qat_bb_lr, weight_decay=tcfg.weight_decay
+    )
+    optim = torch.optim.AdamW(
+        param_groups, betas=(0.9, 0.95), fused=(dev.type == "cuda")
+    )
+
+    # During QAT, lock body_raw_end_weight directly at its post-anneal value (no second warmup)
+    qat_tcfg = TrainConfig(
+        **{
+            **asdict(tcfg),
+            "steps": tcfg.qat_steps,
+            "dit_probe_layers": tcfg.dit_probe_layers,
+            "w_raw": tcfg.w_raw,
+            "body_raw_end_weight": tcfg.body_raw_end_weight,
+        }
+    )
+
+    qat_dir = out_dir / qat_tag
+    qat_dir.mkdir(parents=True, exist_ok=True)
+    best_path = qat_dir / "best_delta.safetensors"
+    qat_meta = {
+        "mixed_precision": tcfg.qat_mixed_precision,
+        "group_size": tcfg.qat_group_size,
+        "keep_readout_fp16": True,
+        "quantize_embeddings": True,
+        "qat_steps": tcfg.qat_steps,
+        "wrap_stats": wrap_stats,
+    }
+    write_json(
+        qat_dir / "config.json",
+        {
+            "arm_tag": qat_tag,
+            "encoder": qat_ecfg.to_dict(),
+            "train": asdict(qat_tcfg),
+            "qat": qat_meta,
+            "params": model.parameter_summary(),
+        },
+    )
+
+    # Baseline dev score right after QAT wrap (step 0)
+    def _score_dev(dev_res: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        key_t = f"T{tcfg.eval_loops}" if model.cfg.is_looped else "T1"
+        cur = dev_res[key_t]
+        ref_val = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"]
+        if tcfg.body_raw_end_weight < 0.5 and cur["refiner_rmse"] is not None:
+            sc = 0.55 * ref_val + 0.30 * cur["suffix_rmse"] + 0.15 * cur["body_rmse"]
+        else:
+            sc = 0.50 * cur["body_rmse"] + 0.30 * cur["suffix_rmse"] + 0.20 * ref_val
+        return sc, cur
+
+    dev0 = evaluate_dev(model, bank, dit_readout, qat_tcfg, dev, loop_counts=(tcfg.eval_loops,))
+    best_score, cur0 = _score_dev(dev0)
+    best_step = 0
+    atomic_write(best_path, lambda p: save_file(_snapped_qat_state_dict(model), str(p)))
+    history: list[dict[str, Any]] = [{"step": 0, "score": best_score, "dev": dev0}]
+    print(
+        f"  QAT_DEV [{qat_tag}] step 0: body={cur0['body_rmse']:.4f} "
+        f"suffix={cur0['suffix_rmse']:.4f} ref={cur0['refiner_rmse']} cos={cur0['body_cos']:.4f}",
+        flush=True,
+    )
+
+    train_quads = bank.quads.get("train", [])
+    bucket_queue: list[list[int]] = []
+    t_start = time.perf_counter()
+
+    for step in range(1, tcfg.qat_steps + 1):
+        model.train()
+        for pg in optim.param_groups:
+            pg["lr"] = cosine_lr(step - 1, tcfg.qat_steps, pg["base_lr"], warmup_ratio=0.05)
+
+        use_quad = bool(train_quads) and (step % tcfg.quad_every == 0)
+        if use_quad:
+            chosen = rng.sample(train_quads, min(tcfg.quad_batch, len(train_quads)))
+            indices = [idx for q in chosen for idx in q["indices"]]
+            quad_ops = [int(q["op_id"]) for q in chosen]
+        elif tcfg.length_bucketed:
+            if not bucket_queue:
+                bucket_queue = build_length_bucketed_batches(
+                    bank.train_indices, bank.lengths, tcfg.batch_size, rng
+                )
+            indices = bucket_queue.pop()
+            quad_ops = None
+        else:
+            indices = rng.sample(bank.train_indices, min(tcfg.batch_size, len(bank.train_indices)))
+            quad_ops = None
+
+        batch = bank.collate(indices, dev)
+        loops_t = rng.randint(tcfg.loop_min, tcfg.loop_max) if model.cfg.is_looped else None
+        optim.zero_grad(set_to_none=True)
+        # Pass step_idx = tcfg.steps + step so body_raw_anneal stays locked at body_raw_end_weight
+        # while still cycling stratified DiT probe layers cleanly!
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+            loss, metrics = compute_step_loss(
+                model, batch, dit_readout, tcfg, tcfg.steps + step, num_loops=loops_t, quad_op_ids=quad_ops
+            )
+        loss.backward()
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip))
+        optim.step()
+
+        if step == 1 or step % 50 == 0 or step == tcfg.qat_steps:
+            print(
+                f"[{qat_tag}] step {step}/{tcfg.qat_steps} "
+                f"loss={metrics['total']:.4f} raw={metrics['raw']:.4f} ref={metrics['refiner']:.4f} "
+                f"kv={metrics['kv_multi']:.4f} gn={grad_norm:.2f} ({time.perf_counter() - t_start:.1f}s)",
+                flush=True,
+            )
+
+        if step % tcfg.qat_eval_every == 0 or step == tcfg.qat_steps:
+            dev_res = evaluate_dev(model, bank, dit_readout, qat_tcfg, dev, loop_counts=(tcfg.eval_loops,))
+            score, cur = _score_dev(dev_res)
+            history.append({"step": step, "score": score, "dev": dev_res, "train_metrics": metrics})
+            if score < best_score:
+                best_score = score
+                best_step = step
+                atomic_write(best_path, lambda p: save_file(_snapped_qat_state_dict(model), str(p)))
+            print(
+                f"  QAT_DEV [{qat_tag}] step {step}: body={cur['body_rmse']:.4f} "
+                f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']} "
+                f"cos={cur['body_cos']:.4f} (best={best_score:.4f}@{best_step})",
+                flush=True,
+            )
+            write_json(qat_dir / "history.json", history)
+
+    unwrap_ste_qat_inplace(model, snap_weights=True)
+    qat_summary = {
+        "arm_tag": qat_tag,
+        "arm": tcfg.arm,
+        "backbone": tcfg.backbone,
+        "qat": qat_meta,
+        "best_step": best_step,
+        "best_score": best_score,
+        "elapsed_seconds": time.perf_counter() - t_start,
+        "checkpoint": str(best_path),
+    }
+    write_json(qat_dir / "summary.json", qat_summary)
+    print(f"QAT_DONE {qat_tag}: best={best_score:.4f}@{best_step}", flush=True)
+    return qat_summary
+
+
 def train_arm(
     bank: TeacherFeatureBank,
     out_dir: Path,
@@ -688,19 +999,14 @@ def train_arm(
         except Exception as exc:
             print(f"COMPILE_HEAD_FALLBACK: {exc}", flush=True)
 
-    # Differential LR parameter groups: backbone adaptation vs new COMB/readout head
-    bb_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("backbone.")]
-    head_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("backbone.")]
-    param_groups = []
-    if head_params:
-        param_groups.append({"params": head_params, "lr": tcfg.head_lr, "base_lr": tcfg.head_lr})
-    if bb_params:
-        param_groups.append({"params": bb_params, "lr": tcfg.backbone_lr, "base_lr": tcfg.backbone_lr})
+    # Differential LR parameter groups (zero weight decay on 1D/norms/biases/GDN A_log & dt_bias)
+    param_groups = _build_adamw_param_groups(
+        model, head_lr=tcfg.head_lr, backbone_lr=tcfg.backbone_lr, weight_decay=tcfg.weight_decay
+    )
 
     optim = torch.optim.AdamW(
         param_groups,
         betas=(0.9, 0.95),
-        weight_decay=tcfg.weight_decay,
         fused=(dev.type == "cuda"),
     )
 
@@ -782,8 +1088,8 @@ def train_arm(
             cur = dev_res[key_t]
             ref_val = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"]
             if tcfg.body_raw_end_weight < 0.5 and cur["refiner_rmse"] is not None:
-                # v3 DiT-native selection: prioritize Refiner & suffix fidelity over annealed causal body raw RMSE
-                score = 0.55 * ref_val + 0.35 * cur["suffix_rmse"] + 0.10 * cur["body_rmse"]
+                # v3/v4 DiT-native selection: prioritize Refiner & suffix fidelity while preventing body drift
+                score = 0.55 * ref_val + 0.30 * cur["suffix_rmse"] + 0.15 * cur["body_rmse"]
             else:
                 score = 0.50 * cur["body_rmse"] + 0.30 * cur["suffix_rmse"] + 0.20 * ref_val
             entry = {"step": step, "score": score, "dev": dev_res, "train_metrics": metrics}
@@ -823,4 +1129,21 @@ def train_arm(
     }
     write_json(arm_dir / "summary.json", summary)
     print(f"TRAIN_DONE {tag}: best={best_score:.4f}@{best_step} T-sweep={t_sweep}", flush=True)
+
+    # Optional end-to-end STE QAT post-training phase (saves clean sibling `<tag>_qat` dir!)
+    if tcfg.qat_steps > 0:
+        # Free main-stage AdamW buffers before QAT allocates its own FP32 optimizer
+        del optim
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        summary["qat_summary"] = run_ste_qat_phase(
+            model,
+            bank,
+            out_dir,
+            tcfg,
+            dit_readout=dit_readout,
+            device=device,
+            arm_tag=tag,
+        )
+        write_json(arm_dir / "summary.json", summary)
     return summary

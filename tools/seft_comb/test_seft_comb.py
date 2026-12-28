@@ -1166,5 +1166,189 @@ class TestV3And2BAndBugFixes(unittest.TestCase):
             self.assertGreater(cos, 0.9998, f"Liquid-H6 prompt {i} cos={cos}")
 
 
+class TestV4ZeroEightB(unittest.TestCase):
+    def test_v4_pyramid_bidir4_identity_full_fp32_master_and_compact_save(self):
+        torch.manual_seed(41)
+        bb = ToyBackbone(64, 64, 4).to(dtype=torch.bfloat16)
+        cfg = default_config_for_arm(
+            "v4_pyramid_bidir4",
+            dim=64,
+            out_dim=48,
+            heads=4,
+            mlp_dim=128,
+            readout_hidden=64,
+            pyramid_taps=(1, 2),
+            backbone_mode="full",
+        )
+        m = MossCombEncoder(cfg, bb)
+        self.assertEqual(len(m.head_blocks), 4)
+        self.assertEqual(m.pyramid_tap_indices, (1, 2))
+        # Frozen embed_tokens stays BF16; all trainable 24L weights promoted to FP32 master precision!
+        self.assertFalse(m.backbone.embed_tokens.weight.requires_grad)
+        self.assertEqual(m.backbone.embed_tokens.weight.dtype, torch.bfloat16)
+        self.assertTrue(m.backbone.layers[0].self_attn["q_proj"].weight.requires_grad)
+        self.assertEqual(m.backbone.layers[0].self_attn["q_proj"].weight.dtype, torch.float32)
+
+        # Compact save stores 2D backbone weights in BF16 (half the bytes of FP32) while keeping norms FP32
+        sd = m.trainable_state_dict()
+        self.assertEqual(sd["backbone.layers.0.self_attn.q_proj.weight"].dtype, torch.bfloat16)
+        self.assertEqual(sd["backbone.norm.weight"].dtype, torch.float32)
+        self.assertNotIn("backbone.embed_tokens.weight", sd)
+
+        # Zero-init identity check against v2_keep24_base on identical backbone & readout
+        bb_base = ToyBackbone(64, 64, 4)
+        bb_base.load_state_dict(bb.float().state_dict())
+        mb = MossCombEncoder(
+            default_config_for_arm(
+                "v2_keep24_base", dim=64, out_dim=48, heads=4, mlp_dim=128, readout_hidden=64, backbone_mode="frozen"
+            ),
+            bb_base,
+        ).eval()
+        m.eval()
+        m.readout.load_state_dict(mb.readout.state_dict())
+        ids = torch.randint(1, 64, (2, 16))
+        mask = torch.ones(2, 16, dtype=torch.bool)
+        roles = build_role_ids(torch.tensor([16, 16]), 16)
+        with torch.no_grad():
+            p_base = mb(ids, mask, roles)["pred"]
+            p_v4 = m(ids, mask, roles)["pred"]
+        self.assertLess(float((p_v4 - p_base).abs().max()), 5e-3)
+
+        # Real-scale 0.8B param check: bidir4 head = ~61.9M over base (total ~826M, <0.53 GiB mixed INT4/INT8)
+        dummy_08b = ToyBackbone(vocab_size=32, dim=1024, num_layers=24)
+        m_real = MossCombEncoder(default_config_for_arm("v4_pyramid_bidir4", backbone="qwen35_08b"), dummy_08b)
+        self.assertEqual(len(m_real.head_blocks), 4)
+        self.assertEqual(m_real.pyramid_tap_indices, (11, 15, 19))
+        self.assertAlmostEqual(m_real.parameter_summary()["head_params"] / 1e6, 74.5, delta=1.5)
+
+    def test_stratified_42layer_dit_probe_sampling(self):
+        mini_dit = _MiniMOSSDiT(dim=32, ffn_dim=64, heads=4, layers=10, text_dim=32, freq_dim=16)
+        readout = MultiDepthDiTReadout(mini_dit, probe_layers=tuple(range(10)), sample_probes_per_step=5).eval()
+        seen = set()
+        for step in range(1, 40):
+            idxs = readout.select_probe_indices(step)
+            self.assertEqual(len(idxs), 5)
+            self.assertEqual(len(set(idxs)), 5)
+            # Stratified: one layer per [0..1], [2..3], [4..5], [6..7], [8..9]
+            for s_i, idx in enumerate(idxs):
+                self.assertGreaterEqual(idx, s_i * 2)
+                self.assertLess(idx, (s_i + 1) * 2)
+            # Deterministic across student/teacher calls on same step_idx
+            self.assertEqual(idxs, readout.select_probe_indices(step))
+            seen.update(idxs)
+        self.assertEqual(seen, set(range(10)))
+
+    def test_mixed_precision_int4_int8_and_ste_qat_roundtrip(self):
+        from seft_comb.quantize_seft import (
+            apply_fake_int4_quantization,
+            quantize_tensor_rtn,
+            resolve_module_quant_bits,
+            unwrap_ste_qat_inplace,
+            wrap_model_for_ste_qat,
+        )
+
+        # 1. Bit-routing checks
+        self.assertEqual(resolve_module_quant_bits("readout.out", keep_readout_fp16=True, mixed_precision="attn_head_int8"), 16)
+        self.assertEqual(resolve_module_quant_bits("head_blocks.0.qkv", mixed_precision="attn_head_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("pyramid_tap.proj", mixed_precision="attn_head_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.3.self_attn.q_proj", mixed_precision="attn_head_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.0.linear_attn.in_proj_qkv", mixed_precision="attn_head_int8"), 4)
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.3.mlp.gate_proj", mixed_precision="attn_head_int8"), 4)
+
+        # 2. INT8 error << INT4 error on same weight matrix
+        torch.manual_seed(7)
+        w = torch.randn(64, 128) * 0.1
+        _, _, deq4 = quantize_tensor_rtn(w, group_size=64, bits=4)
+        _, _, deq8 = quantize_tensor_rtn(w, group_size=64, bits=8)
+        self.assertLess(float((deq8 - w).norm()), 0.1 * float((deq4 - w).norm()))
+
+        # 3. End-to-end STE QAT: gradients flow, loss drops, and snapped export has ~0 quantization jump!
+        cfg = default_config_for_arm(
+            "v4_pyramid_bidir4",
+            dim=64,
+            out_dim=64,
+            heads=4,
+            mlp_dim=128,
+            readout_hidden=64,
+            pyramid_taps=(0,),
+            backbone_mode="full",
+        )
+        m = MossCombEncoder(cfg, ToyBackbone(128, 64, 2))
+        stats = wrap_model_for_ste_qat(
+            m, group_size=64, keep_readout_fp16=True, mixed_precision="attn_head_int8", quantize_embeddings=False
+        )
+        self.assertGreater(stats["ste_int8"], 0)
+        self.assertGreater(stats["ste_int4"], 0)
+        self.assertEqual(stats["fp16_readout"], 2)
+
+        ids = torch.randint(1, 128, (2, 16))
+        mask = torch.ones(2, 16, dtype=torch.bool)
+        roles = build_role_ids(torch.tensor([16, 16]), 16)
+        target = torch.randn(2, 16, 64)
+        opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], lr=3e-3)
+        loss0 = None
+        for _ in range(12):
+            opt.zero_grad()
+            pred = m(ids, mask, roles)["pred"]
+            loss = (pred - target).square().mean()
+            if loss0 is None:
+                loss0 = float(loss.item())
+            loss.backward()
+            opt.step()
+        self.assertLess(float(loss.item()), 0.7 * loss0)
+
+        # Unwrap snapped -> applying exact mixed RTN quantization yields ~0.0 weight error & ~0.0 output drift!
+        m.eval()
+        with torch.no_grad():
+            pred_qat = m(ids, mask, roles)["pred"].clone()
+        unwrap_ste_qat_inplace(m, snap_weights=True)
+        q_res = apply_fake_int4_quantization(
+            m, method="rtn", group_size=64, quantize_embeddings=False, keep_readout_fp16=True, mixed_precision="attn_head_int8"
+        )
+        self.assertLess(q_res["mean_weight_rel_l2"], 1e-4)
+        with torch.no_grad():
+            pred_post = m(ids, mask, roles)["pred"]
+        self.assertLess(float((pred_post - pred_qat).abs().max()), 1e-4)
+
+    def test_v4_hard_compositional_data_disjointness_and_json_validity(self):
+        import json
+        from seft_comb.factorial_eval import EVAL_FAMILIES, fingerprint
+        from seft_comb.seft_data import (
+            TRAIN_FAMILIES,
+            forbidden_eval_fingerprints,
+            generate_hard_compositional_prompts,
+        )
+
+        # All 36 train families are 100% disjoint from EVAL_FAMILIES nouns & titles
+        eval_nouns = set()
+        for f in EVAL_FAMILIES:
+            eval_nouns.update([f[0][1:], f[1], f[2][1:], f[3], f[8], f[9]])
+        for tf in TRAIN_FAMILIES:
+            self.assertNotIn(tf[0][1:], eval_nouns)
+            self.assertNotIn(tf[1], eval_nouns)
+            self.assertNotIn(tf[2][1:], eval_nouns)
+            self.assertNotIn(tf[3], eval_nouns)
+            self.assertNotIn(tf[8], eval_nouns)
+            self.assertNotIn(tf[9], eval_nouns)
+
+        htr, hdv = generate_hard_compositional_prompts(num_train_hard=80, num_dev_hard=20)
+        self.assertEqual(len(htr), 80)
+        self.assertEqual(len(hdv), 20)
+        bad = forbidden_eval_fingerprints()
+        fps = set()
+        json_count = 0
+        for row in htr + hdv:
+            fp = fingerprint(row["prompt"])
+            self.assertNotIn(fp, bad)
+            self.assertNotIn(fp, fps)
+            fps.add(fp)
+            if row["source"] == "hard_json_poster":
+                parsed = json.loads(row["prompt"])
+                self.assertIn("items", parsed)
+                self.assertGreaterEqual(len(parsed["items"]), 3)
+                json_count += 1
+        self.assertEqual(json_count, 25)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,7 @@ VALID_ARMS = (
     "v2_keep24_comb_v2",
     "v3_pyramid_bidir2",
     "v3_pyramid_comb",
+    "v4_pyramid_bidir4",
 )
 
 
@@ -1026,8 +1027,8 @@ class SeftCombMLXModel(nn.Module):
 
         self.backbone = Qwen3_5ReferenceBackbone(self.text_config)
 
-        # Resolve upper Full-Attention pyramid tap indices for v3_* arms
-        if arm in ("v3_pyramid_bidir2", "v3_pyramid_comb"):
+        # Resolve upper Full-Attention pyramid tap indices for v3/v4 arms
+        if arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4"):
             n_layers = len(self.backbone.layers)
             raw_taps = tuple(int(i) for i in self.encoder_cfg.get("pyramid_taps", (11, 15, 19)))
             valid_taps = tuple(i for i in raw_taps if 0 <= i < n_layers - 1)
@@ -1048,10 +1049,11 @@ class SeftCombMLXModel(nn.Module):
                 BidirTransformerBlock(self.dim, self.heads, int(self.encoder_cfg["mlp_dim"]))
                 for _ in range(int(self.encoder_cfg.get("bidir_depth", 4)))
             ]
-        elif arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
+        elif arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
+            default_depth = 4 if arm == "v4_pyramid_bidir4" else 2
             self.head_blocks = [
                 ZeroInitResidualBidirBlock(self.dim, self.heads, int(self.encoder_cfg["mlp_dim"]))
-                for _ in range(int(self.encoder_cfg.get("bidir_depth", 2)))
+                for _ in range(int(self.encoder_cfg.get("bidir_depth", default_depth)))
             ]
         elif arm == "arm2_loop_bidir":
             self.head_blocks = LoopedBidirBlock(self.encoder_cfg)
@@ -1111,7 +1113,7 @@ class SeftCombMLXModel(nn.Module):
 
         if self.arm in ("arm0_full24", "v2_keep24_base"):
             h = h_0
-        elif self.arm in ("arm1_bidir4", "v2_keep24_bidir2", "v3_pyramid_bidir2"):
+        elif self.arm in ("arm1_bidir4", "v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
             sin, cos = compute_1d_rope(s, head_dim)
             h = h_0
             for blk in self.head_blocks:
@@ -1213,6 +1215,7 @@ class SeftCombMLXEncoder:
                 bits=int(qcfg.get("bits", 4)),
                 mode=str(qcfg.get("mode", "affine")),
                 embed_dtype=mx.bfloat16,
+                module_bits=qcfg.get("module_bits") or None,
             )
 
         weights = mx.load(str(self.root / "model.safetensors"))

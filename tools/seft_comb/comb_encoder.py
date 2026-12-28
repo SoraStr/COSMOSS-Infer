@@ -79,6 +79,8 @@ VALID_ARMS = (
     # v3 Keep-24L + 4-tap Full-Attention Pyramid + DiT-Native / Role-Decoupled COMB-v3
     "v3_pyramid_bidir2",
     "v3_pyramid_comb",
+    # v4 0.8B Keep-24L + 4-tap Full-Attention Pyramid + 4 Zero-Init Bidirectional Blocks
+    "v4_pyramid_bidir4",
 )
 
 # MOSS chat template token IDs (identical in Qwen3.5-0.8B and MOSS-Image 9B)
@@ -156,6 +158,7 @@ class EncoderConfig:
                 "v2_keep24_comb_v2",
                 "v3_pyramid_bidir2",
                 "v3_pyramid_comb",
+                "v4_pyramid_bidir4",
             )
             and self.keep_layers != max_layers
         ):
@@ -188,11 +191,11 @@ class EncoderConfig:
 
     @property
     def is_v3(self) -> bool:
-        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb")
+        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4")
 
     @property
     def uses_pyramid(self) -> bool:
-        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb")
+        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4")
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -219,12 +222,15 @@ def default_config_for_arm(arm: str, backbone: str = "qwen35_08b", **overrides: 
         "v2_keep24_comb_v2",
         "v3_pyramid_bidir2",
         "v3_pyramid_comb",
+        "v4_pyramid_bidir4",
     ):
         base["keep_layers"] = spec["num_layers"]
     else:
         base["keep_layers"] = 20
     if arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
         base["bidir_depth"] = 2
+    elif arm == "v4_pyramid_bidir4":
+        base["bidir_depth"] = 4
     elif arm in ("v2_keep24_comb_v2", "v3_pyramid_comb"):
         # Parameter-matched against bidir2 at both 0.8B (~30.6M) and 2B (~98.1M)
         base["op_hidden"] = spec["op_hidden"]
@@ -304,15 +310,23 @@ def apply_backbone_adaptation(backbone: nn.Module, cfg: EncoderConfig) -> dict[s
 
     wrapped = 0
     if cfg.backbone_mode == "full":
+        # Unfreeze all 24 layers (including GDN A_log / dt_bias / conv1d / norms) in FP32 master
+        # precision while keeping embed_tokens frozen in BF16 to preserve unseen vocab generalization!
         for name, p in backbone.named_parameters():
             if not name.startswith("embed_tokens"):
+                if p.dtype != torch.float32:
+                    p.data = p.data.float()
                 p.requires_grad_(True)
     elif cfg.backbone_mode == "partial":
         for idx in range(cfg.unfreeze_from_layer, len(layers)):
             for p in layers[idx].parameters():
+                if p.dtype != torch.float32:
+                    p.data = p.data.float()
                 p.requires_grad_(True)
         if hasattr(backbone, "norm"):
             for p in backbone.norm.parameters():
+                if p.dtype != torch.float32:
+                    p.data = p.data.float()
                 p.requires_grad_(True)
     elif cfg.backbone_mode == "lora":
         for idx in range(cfg.lora_from_layer, len(layers)):
@@ -1424,7 +1438,7 @@ class MossCombEncoder(nn.Module):
                     for _ in range(cfg.bidir_depth)
                 ]
             )
-        elif cfg.arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
+        elif cfg.arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
             self.head_blocks = nn.ModuleList(
                 [
                     ZeroInitResidualBidirBlock(cfg.dim, cfg.heads, cfg.mlp_dim, cfg.dropout)
@@ -1519,7 +1533,7 @@ class MossCombEncoder(nn.Module):
             pred = self.readout(h, role_ids)
             if return_all_steps:
                 step_preds.append(pred)
-        elif self.cfg.arm in ("arm1_bidir4", "v2_keep24_bidir2", "v3_pyramid_bidir2"):
+        elif self.cfg.arm in ("arm1_bidir4", "v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
             h = h_0
             for blk in self.head_blocks:
                 h = blk(h, sin, cos, valid)
@@ -1618,6 +1632,8 @@ class MossCombEncoder(nn.Module):
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
         """Extract compact delta checkpoint (head + pyramid + LoRA / unfrozen weights + buffers).
         Strips `._orig_mod.` if submodules were wrapped by `torch.compile`.
+        Stores large 2D+ unfrozen backbone weights in BF16 (preserving FP32 on A_log/dt_bias/norms)
+        so full-backbone checkpoints stay compact (~860 MB instead of 1.7 GB).
         """
         keep = {}
         trainable_names = {
@@ -1630,7 +1646,16 @@ class MossCombEncoder(nn.Module):
                 or clean_k.startswith(("head_blocks.", "readout.", "pyramid_tap."))
                 or "lora_" in clean_k
             ):
-                keep[clean_k] = v.detach().cpu().contiguous()
+                t = v.detach().cpu()
+                if (
+                    clean_k.startswith("backbone.")
+                    and "lora_" not in clean_k
+                    and t.dtype == torch.float32
+                    and t.ndim >= 2
+                    and not clean_k.endswith((".A_log", ".dt_bias"))
+                ):
+                    t = t.to(torch.bfloat16)
+                keep[clean_k] = t.contiguous()
         return keep
 
     def load_trainable_state_dict(self, sd: dict[str, torch.Tensor]) -> None:
