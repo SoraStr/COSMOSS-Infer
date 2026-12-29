@@ -52,13 +52,16 @@ from .quantize_seft import (
     VALID_MIXED_PROFILES,
     VALID_QAT_MODES,
     apply_fake_int4_quantization,
+    apply_hadamard_mlp_rotation,
     calibrate_and_apply_awq_mlp_smoothing,
     collect_output_edit_gn_sensitivities,
     collect_paired_edit_sensitivities,
     select_balanced_calib_quads,
 )
 from .seft_data import (
+    CanonicalPairBank,
     TeacherFeatureBank,
+    build_or_load_canonical_pair_cache,
     build_or_load_teacher_cache,
     extract_teacher_states_same_length,
     load_moss_teacher_encoder,
@@ -69,6 +72,8 @@ from .train_comb import (
     MultiDepthDiTReadout,
     TrainConfig,
     build_multidepth_readout,
+    calibrate_dit_probe_fisher,
+    run_canonical_super_distillation,
     run_dit_velocity_distillation,
     run_ste_qat_phase,
     train_arm,
@@ -203,6 +208,14 @@ def _encode_teacher_for_rows(
     return {r["id"]: sd[r["id"]] for r in rows}, sd["__negative__"]
 
 
+def _load_encoder_config_from_doc(cfg_raw: dict[str, Any]) -> EncoderConfig:
+    enc_dict = dict(cfg_raw["encoder"] if "encoder" in cfg_raw else cfg_raw)
+    for k in ("pyramid_taps", "interleaved_layers"):
+        if k in enc_dict and isinstance(enc_dict[k], list):
+            enc_dict[k] = tuple(enc_dict[k])
+    return EncoderConfig(**enc_dict)
+
+
 @torch.no_grad()
 def _encode_student_for_rows(
     rows: list[dict[str, Any]],
@@ -218,15 +231,14 @@ def _encode_student_for_rows(
     save_awq_scales_path: Path | None = None,
     keep_readout_fp16: bool = True,
     mixed_precision: str = "none",
+    hadamard_block: int = 256,
+    hadamard_seed: int = 202606,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Load trained arm checkpoint, optionally apply AWQ/SEFT INT4/INT8 quantization or do(slot=0),
+    """Load trained arm checkpoint, optionally apply AWQ/Hadamard/SEFT INT4/INT8 quantization or do(slot=0),
     and encode all eval prompts to [S_i, 4096] BF16 on CPU.
     """
     cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
-    enc_dict = dict(cfg_raw["encoder"])
-    if "pyramid_taps" in enc_dict and isinstance(enc_dict["pyramid_taps"], list):
-        enc_dict["pyramid_taps"] = tuple(enc_dict["pyramid_taps"])
-    ecfg = EncoderConfig(**enc_dict)
+    ecfg = _load_encoder_config_from_doc(cfg_raw)
     backbone = load_qwen_text_backbone(
         backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
     )
@@ -260,9 +272,10 @@ def _encode_student_for_rows(
         "ablate_slots": ablate_slots,
     }
 
-    if eff_quant in ("rtn", "seft_jacobian", "seft_gn", "awq_rtn", "awq_seft_gn"):
+    if eff_quant in ("rtn", "hadamard_rtn", "seft_jacobian", "seft_gn", "awq_rtn", "awq_seft_gn"):
+        use_hadamard = eff_quant == "hadamard_rtn"
         use_awq = eff_quant.startswith("awq_")
-        base_quant = eff_quant[4:] if use_awq else eff_quant
+        base_quant = "rtn" if use_hadamard else (eff_quant[4:] if use_awq else eff_quant)
         calib_batches: list[dict[str, Any]] = []
         if use_awq or base_quant in ("seft_jacobian", "seft_gn"):
             if calib_bank is None:
@@ -278,6 +291,24 @@ def _encode_student_for_rows(
                 dev_ids = (calib_bank.dev_zh_indices[:64] + calib_bank.dev_en_indices[:64]) or calib_bank.dev_indices[:128]
                 for start in range(0, len(dev_ids), 16):
                     calib_batches.append(calib_bank.collate(dev_ids[start : start + 16], torch.device("cuda")))
+
+        if use_hadamard:
+            had_stats = apply_hadamard_mlp_rotation(
+                model,
+                block_size=hadamard_block,
+                seed=hadamard_seed,
+                group_size=eff_group,
+                keep_readout_fp16=eff_keep_ro,
+                mixed_precision=eff_mixed,
+            )
+            extra_meta["hadamard_stats"] = {
+                k: v for k, v in had_stats.items() if k != "rotated_modules"
+            }
+            print(
+                f"HADAMARD_ROTATE {arm_dir.name} ({eff_mixed}, block={hadamard_block}): "
+                f"rotated={had_stats['rotated_layers']} blocks={had_stats['effective_blocks']}",
+                flush=True,
+            )
 
         if use_awq:
             mlp_bits = 8 if eff_mixed == "all_int8" else 4
@@ -582,13 +613,80 @@ def cmd_prepare_cache(args) -> None:
         num_dev_quads=args.dev_quads,
         num_hard_train=getattr(args, "hard_train", 0),
         num_hard_dev=getattr(args, "hard_dev", 0),
+        num_concept_train=getattr(args, "concept_train", 0),
+        num_concept_dev=getattr(args, "concept_dev", 0),
         reuse_cache_dir=reuse_dir,
         extract_batch=args.extract_batch,
     )
 
 
+def _load_or_build_readout_with_fisher(
+    cache_dir: Path,
+    work_dir: Path,
+    drive_root: Path,
+    bank: TeacherFeatureBank,
+    *,
+    probe_layers: tuple[int, ...],
+    sample_probes: int,
+    use_fisher: bool,
+    fisher_samples: int = 32,
+) -> MultiDepthDiTReadout:
+    """Build MultiDepthDiTReadout and optionally load/calibrate v6 Innovation-2 DiT CFG-Fisher
+    in a single MOSS DiT load (zero duplicate 24 GB DiT load!).
+    """
+    if not use_fisher:
+        return build_multidepth_readout(
+            "cuda", probe_layers=probe_layers, sample_probes_per_step=sample_probes
+        )
+
+    local_f = cache_dir / "dit_probe_fisher.safetensors"
+    drive_f = drive_root / "seft-comb" / "dit_probe_fisher.safetensors"
+    for cand in (local_f, drive_f):
+        if cand.is_file():
+            fw = load_file(str(cand), device="cpu")
+            if all(k in fw for k in ("layer_w", "k_w", "v_w")):
+                print(f"DIT_FISHER_CACHE_HIT: {cand}", flush=True)
+                return build_multidepth_readout(
+                    "cuda",
+                    probe_layers=probe_layers,
+                    sample_probes_per_step=sample_probes,
+                    fisher_weights=fw,
+                )
+
+    # Extract/load empty-prompt negative BEFORE loading DiT to keep peak VRAM low
+    neg_4096 = _load_or_extract_negative_state(cache_dir, work_dir, drive_root)
+    api = load_pinned_pipeline_module()
+    dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
+    resolved_layers = tuple(range(len(dit.layers))) if probe_layers == (-1,) else probe_layers
+    readout = MultiDepthDiTReadout(
+        dit, probe_layers=resolved_layers, sample_probes_per_step=sample_probes
+    ).to("cuda")
+    _, _, _, vram_gb = _gpu_capabilities()
+    f_batch = 4 if vram_gb >= 40.0 else 2
+    fw = calibrate_dit_probe_fisher(
+        dit,
+        readout,
+        bank,
+        neg_4096=neg_4096,
+        device="cuda",
+        num_samples=fisher_samples,
+        batch_size=f_batch,
+        resolution=256,
+    )
+    readout.set_fisher_weights(fw["layer_w"], fw["k_w"], fw["v_w"])
+    del dit
+    _cleanup_gpu()
+
+    atomic_write(local_f, lambda p: save_file(fw, str(p)))
+    if drive_f.parent.parent.is_dir():
+        drive_f.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(drive_f, lambda p: save_file(fw, str(p)))
+        print(f"DIT_FISHER_SAVED: {drive_f}", flush=True)
+    return readout
+
+
 def cmd_train(args) -> None:
-    """Train one or more ablation arms (`arm0_full24` .. `v4_pyramid_bidir4`)."""
+    """Train one or more ablation arms (`arm0_full24` .. `v6_interleaved_bidir4`)."""
     cache_dir = Path(args.cache_dir)
     if not (cache_dir / "cache_meta.json").is_file():
         cmd_prepare_cache(args)
@@ -596,7 +694,8 @@ def cmd_train(args) -> None:
     cache_dev = _resolve_cache_device(args.cache_device)
     print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
     bank = TeacherFeatureBank(cache_dir, device=cache_dev)
-    has_v4 = any(a.startswith("v4_") for a in args.arms)
+    has_v6 = any(a.startswith("v6_") for a in args.arms)
+    has_v4 = any(a.startswith(("v4_", "v6_")) for a in args.arms)
     has_v3 = any(a.startswith("v3_") for a in args.arms)
     if args.dit_probes == 42 or (args.dit_probes == 0 and has_v4):
         probe_layers: tuple[int, ...] = (-1,)
@@ -607,11 +706,19 @@ def cmd_train(args) -> None:
     else:
         probe_layers = (0, 14, 28)
         sample_probes = args.sample_probes
+    use_dit_fisher = bool(args.dit_fisher or (has_v6 and not args.no_dit_fisher))
     dit_readout = (
         None
         if args.no_dit_readout
-        else build_multidepth_readout(
-            "cuda", probe_layers=probe_layers, sample_probes_per_step=sample_probes
+        else _load_or_build_readout_with_fisher(
+            cache_dir,
+            Path(args.work_dir),
+            Path(args.drive_root),
+            bank,
+            probe_layers=probe_layers,
+            sample_probes=sample_probes,
+            use_fisher=use_dit_fisher,
+            fisher_samples=args.fisher_samples,
         )
     )
     resolved_probes = dit_readout.probe_layers if dit_readout is not None else probe_layers
@@ -622,7 +729,7 @@ def cmd_train(args) -> None:
     summaries = {}
     for arm in args.arms:
         arm_tag = f"{args.arm_prefix}{arm}"
-        is_v4_arm = arm.startswith("v4_")
+        is_v4_arm = arm.startswith(("v4_", "v6_"))
         is_v3_arm = arm.startswith("v3_")
         body_raw_end = (
             args.body_raw_end
@@ -653,6 +760,7 @@ def cmd_train(args) -> None:
             body_raw_end_weight=body_raw_end,
             dit_probe_layers=resolved_probes,
             sample_probes_per_step=sample_probes,
+            dit_fisher=use_dit_fisher,
             length_bucketed=not args.no_length_bucket,
             balance_lang=bool(args.balance_lang and not args.no_balance_lang),
             qat_steps=args.qat_steps,
@@ -699,17 +807,14 @@ def cmd_qat(args) -> None:
     arm_dir = _resolve_arm_dir(args.arm, trained_dirs, Path(args.drive_root))
 
     cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
-    enc_dict = dict(cfg_raw["encoder"])
-    if "pyramid_taps" in enc_dict and isinstance(enc_dict["pyramid_taps"], list):
-        enc_dict["pyramid_taps"] = tuple(enc_dict["pyramid_taps"])
-    ecfg = EncoderConfig(**enc_dict)
+    ecfg = _load_encoder_config_from_doc(cfg_raw)
     tr_raw = dict(cfg_raw.get("train", {}))
 
     cache_dev = _resolve_cache_device(args.cache_device)
     print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
     bank = TeacherFeatureBank(cache_dir, device=cache_dev)
 
-    if args.dit_probes == 42 or (args.dit_probes == 0 and ecfg.arm.startswith("v4_")):
+    if args.dit_probes == 42 or (args.dit_probes == 0 and ecfg.arm.startswith(("v4_", "v6_"))):
         probe_layers: tuple[int, ...] = (-1,)
         sample_probes = args.sample_probes if args.sample_probes > 0 else 5
     elif args.dit_probes == 5 or (args.dit_probes == 0 and ecfg.arm.startswith("v3_")):
@@ -737,7 +842,7 @@ def cmd_qat(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith("v4_") else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -858,10 +963,7 @@ def cmd_distill_vel(args) -> None:
     arm_dir = _resolve_arm_dir(args.arm, trained_dirs, Path(args.drive_root))
 
     cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
-    enc_dict = dict(cfg_raw["encoder"])
-    if "pyramid_taps" in enc_dict and isinstance(enc_dict["pyramid_taps"], list):
-        enc_dict["pyramid_taps"] = tuple(enc_dict["pyramid_taps"])
-    ecfg = EncoderConfig(**enc_dict)
+    ecfg = _load_encoder_config_from_doc(cfg_raw)
     tr_raw = dict(cfg_raw.get("train", {}))
 
     # Extract/load exact empty-prompt teacher state BEFORE loading DiT + Bank so peak VRAM stays minimal!
@@ -885,7 +987,7 @@ def cmd_distill_vel(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith("v4_") else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -949,6 +1051,124 @@ def cmd_distill_vel(args) -> None:
     print("VEL_DISTILL_SUMMARY:", vel_summary, flush=True)
 
 
+def cmd_distill_canon(args) -> None:
+    """v6 Innovation 5: Canonical-Prompt Latent Velocity + Suffix Super-Distillation.
+
+    Creates a clean comparison variant `<arm><canon_tag_suffix>` (default `_canon`) aligned
+    from tricky `p_hard` prompts directly to Qwen3.5-9B's canonical `p_canon` CFG velocity field
+    and 7-token chat suffix, anchored with 50% natural/encyclopedia batches (zero forgetting!).
+    """
+    cache_dir = Path(args.cache_dir)
+    if not (cache_dir / "cache_meta.json").is_file():
+        raise FileNotFoundError(f"distill-canon requires natural teacher cache at {cache_dir}")
+
+    raw_dirs = args.trained_dir if isinstance(args.trained_dir, list) else [args.trained_dir]
+    trained_dirs = [Path(d) for d in raw_dirs]
+    arm_dir = _resolve_arm_dir(args.arm, trained_dirs, Path(args.drive_root))
+
+    cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
+    ecfg = _load_encoder_config_from_doc(cfg_raw)
+    tr_raw = dict(cfg_raw.get("train", {}))
+
+    # Build/load compact 664-pair canonical teacher cache BEFORE loading DiT!
+    canon_cache_dir = Path(args.canon_cache_dir)
+    reuse_dirs = [cache_dir]
+    for extra in (Path("/content/seft-comb-cache-v6"), Path("/content/seft-comb-cache-v5")):
+        if extra.is_dir() and extra not in reuse_dirs:
+            reuse_dirs.append(extra)
+    build_or_load_canonical_pair_cache(
+        canon_cache_dir,
+        num_train_pairs=args.canon_train_pairs,
+        num_dev_pairs=args.canon_dev_pairs,
+        reuse_cache_dirs=reuse_dirs,
+        extract_batch=args.extract_batch,
+    )
+    neg_4096 = _load_or_extract_negative_state(cache_dir, Path(args.work_dir), Path(args.drive_root))
+
+    cache_dev = _resolve_cache_device(args.cache_device)
+    print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
+    nat_bank = TeacherFeatureBank(cache_dir, device=cache_dev)
+    canon_bank = CanonicalPairBank(canon_cache_dir, device=cache_dev)
+
+    # Load frozen MOSS DiT ONCE (shared with MultiDepthDiTReadout)
+    api = load_pinned_pipeline_module()
+    dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
+    dit_readout = MultiDepthDiTReadout(dit, probe_layers=(0, 10, 21, 31, 41)).to("cuda").eval()
+
+    backbone = load_qwen_text_backbone(
+        backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
+    )
+    model = MossCombEncoder(ecfg, backbone).to("cuda")
+    model.load_trainable_state_dict(load_file(str(arm_dir / "best_delta.safetensors"), device="cuda"))
+
+    body_raw_end = (
+        args.body_raw_end
+        if args.body_raw_end >= 0.0
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_")) else 1.0))
+    )
+    tcfg = TrainConfig(
+        arm=ecfg.arm,
+        backbone=ecfg.backbone,
+        steps=int(tr_raw.get("steps", 8000)),
+        batch_size=args.anchor_batch_size,
+        head_lr=args.head_lr if args.head_lr > 0 else float(tr_raw.get("head_lr", 3e-4)),
+        backbone_lr=args.backbone_lr if args.backbone_lr > 0 else float(tr_raw.get("backbone_lr", 8e-5)),
+        seed=args.seed,
+        backbone_mode=ecfg.backbone_mode,
+        lora_rank=ecfg.lora_rank,
+        lora_alpha=ecfg.lora_alpha,
+        unfreeze_from_layer=ecfg.unfreeze_from_layer,
+        body_raw_end_weight=body_raw_end,
+        dit_probe_layers=dit_readout.probe_layers,
+        length_bucketed=True,
+        balance_lang=False,
+    )
+
+    out_dir = Path(args.work_dir) / "trained_arms"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    canon_summary = run_canonical_super_distillation(
+        model,
+        dit,
+        nat_bank,
+        canon_bank,
+        out_dir,
+        tcfg,
+        dit_readout=dit_readout,
+        neg_4096=neg_4096,
+        device="cuda",
+        arm_tag=args.arm,
+        canon_steps=args.canon_steps,
+        canon_batch_size=args.canon_batch_size,
+        anchor_batch_size=args.anchor_batch_size,
+        canon_resolution=args.canon_resolution,
+        canon_lr_scale=args.canon_lr_scale,
+        w_canon_vel=args.w_canon_vel,
+        w_canon_suf=args.w_canon_suf,
+        w_anchor_raw=args.w_anchor_raw,
+        w_anchor_ref=args.w_anchor_ref,
+        w_anchor_kv=args.w_anchor_kv,
+        canon_grad_clip=args.canon_grad_clip,
+        canon_eval_every=args.canon_eval_every,
+        canon_tag_suffix=args.canon_tag_suffix,
+    )
+
+    drive_ckpt = Path(args.drive_root) / "seft-comb" / "trained_arms"
+    canon_tag = f"{args.arm}{args.canon_tag_suffix}"
+    if drive_ckpt.parent.parent.is_dir() and (out_dir / canon_tag).is_dir():
+        dst_arm = drive_ckpt / canon_tag
+        dst_arm.mkdir(parents=True, exist_ok=True)
+        for fname in ("best_delta.safetensors", "config.json", "summary.json", "history.json"):
+            src_f = out_dir / canon_tag / fname
+            if src_f.is_file():
+                atomic_write(dst_arm / fname, lambda p, _s=src_f: p.write_bytes(_s.read_bytes()))
+        print(f"BACKUP_TO_DRIVE: {dst_arm}", flush=True)
+
+    del dit, dit_readout, model, backbone, nat_bank, canon_bank
+    _cleanup_gpu()
+    _archive_results(out_dir, "seft-comb-train-logs.zip", Path(args.drive_root) / "seft-comb")
+    print("CANON_DISTILL_SUMMARY:", canon_summary, flush=True)
+
+
 def _resolve_arm_dir(arm: str, trained_dirs: list[Path], drive_root: Path) -> Path:
     """Resolve an arm checkpoint dir across one or more local trained_dirs plus Drive fallback."""
     search_roots = list(trained_dirs)
@@ -1003,6 +1223,7 @@ def cmd_eval_arms(args) -> None:
         cache_dir = Path(args.cache_dir)
         if not (cache_dir / "cache_meta.json").is_file():
             for alt_cache in (
+                Path("/content/seft-comb-cache-v6"),
                 Path("/content/seft-comb-cache-v5"),
                 Path("/content/seft-comb-cache-v4"),
                 Path("/content/seft-comb-cache-full31k"),
@@ -1104,6 +1325,8 @@ def cmd_eval_arms(args) -> None:
                     save_awq_scales_path=awq_out,
                     keep_readout_fp16=not args.quantize_readout,
                     mixed_precision=args.mixed_precision,
+                    hadamard_block=args.hadamard_block,
+                    hadamard_seed=args.hadamard_seed,
                 )
                 # Mirror saved sensitivities / AWQ scales to Drive alongside arm checkpoint for local MLX export
                 drive_arm = Path(args.drive_root) / "seft-comb" / "trained_arms" / arm
@@ -1178,6 +1401,8 @@ def build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--dev-quads", type=int, default=80)
     p2.add_argument("--hard-train", type=int, default=0, help="Targeted v4 hard compositional/JSON train prompts")
     p2.add_argument("--hard-dev", type=int, default=0, help="Targeted v4 hard compositional/JSON dev prompts")
+    p2.add_argument("--concept-train", type=int, default=0, help="v6 Innovation-3 Zipf-flattened visual concept encyclopedia train prompts (recommended: 4000)")
+    p2.add_argument("--concept-dev", type=int, default=0, help="v6 Innovation-3 visual concept encyclopedia dev prompts (recommended: 240)")
     p2.add_argument("--reuse-cache", default="", help="Optional existing cache dir to reuse already-extracted Qwen-9B states")
     p2.add_argument("--extract-batch", type=int, default=16)
     p2.set_defaults(func=cmd_prepare_cache)
@@ -1206,10 +1431,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=[0, 3, 5, 42],
         default=0,
-        help="0=auto (42 stratified for v4_*, 5 for v3_*, 3 otherwise); 42=all 42 DiT layers sampled per step",
+        help="0=auto (42 stratified for v4_*/v6_*, 5 for v3_*, 3 otherwise); 42=all 42 DiT layers sampled per step",
     )
     p3.add_argument("--sample-probes", type=int, default=0, help="Random stratified DiT probes/step (0=auto 5 when --dit-probes 42)")
-    p3.add_argument("--body-raw-end", type=float, default=-1.0, help="<0=auto (0.25 for v4_*, 0.02 for v3_*, 1.0 otherwise)")
+    p3.add_argument("--dit-fisher", action="store_true", help="v6 Innovation-2: calibrate & apply offline 42L DiT CFG-Jacobian Fisher weights (auto ON for v6_*)")
+    p3.add_argument("--no-dit-fisher", action="store_true", help="Disable auto DiT Fisher weighting on v6_* arms")
+    p3.add_argument("--fisher-samples", type=int, default=32, help="Number of balanced dev prompts for one-time offline DiT Fisher calibration")
+    p3.add_argument("--body-raw-end", type=float, default=-1.0, help="<0=auto (0.25 for v4_*/v6_*, 0.02 for v3_*, 1.0 otherwise)")
     p3.add_argument("--grad-checkpoint", action="store_true", help="Enable backbone gradient checkpointing")
     p3.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
     p3.add_argument(
@@ -1237,6 +1465,8 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--dev-quads", type=int, default=80)
     p3.add_argument("--hard-train", type=int, default=0)
     p3.add_argument("--hard-dev", type=int, default=0)
+    p3.add_argument("--concept-train", type=int, default=0)
+    p3.add_argument("--concept-dev", type=int, default=0)
     p3.add_argument("--reuse-cache", default="")
     p3.add_argument("--extract-batch", type=int, default=16)
     p3.set_defaults(func=cmd_train)
@@ -1296,6 +1526,38 @@ def build_parser() -> argparse.ArgumentParser:
     p3v.add_argument("--cache-device", choices=["auto", "cpu", "cuda"], default="auto")
     p3v.set_defaults(func=cmd_distill_vel)
 
+    # 3d. standalone distill-canon (v6 Innovation-5 Canonical-Prompt Super-Distillation comparison arm!)
+    p3c = sub.add_parser(
+        "distill-canon",
+        help="v6 Innovation 5: Canonical-Prompt latent velocity + suffix super-distillation (saves <arm>_canon)",
+    )
+    add_common(p3c)
+    p3c.add_argument("--trained-dir", nargs="+", default=["/content/seft-comb-work/trained_arms"])
+    p3c.add_argument("--arm", required=True, help="Existing Stage-1 arm dir name (e.g. v6_2b_v6_interleaved_bidir4)")
+    p3c.add_argument("--canon-cache-dir", default="/content/seft-comb-canon-v6")
+    p3c.add_argument("--canon-train-pairs", type=int, default=600)
+    p3c.add_argument("--canon-dev-pairs", type=int, default=64)
+    p3c.add_argument("--canon-steps", type=int, default=600)
+    p3c.add_argument("--canon-batch-size", type=int, default=4, help="Canonical micro-batch size (4-6 on PRO 6000 96G)")
+    p3c.add_argument("--anchor-batch-size", type=int, default=8, help="Natural anchor micro-batch size")
+    p3c.add_argument("--canon-resolution", type=int, default=384)
+    p3c.add_argument("--canon-lr-scale", type=float, default=0.04)
+    p3c.add_argument("--w-canon-vel", type=float, default=1.0)
+    p3c.add_argument("--w-canon-suf", type=float, default=0.50)
+    p3c.add_argument("--w-anchor-raw", type=float, default=0.35)
+    p3c.add_argument("--w-anchor-ref", type=float, default=1.0)
+    p3c.add_argument("--w-anchor-kv", type=float, default=0.50)
+    p3c.add_argument("--canon-grad-clip", type=float, default=0.5)
+    p3c.add_argument("--canon-eval-every", type=int, default=100)
+    p3c.add_argument("--canon-tag-suffix", default="_canon")
+    p3c.add_argument("--head-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
+    p3c.add_argument("--backbone-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
+    p3c.add_argument("--body-raw-end", type=float, default=-1.0)
+    p3c.add_argument("--extract-batch", type=int, default=16)
+    p3c.add_argument("--seed", type=int, default=2026)
+    p3c.add_argument("--cache-device", choices=["auto", "cpu", "cuda"], default="auto")
+    p3c.set_defaults(func=cmd_distill_canon)
+
     # 4. eval-arms
     p4 = sub.add_parser("eval-arms", help="Batched SEFT 12-13 eval + T-scaling + INT4/AWQ/mixed comparison")
     add_common(p4)
@@ -1314,8 +1576,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--quant-methods",
         nargs="*",
         default=["rtn", "seft_jacobian"],
-        choices=["rtn", "seft_jacobian", "seft_gn", "awq_rtn", "awq_seft_gn"],
+        choices=["rtn", "hadamard_rtn", "seft_jacobian", "seft_gn", "awq_rtn", "awq_seft_gn"],
     )
+    p4.add_argument("--hadamard-block", type=int, default=256, help="v6 Innovation-4 Hadamard block size for hadamard_rtn")
+    p4.add_argument("--hadamard-seed", type=int, default=202606)
     p4.add_argument("--mixed-precision", choices=list(VALID_MIXED_PROFILES), default="none", help="Mixed INT4+INT8 profile (`gdn_attn_head_int8`, `gdn_attn_head_emb_int8`, `all_int8`, etc.)")
     p4.add_argument("--quantize-readout", action="store_true", help="Quantize readout.* to INT4 too (default keeps tiny readout in FP16)")
     p4.add_argument("--save-sensitivities", action="store_true", help="Save calibrated sensitivities / AWQ scales alongside arm checkpoint for MLX export")

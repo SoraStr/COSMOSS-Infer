@@ -51,6 +51,7 @@ VALID_ARMS = (
     "v3_pyramid_bidir2",
     "v3_pyramid_comb",
     "v4_pyramid_bidir4",
+    "v6_interleaved_bidir4",
 )
 
 
@@ -256,15 +257,18 @@ class Qwen3_5ReferenceBackbone(Qwen3_5TextModel):
         input_ids: mx.array,
         attention_mask: mx.array | None = None,
         tap_indices: tuple[int, ...] = (),
+        interleaved_bridges: dict[str, Any] | None = None,
     ) -> mx.array | tuple[mx.array, list[mx.array]]:
         hidden_states = self.embed_tokens(input_ids)
         b, seq_len, _ = hidden_states.shape
         ssm_mask: mx.array | None = None
         fa_mask: Any = None
+        valid_opt: mx.array | None = None
         if attention_mask is not None:
             valid = attention_mask.astype(mx.bool_)
             # Fast path when unpadded (all True): skip mask overhead and use packed GDN kernel!
             if not bool(mx.all(valid).item()):
+                valid_opt = valid
                 ssm_mask = valid
                 causal = mx.tril(mx.ones((seq_len, seq_len), dtype=mx.bool_))
                 fa_mask = causal[None, None, :, :] & valid[:, None, None, :]
@@ -273,6 +277,10 @@ class Qwen3_5ReferenceBackbone(Qwen3_5TextModel):
         for idx, layer in enumerate(self.layers):
             mask = ssm_mask if layer.is_linear else fa_mask
             hidden_states = layer(hidden_states, mask=mask, cache=None)
+            if interleaved_bridges is not None:
+                br = interleaved_bridges.get(f"l{idx}")
+                if br is not None:
+                    hidden_states = br(hidden_states, valid_mask=valid_opt)
             if idx in tap_set:
                 captured.append(hidden_states)
         normed = self.norm(hidden_states)
@@ -402,6 +410,55 @@ class ZeroInitResidualBidirBlock(nn.Module):
         x = x + mx.tanh(self.attn_gate.astype(mx.float32)).astype(x.dtype) * self.o_proj(out)
         x = x + mx.tanh(self.ffn_gate.astype(mx.float32)).astype(x.dtype) * self.ffn(self.norm2(x))
         return x
+
+
+class ZeroInitAntiCausalBridge(nn.Module):
+    """Exact MLX mirror of `comb_encoder.ZeroInitAntiCausalBridge` (v6 Innovation 1)."""
+
+    def __init__(self, dim: int, heads: int, bridge_dim: int = 0):
+        super().__init__()
+        bdim = int(bridge_dim) if bridge_dim > 0 else max(dim // 2, 2)
+        bheads = max(1, heads // 2)
+        while bheads > 1 and bdim % (2 * bheads) != 0:
+            bheads -= 1
+        self.dim = dim
+        self.bridge_dim = bdim
+        self.heads = bheads
+        self.head_dim = bdim // bheads
+        self.norm = HeadRMSNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * bdim, bias=False)
+        self.q_norm = HeadRMSNorm(self.head_dim)
+        self.k_norm = HeadRMSNorm(self.head_dim)
+        self.o_proj = nn.Linear(bdim, dim, bias=False)
+        self.o_proj.weight = mx.zeros((dim, bdim), dtype=mx.float32)
+
+    def __call__(self, x: mx.array, valid_mask: mx.array | None = None) -> mx.array:
+        b, s, _ = x.shape
+        sin, cos = compute_1d_rope(s, self.head_dim)
+        qkv = self.qkv(self.norm(x)).reshape(b, s, 3, self.heads, self.head_dim)
+        q = qkv[:, :, 0].transpose(0, 2, 1, 3)
+        k = qkv[:, :, 1].transpose(0, 2, 1, 3)
+        v = qkv[:, :, 2].transpose(0, 2, 1, 3)
+        q = apply_1d_rope(self.q_norm(q), sin, cos)
+        k = apply_1d_rope(self.k_norm(k), sin, cos)
+
+        triu = mx.triu(mx.ones((s, s), dtype=mx.bool_))
+        if valid_mask is not None:
+            vm = valid_mask.astype(mx.bool_)
+            diag = mx.eye(s, dtype=mx.bool_)
+            allowed = (triu[None, :, :] & vm[:, None, :]) | diag[None, :, :]
+            attn_mask = allowed[:, None, :, :]
+        else:
+            attn_mask = triu[None, None, :, :]
+
+        out = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=self.head_dim**-0.5, mask=attn_mask
+        )
+        out = out.transpose(0, 2, 1, 3).reshape(b, s, self.bridge_dim)
+        delta = self.o_proj(out)
+        if valid_mask is not None:
+            delta = delta * valid_mask.astype(mx.bool_)[..., None].astype(delta.dtype)
+        return x + delta
 
 
 class LoopedBidirBlock(nn.Module):
@@ -1027,9 +1084,9 @@ class SeftCombMLXModel(nn.Module):
 
         self.backbone = Qwen3_5ReferenceBackbone(self.text_config)
 
-        # Resolve upper Full-Attention pyramid tap indices for v3/v4 arms
-        if arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4"):
-            n_layers = len(self.backbone.layers)
+        # Resolve upper Full-Attention pyramid tap indices for v3/v4/v6 arms
+        n_layers = len(self.backbone.layers)
+        if arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4", "v6_interleaved_bidir4"):
             raw_taps = tuple(int(i) for i in self.encoder_cfg.get("pyramid_taps", (11, 15, 19)))
             valid_taps = tuple(i for i in raw_taps if 0 <= i < n_layers - 1)
             if not valid_taps and n_layers >= 2:
@@ -1042,6 +1099,22 @@ class SeftCombMLXModel(nn.Module):
             self.pyramid_tap_indices = ()
             self.pyramid_tap = None
 
+        # v6 Innovation 1: Interleaved Anti-Causal Bridges
+        if arm == "v6_interleaved_bidir4":
+            raw_br = tuple(int(i) for i in self.encoder_cfg.get("interleaved_layers", (3, 7, 11, 15, 19)))
+            valid_br = tuple(i for i in raw_br if 0 <= i < n_layers - 1)
+            if not valid_br and n_layers >= 2:
+                valid_br = (0,)
+            bdim = int(self.encoder_cfg.get("interleaved_bridge_dim", 0))
+            self.interleaved_layer_indices = valid_br
+            self.interleaved_bridges: dict[str, ZeroInitAntiCausalBridge] | None = {
+                f"l{idx}": ZeroInitAntiCausalBridge(self.dim, self.heads, bdim)
+                for idx in valid_br
+            }
+        else:
+            self.interleaved_layer_indices = ()
+            self.interleaved_bridges = None
+
         if arm in ("arm0_full24", "v2_keep24_base"):
             self.head_blocks = None
         elif arm == "arm1_bidir4":
@@ -1049,8 +1122,8 @@ class SeftCombMLXModel(nn.Module):
                 BidirTransformerBlock(self.dim, self.heads, int(self.encoder_cfg["mlp_dim"]))
                 for _ in range(int(self.encoder_cfg.get("bidir_depth", 4)))
             ]
-        elif arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
-            default_depth = 4 if arm == "v4_pyramid_bidir4" else 2
+        elif arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4", "v6_interleaved_bidir4"):
+            default_depth = 4 if arm in ("v4_pyramid_bidir4", "v6_interleaved_bidir4") else 2
             self.head_blocks = [
                 ZeroInitResidualBidirBlock(self.dim, self.heads, int(self.encoder_cfg["mlp_dim"]))
                 for _ in range(int(self.encoder_cfg.get("bidir_depth", default_depth)))
@@ -1102,10 +1175,15 @@ class SeftCombMLXModel(nn.Module):
                 input_ids,
                 attention_mask=None if all_valid else valid,
                 tap_indices=self.pyramid_tap_indices,
+                interleaved_bridges=self.interleaved_bridges,
             )
             h_0 = self.pyramid_tap([*captured, h_last])
         else:
-            h_0 = self.backbone(input_ids, attention_mask=None if all_valid else valid)
+            h_0 = self.backbone(
+                input_ids,
+                attention_mask=None if all_valid else valid,
+                interleaved_bridges=self.interleaved_bridges,
+            )
 
         b, s, _ = h_0.shape
         head_dim = self.dim // self.heads
@@ -1113,7 +1191,13 @@ class SeftCombMLXModel(nn.Module):
 
         if self.arm in ("arm0_full24", "v2_keep24_base"):
             h = h_0
-        elif self.arm in ("arm1_bidir4", "v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
+        elif self.arm in (
+            "arm1_bidir4",
+            "v2_keep24_bidir2",
+            "v3_pyramid_bidir2",
+            "v4_pyramid_bidir4",
+            "v6_interleaved_bidir4",
+        ):
             sin, cos = compute_1d_rope(s, head_dim)
             h = h_0
             for blk in self.head_blocks:
@@ -1216,6 +1300,9 @@ class SeftCombMLXEncoder:
                 mode=str(qcfg.get("mode", "affine")),
                 embed_dtype=mx.bfloat16,
                 module_bits=qcfg.get("module_bits") or None,
+                hadamard_modules=qcfg.get("hadamard_modules") or None,
+                hadamard_block=int(qcfg.get("hadamard_block", 0)),
+                hadamard_seed=int(qcfg.get("hadamard_seed", 202606)),
             )
 
         weights = mx.load(str(self.root / "model.safetensors"))

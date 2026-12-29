@@ -32,8 +32,10 @@ from safetensors import safe_open
 
 from .mlx_encoder import VALID_ARMS, SeftCombMLXModel, sha256_file
 from .quant_mlx import (
+    HADAMARD_MLP_SUFFIXES,
     VALID_MIXED_PROFILES,
     apply_quantized_modules,
+    hadamard_transform_last_dim_np,
     pack_seft_to_mlx,
     quantize_tensor_rtn_np,
     quantize_tensor_seft_np,
@@ -170,7 +172,14 @@ def _load_base_qwen35_text_weights(
 
 
 def _clean_key(k: str) -> str:
-    return k.replace("._orig_mod.", ".")
+    k = k.replace("._orig_mod.", ".")
+    # MLX tree_unflatten coerces all-digit path segments into Python lists, so map
+    # PyTorch `interleaved_bridges.<idx>.*` -> MLX dict key `interleaved_bridges.l<idx>.*`.
+    if k.startswith("interleaved_bridges."):
+        parts = k.split(".", 2)
+        if len(parts) == 3 and parts[1].isdigit():
+            k = f"interleaved_bridges.l{parts[1]}.{parts[2]}"
+    return k
 
 
 def merge_checkpoint_weights_np(
@@ -254,15 +263,19 @@ def convert_to_mlx_weights(
     quantize_embeddings: bool = True,
     keep_readout_fp16: bool = True,
     mixed_precision: str = "none",
+    hadamard_block: int = 0,
+    hadamard_seed: int = 202606,
     alpha_grid: tuple[float, ...] = (0.92, 0.96, 1.00),
     weight_dtype: mx.Dtype = mx.bfloat16,
     head_dtype: mx.Dtype = mx.bfloat16,
 ) -> tuple[dict[str, mx.array], dict[str, Any]]:
     """Convert merged weights to exact MLX weights with low peak RAM (streaming per tensor),
-    applying optional RTN / SEFT-Jacobian / SEFT-GN INT4 or mixed INT4+INT8 quantization.
+    applying optional RTN / Hadamard-RTN / SEFT-Jacobian / SEFT-GN INT4 or mixed INT4+INT8 quantization.
     """
-    if quantize_method not in ("none", "rtn", "seft_jacobian", "seft_gn"):
+    if quantize_method not in ("none", "rtn", "hadamard_rtn", "seft_jacobian", "seft_gn"):
         raise ValueError(f"Unknown quantize_method: {quantize_method}")
+    if quantize_method == "hadamard_rtn" and hadamard_block <= 0:
+        hadamard_block = 256
     if quantize_method in ("seft_jacobian", "seft_gn") and sensitivities is None:
         raise ValueError(f"{quantize_method} requires sensitivities dict")
     if mixed_precision not in VALID_MIXED_PROFILES:
@@ -287,6 +300,7 @@ def convert_to_mlx_weights(
 
     mlx_weights: dict[str, mx.array] = {}
     quantized_modules: list[str] = []
+    hadamard_modules: list[str] = []
     module_bits: dict[str, int] = {}
     int4_count = 0
     int8_count = 0
@@ -336,6 +350,16 @@ def convert_to_mlx_weights(
                 else (resolve_embedding_quant_bits(mixed_precision) if is_emb else 16)
             )
             if mod_bits in (4, 8) and (is_lin or is_emb) and arr.ndim == 2 and arr.shape[1] % group_size == 0:
+                if (
+                    is_lin
+                    and mod_bits == 4
+                    and hadamard_block > 0
+                    and mod_path.endswith(HADAMARD_MLP_SUFFIXES)
+                ):
+                    arr, _ = hadamard_transform_last_dim_np(
+                        arr, mod_path=mod_path, block_size=hadamard_block, seed=hadamard_seed
+                    )
+                    hadamard_modules.append(mod_path)
                 if is_lin and quantize_method in ("seft_jacobian", "seft_gn") and k in clean_sens:
                     s_arr = _to_f32_np(clean_sens.pop(k))
                     q_i8, sc_fp16, deq = quantize_tensor_seft_np(
@@ -400,6 +424,9 @@ def convert_to_mlx_weights(
         "keep_readout_fp16": keep_readout_fp16,
         "alpha_grid": list(alpha_grid),
         "quantized_modules": sorted(quantized_modules),
+        "hadamard_modules": sorted(hadamard_modules),
+        "hadamard_block": int(hadamard_block) if hadamard_modules else 0,
+        "hadamard_seed": int(hadamard_seed) if hadamard_modules else 0,
         "module_bits": {k: module_bits[k] for k in sorted(module_bits)} if int8_count > 0 else {},
         "quantized_count": len(quantized_modules),
         "int4_layers": int4_count,
@@ -471,6 +498,8 @@ def export_bundle(
     quantize_embeddings: bool = True,
     keep_readout_fp16: bool = True,
     mixed_precision: str = "auto",
+    hadamard_block: int = 0,
+    hadamard_seed: int = 202606,
     alpha_grid: tuple[float, ...] = (0.92, 0.96, 1.00),
     head_dtype: str = "bf16",
     empty_negative_path: str | Path | None = None,
@@ -537,6 +566,8 @@ def export_bundle(
         quantize_embeddings=quantize_embeddings,
         keep_readout_fp16=keep_readout_fp16,
         mixed_precision=eff_mixed,
+        hadamard_block=hadamard_block,
+        hadamard_seed=hadamard_seed,
         alpha_grid=alpha_grid,
         weight_dtype=mx.bfloat16,
         head_dtype=h_dt,
@@ -553,6 +584,9 @@ def export_bundle(
             mode="affine",
             embed_dtype=mx.bfloat16,
             module_bits=quant_info.get("module_bits") or None,
+            hadamard_modules=quant_info.get("hadamard_modules") or None,
+            hadamard_block=int(quant_info.get("hadamard_block", 0)),
+            hadamard_seed=int(quant_info.get("hadamard_seed", 202606)),
         )
     template.load_weights(list(mlx_weights.items()), strict=True)
     del template
@@ -614,8 +648,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--arm-dir", required=True, help="Colab trained arm dir containing config.json + best_delta.safetensors")
     p.add_argument("--output", required=True, help="Destination MLX bundle directory")
-    p.add_argument("--quantize", choices=["auto", "none", "rtn", "seft_jacobian", "seft_gn"], default="auto")
+    p.add_argument("--quantize", choices=["auto", "none", "rtn", "hadamard_rtn", "seft_jacobian", "seft_gn"], default="auto")
     p.add_argument("--mixed-precision", choices=["auto", *VALID_MIXED_PROFILES], default="auto")
+    p.add_argument("--hadamard-block", type=int, default=0, help="v6 Innovation-4 Hadamard block size (256 recommended for INT4 MLP; auto 256 for hadamard_rtn)")
+    p.add_argument("--hadamard-seed", type=int, default=202606)
     p.add_argument("--sensitivities", help="Optional sensitivities_{seft_jacobian|seft_gn}.safetensors (auto-detected in --arm-dir if present)")
     p.add_argument("--awq-scales", help="Optional awq_scales.safetensors for zero-overhead AWQ MLP channel smoothing")
     p.add_argument("--group-size", type=int, default=64)
@@ -641,6 +677,8 @@ def main(argv: list[str] | None = None) -> None:
         quantize_embeddings=not a.no_quantize_embeddings,
         keep_readout_fp16=not a.quantize_readout,
         mixed_precision=a.mixed_precision,
+        hadamard_block=a.hadamard_block,
+        hadamard_seed=a.hadamard_seed,
         head_dtype=a.head_dtype,
         empty_negative_path=a.empty_negative,
         tokenizer_path=a.tokenizer,

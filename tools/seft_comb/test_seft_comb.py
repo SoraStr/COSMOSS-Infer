@@ -1895,5 +1895,361 @@ class TestV5BlackwellVelAndAWQ(unittest.TestCase):
         self.assertEqual(a_ev.quant_methods, ["awq_rtn", "awq_seft_gn"])
 
 
+class TestV6Innovations(unittest.TestCase):
+    def test_v6_innovation1_interleaved_anticausal_and_concept_hooks(self):
+        import functools
+        from torch.utils.checkpoint import checkpoint as _ckpt
+        from seft_comb.comb_encoder import ZeroInitAntiCausalBridge
+
+        # 1. Exact real-scale 2B parameter audit (5 bridges @ dim=2048, bridge_dim=1024 -> ~41.95M)
+        dummy_2b = ToyBackbone(vocab_size=32, dim=2048, num_layers=24)
+        m2b_v6 = MossCombEncoder(
+            default_config_for_arm("v6_interleaved_bidir4", backbone="qwen35_2b"), dummy_2b
+        )
+        ps = m2b_v6.parameter_summary()
+        self.assertEqual(m2b_v6.interleaved_layer_indices, (3, 7, 11, 15, 19))
+        self.assertAlmostEqual(ps["bridge_params"] / 1e6, 41.95, delta=0.1)
+        # Backbone state_dict keys are 100% preserved
+        self.assertTrue(any(k.startswith("backbone.layers.3.") for k in m2b_v6.state_dict()))
+        self.assertTrue(any(k.startswith("interleaved_bridges.3.") for k in m2b_v6.state_dict()))
+
+        # 2. Exact step-0 identity vs v4_pyramid_bidir4 (ControlNet zero-init -> ZERO shock!)
+        torch.manual_seed(61)
+        bb = ToyBackbone(64, 64, 4)
+        cfg_v4 = default_config_for_arm(
+            "v4_pyramid_bidir4", dim=64, out_dim=48, heads=4, mlp_dim=128,
+            readout_hidden=64, pyramid_taps=(1, 2), lora_rank=4,
+        )
+        cfg_v6 = default_config_for_arm(
+            "v6_interleaved_bidir4", dim=64, out_dim=48, heads=4, mlp_dim=128,
+            readout_hidden=64, pyramid_taps=(1, 2), interleaved_layers=(0, 1, 2), lora_rank=4,
+        )
+        m_v4 = MossCombEncoder(cfg_v4, bb).eval()
+        # Use fresh identical backbone copy for v6 so LoRA/hooks don't collide on same object
+        import copy
+        bb_v6 = copy.deepcopy(bb)
+        # Re-build clean ToyBackbone with identical base weights
+        bb_clean1 = ToyBackbone(64, 64, 4)
+        bb_clean2 = copy.deepcopy(bb_clean1)
+        m_v4 = MossCombEncoder(cfg_v4, bb_clean1).eval()
+        m_v6 = MossCombEncoder(cfg_v6, bb_clean2).eval()
+        m_v6.load_state_dict(
+            {k: v for k, v in m_v4.state_dict().items() if k in m_v6.state_dict()}, strict=False
+        )
+        del bb_v6
+
+        ids = torch.randint(1, 64, (2, 18))
+        mask = torch.zeros(2, 18, dtype=torch.bool)
+        mask[0, :12] = True
+        mask[1, :18] = True
+        roles = build_role_ids(torch.tensor([12, 18]), 18)
+        with torch.no_grad():
+            p4 = m_v4(ids, mask, roles)["pred"]
+            p6 = m_v6(ids, mask, roles)["pred"]
+            self.assertLess((p4 - p6).abs().max().item(), 1e-5)
+            self.assertTrue(torch.isfinite(p6).all().item())
+
+        # 3. Direct strict right-to-left (j >= i) anti-causal check on ZeroInitAntiCausalBridge!
+        br = ZeroInitAntiCausalBridge(dim=64, heads=4, bridge_dim=32).eval()
+        nn.init.normal_(br.o_proj.weight, std=0.1)
+        x_a = torch.randn(2, 16, 64)
+        x_fut = x_a.clone()
+        x_fut[0, 10] += 5.0  # perturb future valid token 10
+        x_past = x_a.clone()
+        x_past[0, 2] += 5.0  # perturb past valid token 2
+        vm = torch.zeros(2, 16, dtype=torch.bool)
+        vm[0, :12] = True
+        vm[1, :16] = True
+        with torch.no_grad():
+            y_base = br(x_a, valid_mask=vm)
+            y_fut = br(x_fut, valid_mask=vm)
+            y_past = br(x_past, valid_mask=vm)
+            # Token 2 MUST see future token 10!
+            self.assertGreater((y_fut[0, 2] - y_base[0, 2]).abs().max().item(), 1e-4)
+            # Token 10 MUST NOT see past token 2 (strictly upper-triangular j >= i)!
+            self.assertLess((y_past[0, 10] - y_base[0, 10]).abs().max().item(), 1e-6)
+            # Pad tokens (12..15) are untouched and strictly finite (zero NaN!)
+            self.assertTrue(torch.isfinite(y_base).all().item())
+            self.assertLess((y_base[0, 12:] - x_a[0, 12:]).abs().max().item(), 1e-6)
+
+        # 4. Step-1 non-zero gradient to zero-init o_proj (NO Theorem-6B saddle!) + grad_checkpoint safety!
+        class _GCToyBackbone(ToyBackbone):
+            def forward(self, input_ids, attention_mask=None, **kwargs):
+                x = self.embed_tokens(input_ids)
+                for layer in self.layers:
+                    if self.training:
+                        x = _ckpt(functools.partial(layer.__call__), x, use_reentrant=False)
+                    else:
+                        x = layer(x)
+                return type("Out", (), {"last_hidden_state": self.norm(x)})()
+
+        bb_gc_base = _GCToyBackbone(64, 64, 4)
+        bb_gc_reload = copy.deepcopy(bb_gc_base)
+        m_gc = MossCombEncoder(cfg_v6, bb_gc_base).train()
+        out_gc = m_gc(ids, mask, roles)
+        out_gc["pred"].square().mean().backward()
+        for k in ("0", "1", "2"):
+            g_o = m_gc.interleaved_bridges[k].o_proj.weight.grad
+            self.assertIsNotNone(g_o)
+            self.assertGreater(float(g_o.norm()), 1e-5, f"Bridge {k} o_proj hit Theorem-6B saddle!")
+
+        # 5. Compact delta checkpoint save/reload parity + concept_mid / concept_out hooks
+        m_gc.eval()
+        nn.init.normal_(m_gc.interleaved_bridges["1"].o_proj.weight, std=0.05)
+        sd = m_gc.trainable_state_dict()
+        self.assertIn("interleaved_bridges.1.o_proj.weight", sd)
+        m_reload = MossCombEncoder(cfg_v6, bb_gc_reload).eval()
+        m_reload.load_trainable_state_dict(sd)
+        with torch.no_grad():
+            p_a = m_gc(ids, mask, roles)["pred"]
+            p_b = m_reload(ids, mask, roles)["pred"]
+            self.assertLess((p_a - p_b).abs().max().item(), 1e-5)
+            c_out = torch.ones_like(p_a) * 0.25
+            p_co = m_reload(ids, mask, roles, concept_out=c_out)["pred"]
+            self.assertLess((p_co - (p_b + 0.25)).abs().max().item(), 1e-5)
+
+    def test_v6_innovation2_offline_dit_cfg_fisher(self):
+        from seft_comb.train_comb import calibrate_dit_probe_fisher
+
+        torch.manual_seed(62)
+        mini_dit = _MiniMOSSDiT(dim=64, ffn_dim=128, heads=4, layers=4, text_dim=48, freq_dim=16, latent_c=16).eval()
+        dit_ro = MultiDepthDiTReadout(mini_dit, probe_layers=(0, 1, 2, 3), sample_probes_per_step=2)
+
+        class _ToyBank:
+            def __init__(self):
+                self.lengths = [12, 14, 16, 12, 15, 13]
+                self.dev_zh_indices = [0, 1, 2]
+                self.dev_en_indices = [3, 4, 5]
+                self.dev_indices = [0, 1, 2, 3, 4, 5]
+                self.train_indices = [0, 1, 2, 3, 4, 5]
+
+            def collate(self, indices, dev):
+                lens = [self.lengths[i] for i in indices]
+                smax = max(lens)
+                b = len(indices)
+                mask = torch.zeros(b, smax, dtype=torch.bool, device=dev)
+                for r, n in enumerate(lens):
+                    mask[r, :n] = True
+                return {
+                    "attention_mask": mask,
+                    "lengths": torch.tensor(lens, dtype=torch.long, device=dev),
+                    "y": torch.randn(b, smax, 48, device=dev) * mask.unsqueeze(-1).float(),
+                }
+
+        neg = torch.randn(10, 48)
+        fw = calibrate_dit_probe_fisher(
+            mini_dit,
+            dit_ro,
+            _ToyBank(),
+            neg_4096=neg,
+            device="cpu",
+            num_samples=6,
+            batch_size=3,
+            resolution=64,
+            timesteps=(840.0, 420.0),
+        )
+        self.assertEqual(tuple(fw["layer_w"].shape), (4,))
+        self.assertEqual(tuple(fw["k_w"].shape), (4, 64))
+        self.assertEqual(tuple(fw["v_w"].shape), (4, 64))
+        self.assertTrue(torch.isfinite(fw["layer_w"]).all().item())
+        self.assertAlmostEqual(float(fw["layer_w"].mean()), 1.0, places=4)
+        self.assertGreaterEqual(float(fw["layer_w"].min()), 0.25 - 1e-4)
+        self.assertLessEqual(float(fw["layer_w"].max()), 3.0 + 1e-4)
+
+        dit_ro.set_fisher_weights(fw["layer_w"], fw["k_w"], fw["v_w"])
+        cfg = default_config_for_arm(
+            "v6_interleaved_bidir4", dim=64, out_dim=48, heads=4, mlp_dim=128,
+            readout_hidden=64, pyramid_taps=(1, 2), interleaved_layers=(0, 1, 2), lora_rank=4,
+        )
+        model = MossCombEncoder(cfg, ToyBackbone(64, 64, 4)).train()
+        lens = torch.tensor([14, 18])
+        mask = torch.zeros(2, 18, dtype=torch.bool)
+        mask[0, :14] = True
+        mask[1, :18] = True
+        batch = {
+            "input_ids": torch.randint(1, 64, (2, 18)),
+            "attention_mask": mask,
+            "role_ids": build_role_ids(lens, 18),
+            "lengths": lens,
+            "y": torch.randn(2, 18, 48) * mask.unsqueeze(-1).float(),
+        }
+        loss, met = compute_step_loss(
+            model, batch, dit_readout=dit_ro, cfg=TrainConfig(arm="v6_interleaved_bidir4", dit_fisher=True), step_idx=1
+        )
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertGreater(met["kv_multi"], 0.0)
+
+    def test_v6_innovation3_visual_concept_encyclopedia(self):
+        from seft_comb.seft_data import (
+            EVAL_FORBIDDEN_SUBSTRINGS,
+            VISUAL_CONCEPT_CATALOG,
+            generate_visual_concept_prompts,
+        )
+
+        self.assertGreaterEqual(len(VISUAL_CONCEPT_CATALOG), 220)
+        tr, dv = generate_visual_concept_prompts(num_train_concepts=400, num_dev_concepts=60, seed=6060)
+        self.assertEqual(len(tr), 400)
+        self.assertEqual(len(dv), 60)
+        self.assertEqual(sum(1 for r in tr if r["lang"] == "zh"), 200)
+        self.assertEqual(sum(1 for r in tr if r["lang"] == "en"), 200)
+        self.assertEqual(sum(1 for r in dv if r["lang"] == "zh"), 30)
+        self.assertEqual(sum(1 for r in dv if r["lang"] == "en"), 30)
+
+        bad_fps = forbidden_eval_fingerprints()
+        seen_fps = set()
+        for row in tr + dv:
+            p = row["prompt"]
+            fp = fingerprint(p)
+            self.assertNotIn(fp, bad_fps)
+            self.assertNotIn(fp, seen_fps)
+            seen_fps.add(fp)
+            low = p.lower()
+            for tok in EVAL_FORBIDDEN_SUBSTRINGS:
+                self.assertNotIn(tok, low, f"Leaked eval token {tok!r} in concept prompt: {p}")
+
+    def test_v6_innovation4_hadamard_int4_mlp(self):
+        import copy
+        from seft_comb.quantize_seft import (
+            HadamardRotatedLinear,
+            apply_hadamard_mlp_rotation,
+            resolve_module_quant_bits,
+        )
+
+        # 1. interleaved_bridges routes to INT8 under mixed profiles!
+        for prof in ("attn_head_int8", "gdn_attn_head_int8", "gdn_attn_head_emb_int8", "all_int8"):
+            self.assertEqual(resolve_module_quant_bits("interleaved_bridges.3.qkv", mixed_precision=prof), 8)
+            self.assertEqual(resolve_module_quant_bits("interleaved_bridges.19.o_proj", mixed_precision=prof), 8)
+
+        # 2. Exact <1e-5 pre-quantization mathematical identity + >50% INT4 outlier MSE reduction!
+        torch.manual_seed(64)
+        in_d, out_d = 256, 128
+        base = nn.Linear(in_d, out_d, bias=False)
+        with torch.no_grad():
+            base.weight.normal_(0.0, 0.04)
+            # Inject realistic Qwen3.5 SwiGLU channel outliers (30x spikes!)
+            base.weight[:, 7] *= 25.0
+            base.weight[:, 131] *= 20.0
+        x = torch.randn(32, in_d)
+        x[:, 7] *= 15.0
+        x[:, 131] *= 12.0
+
+        rot = HadamardRotatedLinear(base, mod_path="backbone.layers.0.mlp.down_proj", block_size=256)
+        with torch.no_grad():
+            y_ref = base(x)
+            y_rot_pre = rot(x)
+            rel_id = float((y_rot_pre - y_ref).norm() / y_ref.norm())
+            self.assertLess(rel_id, 1e-5, f"Pre-quant Hadamard identity drifted: {rel_id}")
+
+            # Plain RTN INT4 vs Hadamard-Rotated RTN INT4 (ZERO calibration data!)
+            _, _, deq_rtn = quantize_tensor_int4_rtn(base.weight, group_size=64)
+            _, _, deq_had = quantize_tensor_int4_rtn(rot.weight, group_size=64)
+            rot.weight.copy_(deq_had)
+            y_rtn = F.linear(x, deq_rtn)
+            y_had = rot(x)
+            mse_rtn = float((y_rtn - y_ref).square().mean())
+            mse_had = float((y_had - y_ref).square().mean())
+            self.assertLess(mse_had, 0.50 * mse_rtn, f"Hadamard INT4 MSE {mse_had} did not slash RTN {mse_rtn} by >50%")
+
+        # 3. Full MossCombEncoder integration (apply_hadamard_mlp_rotation -> exact identity -> INT4 quant)
+        cfg = default_config_for_arm(
+            "v6_interleaved_bidir4", dim=64, out_dim=48, heads=4, mlp_dim=128,
+            readout_hidden=64, pyramid_taps=(1, 2), interleaved_layers=(0, 1, 2), lora_rank=4,
+        )
+        m_a = MossCombEncoder(cfg, ToyBackbone(64, 64, 4)).eval()
+        m_b = copy.deepcopy(m_a).eval()
+        ids = torch.randint(1, 64, (2, 16))
+        mask = torch.ones(2, 16, dtype=torch.bool)
+        roles = build_role_ids(torch.tensor([16, 16]), 16)
+        with torch.no_grad():
+            p_fp = m_a(ids, mask, roles)["pred"]
+            h_stats = apply_hadamard_mlp_rotation(
+                m_b, block_size=256, group_size=64, mixed_precision="gdn_attn_head_emb_int8"
+            )
+            self.assertGreater(h_stats["rotated_layers"], 0)
+            p_had_fp = m_b(ids, mask, roles)["pred"]
+            self.assertLess((p_fp - p_had_fp).abs().max().item(), 1e-4)
+            q_stats = apply_fake_int4_quantization(
+                m_b, method="rtn", group_size=64, mixed_precision="gdn_attn_head_emb_int8"
+            )
+            self.assertGreater(q_stats["int4_layers"], 0)
+            self.assertGreater(q_stats["int8_layers"], 0)
+
+    def test_v6_innovation5_canonical_super_distillation_and_cli(self):
+        from seft_comb.colab_cli import build_parser
+        from seft_comb.seft_data import EVAL_FORBIDDEN_SUBSTRINGS, generate_canonical_super_pairs
+        from seft_comb.train_comb import CanonicalVelocitySuperDistiller
+
+        # 1. Canonical pair generation disjointness & 50/50 ZH/EN balance
+        tr_p, dv_p = generate_canonical_super_pairs(num_train_pairs=60, num_dev_pairs=12, seed=6099)
+        self.assertEqual(len(tr_p), 60)
+        self.assertEqual(len(dv_p), 12)
+        self.assertEqual(sum(1 for r in tr_p if r["lang"] == "zh"), 30)
+        self.assertEqual(sum(1 for r in dv_p if r["lang"] == "en"), 6)
+        bad_fps = forbidden_eval_fingerprints()
+        for pair in tr_p + dv_p:
+            self.assertNotEqual(pair["hard_prompt"], pair["canon_prompt"])
+            self.assertNotIn(fingerprint(pair["hard_prompt"]), bad_fps)
+            self.assertNotIn(fingerprint(pair["canon_prompt"]), bad_fps)
+            for txt in (pair["hard_prompt"].lower(), pair["canon_prompt"].lower()):
+                for tok in EVAL_FORBIDDEN_SUBSTRINGS:
+                    self.assertNotIn(tok, txt)
+
+        # 2. Mismatched-length CanonicalVelocitySuperDistiller forward + backward into LoRA + Bridges + Head
+        torch.manual_seed(65)
+        mini_dit = _MiniMOSSDiT(dim=64, ffn_dim=128, heads=4, layers=4, text_dim=48, freq_dim=16, latent_c=16).eval()
+        dit_ro = MultiDepthDiTReadout(mini_dit, probe_layers=(0, 2))
+        neg = torch.randn(10, 48)
+        distiller = CanonicalVelocitySuperDistiller(
+            mini_dit, dit_ro, neg_4096=neg, resolution=64, checkpoint_layers=True
+        )
+        cfg = default_config_for_arm(
+            "v6_interleaved_bidir4", dim=64, out_dim=48, heads=4, mlp_dim=128,
+            readout_hidden=64, pyramid_taps=(1, 2), interleaved_layers=(0, 1, 2), lora_rank=4,
+        )
+        model = MossCombEncoder(cfg, ToyBackbone(64, 64, 4)).train()
+        h_lens = torch.tensor([19, 15])
+        c_lens = torch.tensor([14, 12])  # intentionally different lengths from hard prompts!
+        h_mask = torch.zeros(2, 19, dtype=torch.bool)
+        h_mask[0, :19] = True
+        h_mask[1, :15] = True
+        c_mask = torch.zeros(2, 14, dtype=torch.bool)
+        c_mask[0, :14] = True
+        c_mask[1, :12] = True
+
+        out_h = model(torch.randint(1, 64, (2, 19)), h_mask, build_role_ids(h_lens, 19))
+        vel_l, suf_l, met = distiller.compute_canonical_loss(
+            out_h["pred"], h_mask, h_lens,
+            torch.randn(2, 14, 48) * c_mask.unsqueeze(-1).float(), c_mask, c_lens,
+            t_val=740.0,
+        )
+        (vel_l + 0.5 * suf_l).backward()
+        self.assertTrue(torch.isfinite(vel_l).item() and torch.isfinite(suf_l).item())
+        self.assertGreater(met["canon_vel_rmse"], 0.0)
+        self.assertGreater(met["canon_suf_rmse"], 0.0)
+        # Verify frozen DiT receives zero grads while student bridge & readout receive live grads
+        self.assertTrue(all(p.grad is None for p in mini_dit.parameters()))
+        self.assertGreater(float(model.interleaved_bridges["1"].o_proj.weight.grad.norm()), 1e-6)
+        self.assertGreater(float(model.readout.out.weight.grad.norm()), 1e-6)
+
+        # 3. CLI parser v6 flags & distill-canon subcommand
+        p = build_parser()
+        a_pc = p.parse_args(["prepare-cache", "--concept-train", "4000", "--concept-dev", "240"])
+        self.assertEqual((a_pc.concept_train, a_pc.concept_dev), (4000, 240))
+        a_tr = p.parse_args(["train", "--arms", "v6_interleaved_bidir4", "--backbone", "qwen35_2b", "--dit-fisher"])
+        self.assertEqual((a_tr.arms, a_tr.backbone, a_tr.dit_fisher), (["v6_interleaved_bidir4"], "qwen35_2b", True))
+        a_can = p.parse_args([
+            "distill-canon", "--arm", "v6_2b_v6_interleaved_bidir4", "--canon-steps", "600", "--canon-batch-size", "6"
+        ])
+        self.assertEqual((a_can.arm, a_can.canon_steps, a_can.canon_batch_size), ("v6_2b_v6_interleaved_bidir4", 600, 6))
+        a_ev = p.parse_args([
+            "eval-arms", "--arms", "Qwen", "v6_2b_v6_interleaved_bidir4",
+            "--quantize-arms", "v6_2b_v6_interleaved_bidir4",
+            "--mixed-precision", "gdn_attn_head_emb_int8",
+            "--quant-methods", "hadamard_rtn", "--hadamard-block", "256",
+        ])
+        self.assertEqual((a_ev.quant_methods, a_ev.hadamard_block), (["hadamard_rtn"], 256))
+
+
 if __name__ == "__main__":
     unittest.main()

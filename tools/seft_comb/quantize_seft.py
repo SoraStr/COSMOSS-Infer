@@ -11,6 +11,8 @@ Directly adapts SEFT 17-18 (`17-protocol.md`, `18-protocol.md`) to MOSS-Image te
 
 from __future__ import annotations
 
+import hashlib
+import math
 from collections import defaultdict
 from typing import Any
 
@@ -68,14 +70,14 @@ def resolve_module_quant_bits(
         return 8
     if mixed_precision in ("gdn_attn_head_int8", "gdn_attn_head_emb_int8"):
         if (
-            clean.startswith(("head_blocks.", "pyramid_tap."))
+            clean.startswith(("head_blocks.", "pyramid_tap.", "interleaved_bridges."))
             or ".self_attn." in clean
             or ".linear_attn." in clean
         ):
             return 8
     if mixed_precision == "attn_head_int8":
         if (
-            clean.startswith(("head_blocks.", "pyramid_tap."))
+            clean.startswith(("head_blocks.", "pyramid_tap.", "interleaved_bridges."))
             or ".self_attn." in clean
         ):
             return 8
@@ -748,6 +750,162 @@ def calibrate_and_apply_awq_mlp_smoothing(
         "mean_mid_mse_ratio": sum(mid_ratios) / max(len(mid_ratios), 1),
     }
     return awq_scales, stats
+
+
+# ---------------------------------------------------------------------------
+# v6 Innovation 4: Zero-Training, Zero-Calibration Orthogonal Hadamard INT4 MLP
+# Exact involution T(z) = (z * s) @ H_B so T(W) @ T(x)^T == W @ x identically!
+# ---------------------------------------------------------------------------
+
+HADAMARD_MLP_SUFFIXES = (".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj")
+
+
+def resolve_hadamard_block_size(in_features: int, requested_block: int = 256) -> int:
+    """Return the largest power-of-2 block size <= requested_block that divides in_features."""
+    if requested_block <= 0 or (requested_block & (requested_block - 1)) != 0:
+        raise ValueError(f"requested_block must be a positive power of 2, got {requested_block}")
+    b = requested_block
+    while b > 1 and (in_features % b != 0):
+        b //= 2
+    return b
+
+
+def make_hadamard_signs_list(mod_path: str, in_features: int, seed: int = 202606) -> list[float]:
+    """Cross-framework deterministic +/-1 signs derived purely from stdlib SHA-256.
+    Produces bit-identical sign vectors in PyTorch (Colab) and NumPy/MLX (Apple Silicon)!
+    """
+    out: list[float] = []
+    ctr = 0
+    while len(out) < in_features:
+        digest = hashlib.sha256(f"hadamard:{seed}:{mod_path}:{in_features}:{ctr}".encode("utf-8")).digest()
+        for byte in digest:
+            for bit in range(8):
+                out.append(1.0 if ((byte >> bit) & 1) else -1.0)
+                if len(out) >= in_features:
+                    break
+            if len(out) >= in_features:
+                break
+        ctr += 1
+    return out
+
+
+def build_hadamard_matrix(block_size: int, *, device: torch.device | str = "cpu") -> torch.Tensor:
+    """Build orthonormal symmetric Sylvester Walsh-Hadamard matrix H_B (H_B @ H_B == I_B)."""
+    if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"block_size must be a positive power of 2, got {block_size}")
+    h = torch.ones((1, 1), dtype=torch.float32)
+    while h.shape[0] < block_size:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = h / math.sqrt(float(block_size))
+    return h.to(device=device)
+
+
+def hadamard_transform_last_dim(
+    x: torch.Tensor, h_mat: torch.Tensor, signs: torch.Tensor
+) -> torch.Tensor:
+    """Apply exact orthogonal involution T(x) = (x * signs) @ (I x H_B) along last dim."""
+    b = h_mat.shape[0]
+    orig_shape = x.shape
+    xf = x.float() * signs.to(device=x.device, dtype=torch.float32)
+    xb = xf.reshape(-1, orig_shape[-1] // b, b)
+    yb = torch.matmul(xb, h_mat.to(device=x.device, dtype=torch.float32))
+    return yb.reshape(orig_shape)
+
+
+class HadamardRotatedLinear(nn.Linear):
+    """Orthogonal Block Hadamard-Rotated Linear (subclasses nn.Linear for seamless INT4 quant!).
+
+    Pre-rotates weight offline by T(W) = (W * s) @ (I x H_B) and rotates input online by the
+    exact same orthogonal involution T(x):
+        (W_rot) @ (T(x))^T == W @ x  (exact <1e-5 identity before quantization!)
+    Spreads heavy-tailed SwiGLU activation & weight outliers uniformly across B=256 channels
+    (4 group-64 quantization blocks) with ZERO calibration data and ZERO forgetting!
+    """
+
+    def __init__(
+        self,
+        base: nn.Linear,
+        *,
+        mod_path: str,
+        block_size: int = 256,
+        seed: int = 202606,
+    ):
+        super().__init__(
+            base.in_features,
+            base.out_features,
+            bias=(base.bias is not None),
+            device=base.weight.device,
+            dtype=base.weight.dtype,
+        )
+        eff_b = resolve_hadamard_block_size(base.in_features, block_size)
+        self.hadamard_block = eff_b
+        self.hadamard_seed = int(seed)
+        self.mod_path = mod_path
+        h_mat = build_hadamard_matrix(eff_b, device=base.weight.device)
+        signs = torch.tensor(
+            make_hadamard_signs_list(mod_path, base.in_features, seed=seed),
+            device=base.weight.device,
+            dtype=torch.float32,
+        )
+        self.register_buffer("hadamard_mat", h_mat, persistent=False)
+        self.register_buffer("hadamard_signs", signs, persistent=False)
+        with torch.no_grad():
+            w_rot = hadamard_transform_last_dim(base.weight.detach().float(), h_mat, signs)
+            self.weight.copy_(w_rot.to(base.weight.dtype))
+            if base.bias is not None and self.bias is not None:
+                self.bias.copy_(base.bias.detach())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_rot = hadamard_transform_last_dim(x, self.hadamard_mat, self.hadamard_signs).to(x.dtype)
+        return F.linear(x_rot, self.weight, self.bias)
+
+
+@torch.no_grad()
+def apply_hadamard_mlp_rotation(
+    model: MossCombEncoder,
+    *,
+    block_size: int = 256,
+    seed: int = 202606,
+    group_size: int = 64,
+    keep_readout_fp16: bool = True,
+    mixed_precision: str = "gdn_attn_head_emb_int8",
+) -> dict[str, Any]:
+    """Merge LoRA and wrap all INT4-targeted SwiGLU MLP projections in `HadamardRotatedLinear`.
+
+    Zero calibration batches required, zero training steps, exact mathematical identity before
+    quantization, and compatible with standard `apply_fake_int4_quantization(..., method='rtn')`!
+    """
+    merged = merge_all_lora_inplace(model)
+    rotated: list[str] = []
+    block_sizes_used: set[int] = set()
+
+    for name, mod in list(model.named_modules()):
+        clean = name.replace("._orig_mod.", ".")
+        if not isinstance(mod, nn.Linear) or isinstance(mod, HadamardRotatedLinear):
+            continue
+        if not clean.endswith(HADAMARD_MLP_SUFFIXES):
+            continue
+        bits = resolve_module_quant_bits(
+            clean, keep_readout_fp16=keep_readout_fp16, mixed_precision=mixed_precision
+        )
+        if bits != 4 or (mod.in_features % group_size != 0):
+            continue
+        eff_b = resolve_hadamard_block_size(mod.in_features, block_size)
+        if eff_b < 2:
+            continue
+        rot_mod = HadamardRotatedLinear(mod, mod_path=clean, block_size=eff_b, seed=seed)
+        _set_module_by_name(model, name, rot_mod)
+        rotated.append(clean)
+        block_sizes_used.add(eff_b)
+
+    return {
+        "merged_lora": merged,
+        "rotated_layers": len(rotated),
+        "block_size": block_size,
+        "effective_blocks": sorted(block_sizes_used),
+        "seed": seed,
+        "rotated_modules": sorted(rotated),
+    }
 
 
 @torch.no_grad()

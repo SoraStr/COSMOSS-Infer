@@ -363,6 +363,8 @@ def generate_seft_quads(
     return out_splits["train"], out_splits["dev"]
 
 
+
+
 def load_natural_corpus_from_drive(
     drive_root: Path,
     *,
@@ -904,6 +906,947 @@ def generate_hard_compositional_prompts(
     return out_splits["train"], out_splits["dev"]
 
 
+# ---------------------------------------------------------------------------
+# v6 Innovation 3: Zipf-Flattened Visual Concept Encyclopedia (220+ Bilingual Objects)
+# Strictly disjoint from EVAL_FAMILIES, wild (w00..w11), and hard_wild (h00..h07)!
+# ---------------------------------------------------------------------------
+
+EVAL_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
+    # EVAL_FAMILIES objects & titles
+    "whistle",
+    "stapler",
+    "frying pan",
+    "bowling pin",
+    "dumbbell",
+    "hard hat",
+    "magnifying glass",
+    "tape measure",
+    "哨子",
+    "订书机",
+    "平底锅",
+    "保龄球瓶",
+    "哑铃",
+    "安全帽",
+    "放大镜",
+    "卷尺",
+    "清岚",
+    "plume",
+    "松泉",
+    "crest",
+    "青禾",
+    "bluff",
+    "云溪",
+    "glade",
+    # Wild & Hard-Wild protected objects & rare titles/chars
+    "lifebuoy",
+    "救生圈",
+    "lighthouse",
+    "灯塔",
+    "纸鹤",
+    "纸鸢",
+    "南山驿站",
+    "pine mill",
+    "竹雨",
+    "霜月",
+    "harbor",
+    "solstice",
+    "gallery",
+    "曦澜",
+    "鹤影",
+    "prism",
+    "棱镜",
+    "candlestick",
+    "烛台",
+    "fountain pen",
+    "rubber duck",
+    "chess rook",
+    "藤编篮",
+    "藤篮",
+    "无花果",
+    "玻璃球",
+    "岚",
+    "鸢",
+    "澜",
+    "鹤",
+    "曦",
+)
+
+
+def _contains_forbidden_eval_term(text: str) -> bool:
+    low = text.lower()
+    return any(tok in low for tok in EVAL_FORBIDDEN_SUBSTRINGS)
+
+
+# 220 concrete, visually distinct bilingual concepts across 10 everyday/specialized domains.
+# Tuple: (zh_classifier, zh_noun, en_singular, en_plural, domain)
+VISUAL_CONCEPT_CATALOG: tuple[tuple[str, str, str, str, str], ...] = (
+    # 1. Kitchenware & Dining (24)
+    ("把", "奶锅", "saucepan", "saucepans", "kitchen"),
+    ("只", "漏勺", "slotted spoon", "slotted spoons", "kitchen"),
+    ("个", "打蛋器", "wire whisk", "wire whisks", "kitchen"),
+    ("根", "擀面杖", "rolling pin", "rolling pins", "kitchen"),
+    ("只", "蒜臼", "mortar", "mortars", "kitchen"),
+    ("个", "刨丝器", "box grater", "box graters", "kitchen"),
+    ("把", "削皮刀", "vegetable peeler", "vegetable peelers", "kitchen"),
+    ("个", "滤网", "mesh strainer", "mesh strainers", "kitchen"),
+    ("只", "胡椒研磨器", "pepper mill", "pepper mills", "kitchen"),
+    ("个", "量杯", "measuring cup", "measuring cups", "kitchen"),
+    ("把", "硅胶刮刀", "silicone spatula", "silicone spatulas", "kitchen"),
+    ("只", "陶土烤碗", "ramekin", "ramekins", "kitchen"),
+    ("个", "法压壶", "french press", "french presses", "kitchen"),
+    ("把", "手冲咖啡壶", "gooseneck kettle", "gooseneck kettles", "kitchen"),
+    ("个", "开瓶器", "corkscrew", "corkscrews", "kitchen"),
+    ("只", "冰激凌勺", "ice cream scoop", "ice cream scoops", "kitchen"),
+    ("个", "榨汁器", "citrus reamer", "citrus reamers", "kitchen"),
+    ("块", "切菜板", "cutting board", "cutting boards", "kitchen"),
+    ("只", "竹蒸笼", "bamboo steamer", "bamboo steamers", "kitchen"),
+    ("把", "面粉筛", "flour sifter", "flour sifters", "kitchen"),
+    ("个", "陶瓷黄油盒", "butter dish", "butter dishes", "kitchen"),
+    ("只", "搪瓷汤勺", "soup ladle", "soup ladles", "kitchen"),
+    ("个", "沙拉夹", "kitchen tongs", "kitchen tongs", "kitchen"),
+    ("只", "木质蜂蜜棒", "honey dipper", "honey dippers", "kitchen"),
+    # 2. Tools & Workshop Hardware (24)
+    ("把", "活动扳手", "adjustable wrench", "adjustable wrenches", "tools"),
+    ("把", "羊角锤", "claw hammer", "claw hammers", "tools"),
+    ("把", "尖嘴钳", "needle-nose pliers", "needle-nose pliers", "tools"),
+    ("把", "十字螺丝刀", "screwdriver", "screwdrivers", "tools"),
+    ("把", "手锯", "hand saw", "hand saws", "tools"),
+    ("个", "木工刨", "wood plane", "wood planes", "tools"),
+    ("把", "木凿", "wood chisel", "wood chisels", "tools"),
+    ("个", "水平仪", "spirit level", "spirit levels", "tools"),
+    ("个", "游标卡尺", "caliper", "calipers", "tools"),
+    ("把", "美工刀", "utility knife", "utility knives", "tools"),
+    ("个", "金属台钳", "bench vise", "bench vises", "tools"),
+    ("把", "热熔胶枪", "glue gun", "glue guns", "tools"),
+    ("个", "万用表", "multimeter", "multimeters", "tools"),
+    ("把", "电烙铁", "soldering iron", "soldering irons", "tools"),
+    ("个", "G字夹", "c-clamp", "c-clamps", "tools"),
+    ("把", "钢锉", "metal file", "metal files", "tools"),
+    ("个", "滑轮组", "pulley wheel", "pulley wheels", "tools"),
+    ("枚", "六角螺母", "hex nut", "hex nuts", "tools"),
+    ("个", "弹簧秤", "spring scale", "spring scales", "tools"),
+    ("把", "泥瓦刀", "masonry trowel", "masonry trowels", "tools"),
+    ("个", "线坠", "plumb bob", "plumb bobs", "tools"),
+    ("副", "护目镜", "safety goggles", "safety goggles", "tools"),
+    ("只", "油壶", "oil can", "oil cans", "tools"),
+    ("把", "棘轮扳手", "ratchet wrench", "ratchet wrenches", "tools"),
+    # 3. Musical Instruments & Sound (20)
+    ("把", "小提琴", "violin", "violins", "music"),
+    ("把", "尤克里里", "ukulele", "ukuleles", "music"),
+    ("支", "口琴", "harmonica", "harmonicas", "music"),
+    ("台", "节拍器", "metronome", "metronomes", "music"),
+    ("个", "音叉", "tuning fork", "tuning forks", "music"),
+    ("支", "长笛", "flute", "flutes", "music"),
+    ("只", "手风琴", "accordion", "accordions", "music"),
+    ("支", "萨克斯", "saxophone", "saxophones", "music"),
+    ("对", "木响板", "castanet", "castanets", "music"),
+    ("个", "三角铁", "musical triangle", "musical triangles", "music"),
+    ("只", "陶笛", "ocarina", "ocarinas", "music"),
+    ("把", "琵琶", "pipa lute", "pipa lutes", "music"),
+    ("支", "竹笛", "bamboo flute", "bamboo flutes", "music"),
+    ("个", "邦戈鼓", "bongo drum", "bongo drums", "music"),
+    ("只", "卡林巴琴", "kalimba", "kalimbas", "music"),
+    ("把", "班卓琴", "banjo", "banjos", "music"),
+    ("只", "铜钹", "cymbal", "cymbals", "music"),
+    ("个", "变调夹", "guitar capo", "guitar capos", "music"),
+    ("台", "黑胶唱机", "turntable", "turntables", "music"),
+    ("只", "木鱼", "temple block", "temple blocks", "music"),
+    # 4. Sports, Games & Outdoor Gear (22)
+    ("只", "羽毛球", "shuttlecock", "shuttlecocks", "sports"),
+    ("副", "乒乓球拍", "ping-pong paddle", "ping-pong paddles", "sports"),
+    ("只", "棒球手套", "baseball mitt", "baseball mitts", "sports"),
+    ("个", "冰球", "hockey puck", "hockey pucks", "sports"),
+    ("枚", "登山扣", "carabiner", "carabiners", "sports"),
+    ("根", "跳绳", "jump rope", "jump ropes", "sports"),
+    ("个", "飞盘", "frisbee disc", "frisbee discs", "sports"),
+    ("只", "露营煤油灯", "camp lantern", "camp lanterns", "sports"),
+    ("个", "秒表", "stopwatch", "stopwatches", "sports"),
+    ("副", "滑雪镜", "ski goggles", "ski goggles", "sports"),
+    ("只", "脚蹼", "swim flipper", "swim flippers", "sports"),
+    ("个", "健腹轮", "ab roller", "ab rollers", "sports"),
+    ("枚", "多米诺骨牌", "domino tile", "domino tiles", "sports"),
+    ("只", "悠悠球", "yo-yo", "yo-yos", "sports"),
+    ("把", "弹弓", "slingshot", "slingshots", "sports"),
+    ("个", "旱冰鞋", "roller skate", "roller skates", "sports"),
+    ("只", "壶铃", "kettlebell", "kettlebells", "sports"),
+    ("枚", "箭羽飞镖", "throwing dart", "throwing darts", "sports"),
+    ("个", "呼啦圈", "hula hoop", "hula hoops", "sports"),
+    ("只", "渔线轮", "fishing reel", "fishing reels", "sports"),
+    ("个", "木质保龄球", "wooden bocce ball", "wooden bocce balls", "sports"),
+    ("把", "折迭工兵铲", "folding camp shovel", "folding camp shovels", "sports"),
+    # 5. Stationery, Drafting & Crafts (22)
+    ("个", "圆规", "drafting compass", "drafting compasses", "stationery"),
+    ("把", "量角器", "protractor", "protractors", "stationery"),
+    ("个", "燕尾夹", "binder clip", "binder clips", "stationery"),
+    ("个", "转笔刀", "pencil sharpener", "pencil sharpeners", "stationery"),
+    ("枚", "火漆印章", "wax seal stamp", "wax seal stamps", "stationery"),
+    ("块", "端砚", "inkstone", "inkstones", "stationery"),
+    ("支", "毛笔", "calligraphy brush", "calligraphy brushes", "stationery"),
+    ("把", "算盘", "abacus", "abacuses", "stationery"),
+    ("个", "打孔器", "hole punch", "hole punches", "stationery"),
+    ("卷", "棉线轴", "thread spool", "thread spools", "stationery"),
+    ("个", "针插", "pincushion", "pincushions", "stationery"),
+    ("枚", "金属顶针", "sewing thimble", "sewing thimbles", "stationery"),
+    ("个", "刺绣绷子", "embroidery hoop", "embroidery hoops", "stationery"),
+    ("把", "裁纸刀", "letter opener", "letter openers", "stationery"),
+    ("枚", "图钉", "thumbtack", "thumbtacks", "stationery"),
+    ("支", "记号笔", "highlighter marker", "highlighter markers", "stationery"),
+    ("块", "橡皮擦", "art eraser", "art erasers", "stationery"),
+    ("瓶", "颜料管", "paint tube", "paint tubes", "stationery"),
+    ("个", "印泥盒", "ink pad", "ink pads", "stationery"),
+    ("把", "调色刀", "palette knife", "palette knives", "stationery"),
+    ("本", "螺旋素描本", "spiral sketchbook", "spiral sketchbooks", "stationery"),
+    ("枚", "回形针", "paperclip", "paperclips", "stationery"),
+    # 6. Botanicals, Fruits & Produce (24)
+    ("颗", "牛油果", "avocado", "avocados", "botanical"),
+    ("只", "石榴", "pomegranate", "pomegranates", "botanical"),
+    ("颗", "洋蓟", "artichoke", "artichokes", "botanical"),
+    ("朵", "香菇", "shiitake mushroom", "shiitake mushrooms", "botanical"),
+    ("颗", "橡果", "acorn", "acorns", "botanical"),
+    ("株", "多肉盆栽", "succulent plant", "succulent plants", "botanical"),
+    ("根", "白萝卜", "radish", "radishes", "botanical"),
+    ("只", "茄子", "eggplant", "eggplants", "botanical"),
+    ("个", "南瓜", "mini pumpkin", "mini pumpkins", "botanical"),
+    ("串", "紫葡萄", "grape cluster", "grape clusters", "botanical"),
+    ("只", "猕猴桃", "kiwi fruit", "kiwi fruits", "botanical"),
+    ("个", "火龙果", "dragon fruit", "dragon fruits", "botanical"),
+    ("颗", "核桃", "walnut", "walnuts", "botanical"),
+    ("只", "莲蓬", "lotus seedpod", "lotus seedpods", "botanical"),
+    ("朵", "向日葵", "sunflower", "sunflowers", "botanical"),
+    ("株", "仙人掌", "potted cactus", "potted cacti", "botanical"),
+    ("只", "杨桃", "starfruit", "starfruits", "botanical"),
+    ("头", "紫皮大蒜", "garlic bulb", "garlic bulbs", "botanical"),
+    ("根", "胡萝卜", "carrot", "carrots", "botanical"),
+    ("颗", "柿子", "persimmon", "persimmons", "botanical"),
+    ("只", "青柠", "fresh lime", "fresh limes", "botanical"),
+    ("颗", "栗子", "chestnut", "chestnuts", "botanical"),
+    ("片", "银杏叶", "ginkgo leaf", "ginkgo leaves", "botanical"),
+    ("根", "芦笋", "asparagus spear", "asparagus spears", "botanical"),
+    # 7. Marine, Geology & Natural Curios (20)
+    ("只", "鹦鹉螺壳", "nautilus shell", "nautilus shells", "nature"),
+    ("枚", "海胆壳", "sea urchin shell", "sea urchin shells", "nature"),
+    ("块", "紫水晶簇", "amethyst geode", "amethyst geodes", "nature"),
+    ("块", "菊石化石", "ammonite fossil", "ammonite fossils", "nature"),
+    ("根", "漂流木", "driftwood branch", "driftwood branches", "nature"),
+    ("枚", "鹅卵石", "river pebble", "river pebbles", "nature"),
+    ("根", "孔雀羽毛", "peacock feather", "peacock feathers", "nature"),
+    ("块", "琥珀原石", "raw amber stone", "raw amber stones", "nature"),
+    ("只", "海螺", "conch shell", "conch shells", "nature"),
+    ("块", "黄铁矿立方体", "pyrite cube", "pyrite cubes", "nature"),
+    ("颗", "玻璃浮标", "glass fishing float", "glass fishing floats", "nature"),
+    ("片", "干海带结", "dried kelp knot", "dried kelp knots", "nature"),
+    ("块", "蜂巢蜡块", "honeycomb block", "honeycomb blocks", "nature"),
+    ("只", "鸟巢模型", "woven twig nest", "woven twig nests", "nature"),
+    ("块", "玛瑙切片", "agate slice", "agate slices", "nature"),
+    ("颗", "黑曜石球", "obsidian sphere", "obsidian spheres", "nature"),
+    ("枚", "砂币贝壳", "sand dollar", "sand dollars", "nature"),
+    ("支", "红珊瑚摆件", "coral branch", "coral branches", "nature"),
+    ("块", "浮石", "pumice stone", "pumice stones", "nature"),
+    ("枚", "三叶虫化石", "trilobite fossil", "trilobite fossils", "nature"),
+    # 8. Garments, Footwear & Accessories (20)
+    ("顶", "贝雷帽", "beret hat", "beret hats", "garment"),
+    ("顶", "草编宽檐帽", "straw sunhat", "straw sunhats", "garment"),
+    ("只", "真皮钱包", "leather wallet", "leather wallets", "garment"),
+    ("条", "针织围巾", "knit scarf", "knit scarves", "garment"),
+    ("只", "零钱包", "coin purse", "coin purses", "garment"),
+    ("双", "雨靴", "rain boot", "rain boots", "garment"),
+    ("条", "皮带", "leather belt", "leather belts", "garment"),
+    ("枚", "袖扣", "cufflink", "cufflinks", "garment"),
+    ("副", "圆框眼镜", "round eyeglasses", "round eyeglasses", "garment"),
+    ("只", "腕表", "wristwatch", "wristwatches", "garment"),
+    ("枚", "发簪", "hairpin", "hairpins", "garment"),
+    ("只", "手拿包", "clutch bag", "clutch bags", "garment"),
+    ("条", "背带裤背带", "suspender strap", "suspender straps", "garment"),
+    ("个", "领巾扣", "scarf ring", "scarf rings", "garment"),
+    ("顶", "渔夫帽", "bucket hat", "bucket hats", "garment"),
+    ("双", "芭蕾舞鞋", "ballet flat", "ballet flats", "garment"),
+    ("只", "行李牌", "luggage tag", "luggage tags", "garment"),
+    ("副", "皮手套", "leather glove", "leather gloves", "garment"),
+    ("个", "木质鞋拔", "shoehorn", "shoehorns", "garment"),
+    ("枚", "徽章", "enamel pin", "enamel pins", "garment"),
+    # 9. Retro Tech, Science & Optics (22)
+    ("盘", "磁带", "cassette tape", "cassette tapes", "tech"),
+    ("张", "软盘", "floppy disk", "floppy disks", "tech"),
+    ("台", "老式打字机", "typewriter", "typewriters", "tech"),
+    ("台", "拨盘电话", "rotary phone", "rotary phones", "tech"),
+    ("台", "便携收音机", "transistor radio", "transistor radios", "tech"),
+    ("只", "真空电子管", "vacuum tube", "vacuum tubes", "tech"),
+    ("枚", "复古灯泡", "filament bulb", "filament bulbs", "tech"),
+    ("个", "干电池", "cylindrical battery", "cylindrical batteries", "tech"),
+    ("副", "头戴式耳机", "over-ear headphones", "over-ear headphones", "tech"),
+    ("个", "复古麦克风", "vintage microphone", "vintage microphones", "tech"),
+    ("只", "机械键盘键帽", "mechanical keycap", "mechanical keycaps", "tech"),
+    ("个", "计算器", "pocket calculator", "pocket calculators", "tech"),
+    ("个", "测光表", "light meter", "light meters", "tech"),
+    ("支", "玻璃试管", "glass test tube", "glass test tubes", "tech"),
+    ("个", "锥形烧瓶", "erlenmeyer flask", "erlenmeyer flasks", "tech"),
+    ("块", "马蹄磁铁", "horseshoe magnet", "horseshoe magnets", "tech"),
+    ("个", "气压计", "barometer", "barometers", "tech"),
+    ("只", "玻璃滴管", "glass pipette", "glass pipettes", "tech"),
+    ("台", "幻灯片放映机", "slide projector", "slide projectors", "tech"),
+    ("个", "单筒望远镜", "monocular scope", "monocular scopes", "tech"),
+    ("只", "散热风扇", "cooling fan", "cooling fans", "tech"),
+    ("块", "电路板", "circuit board", "circuit boards", "tech"),
+    # 10. Ceramics, Home Decor & Everyday Objects (22)
+    ("只", "陶瓷小猪存钱罐", "piggy bank", "piggy banks", "decor"),
+    ("个", "套娃", "nesting doll", "nesting dolls", "decor"),
+    ("只", "木质相框", "picture frame", "picture frames", "decor"),
+    ("个", "风铃", "wind chime", "wind chimes", "decor"),
+    ("只", "香炉", "incense burner", "incense burners", "decor"),
+    ("个", "八音盒", "music box", "music boxes", "decor"),
+    ("只", "水晶雪花球", "snow globe", "snow globes", "decor"),
+    ("把", "木梳", "wooden comb", "wooden combs", "decor"),
+    ("面", "手柄铜镜", "hand mirror", "hand mirrors", "decor"),
+    ("只", "喷雾浇花壶", "watering can", "watering cans", "decor"),
+    ("个", "门挡", "wooden doorstop", "wooden doorstops", "decor"),
+    ("只", "陶瓷书立", "ceramic bookend", "ceramic bookends", "decor"),
+    ("个", "衣架", "wooden clothes hanger", "wooden clothes hangers", "decor"),
+    ("枚", "木夹子", "clothespin", "clothespins", "decor"),
+    ("个", "陶瓷皂碟", "soap dish", "soap dishes", "decor"),
+    ("只", "玻璃香水瓶", "perfume bottle", "perfume bottles", "decor"),
+    ("个", "木质杯垫", "wooden coaster", "wooden coasters", "decor"),
+    ("只", "陶瓷风铃鸟", "ceramic bird figurine", "ceramic bird figurines", "decor"),
+    ("个", "复古手提箱", "vintage suitcase", "vintage suitcases", "decor"),
+    ("盏", "油纸灯笼", "paper lantern", "paper lanterns", "decor"),
+    ("只", "铜质门环", "brass door knocker", "brass door knockers", "decor"),
+    ("个", "编织坐垫", "woven floor cushion", "woven floor cushions", "decor"),
+)
+
+
+def generate_visual_concept_prompts(
+    num_train_concepts: int = 4000,
+    num_dev_concepts: int = 240,
+    *,
+    seed: int = 6060,
+    extra_forbidden: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """v6 Innovation 3: Zipf-Flattened Visual Concept Encyclopedia Slice.
+
+    Directly attacks the long-tail rare visual concept capacity gap revealed by Family 1
+    (e.g., unfamiliar Chinese/English concrete nouns losing color/shape fidelity on compact
+    backbones). Samples uniformly across all 220+ concepts in `VISUAL_CONCEPT_CATALOG` with
+    strictly 50/50 ZH/EN coverage across 5 diverse visual prompt styles:
+      0: Single-object close-up studio material/color grounding
+      1: Exact count (2..4) + color binding in a clean horizontal row
+      2: Two-concept contrasting color + left/right or top/bottom spatial binding
+      3: Natural daylight lifestyle/editorial placement with 3D spatial prepositions
+      4: Clean minimalist bilingual concept poster (with rare-free editorial titles)
+    Strictly verified disjoint from ALL eval fingerprints & forbidden eval substrings!
+    """
+    if num_train_concepts <= 0 and num_dev_concepts <= 0:
+        return [], []
+
+    forbidden = forbidden_eval_fingerprints()
+    if extra_forbidden:
+        forbidden |= extra_forbidden
+
+    # Filter catalog proactively against any forbidden eval substring
+    safe_catalog = [
+        item
+        for item in VISUAL_CONCEPT_CATALOG
+        if not any(_contains_forbidden_eval_term(field) for field in item[:4])
+    ]
+    n_cat = len(safe_catalog)
+    if n_cat < 40:
+        raise RuntimeError(f"Expected >= 40 safe concepts, got {n_cat}")
+
+    # Disjoint concept split: 0..n_train_cat-1 for train, rest for dev (unseen concepts on dev!)
+    n_dev_cat = max(24, n_cat // 6)
+    train_cat = safe_catalog[:-n_dev_cat]
+    dev_cat = safe_catalog[-n_dev_cat:]
+
+    colors = [
+        ("红", "red"),
+        ("钴蓝", "cobalt blue"),
+        ("明黄", "bright yellow"),
+        ("翠绿", "emerald green"),
+        ("紫罗兰", "violet"),
+        ("暖橙", "warm orange"),
+        ("珊瑚粉", "coral pink"),
+        ("象牙白", "ivory white"),
+        ("哑光黑", "matte black"),
+        ("深棕", "walnut brown"),
+        ("青绿", "teal"),
+        ("赤陶", "terracotta"),
+    ]
+    materials = [
+        ("釉面陶瓷", "glazed ceramic"),
+        ("拉丝黄铜", "brushed brass"),
+        ("天然胡桃木", "natural walnut wood"),
+        ("磨砂玻璃", "frosted glass"),
+        ("哑光搪瓷", "matte enamel"),
+        ("抛光不锈钢", "polished stainless steel"),
+        ("手工陶土", "handcrafted terracotta"),
+        ("染色帆布", "dyed canvas"),
+    ]
+    surfaces_zh = [
+        "纯白无缝摄影台面",
+        "浅灰亚麻桌布上",
+        "暖色橡木桌面上",
+        "浅米色石膏台面上",
+        "深灰板岩台面上",
+        "柔光自然窗边木桌上",
+    ]
+    surfaces_en = [
+        "on a plain seamless white studio surface",
+        "on pale gray woven linen",
+        "on a warm natural oak tabletop",
+        "on a matte cream plaster table",
+        "on dark slate stone",
+        "on a sunlit wooden desk beside a window",
+    ]
+    titles_zh = [
+        "器物志", "造物", "风物", "静物", "雅集", "清赏", "匠心", "素朴",
+        "冬藏", "春信", "夏木", "秋实", "山居", "林泉", "墨韵", "陶语",
+    ]
+    titles_en = [
+        "CRAFT", "ATELIER", "FORM", "STILL", "OBJECT", "STUDIO", "ARCHIVE", "TERRA",
+        "FIELD", "EPOCH", "MONO", "QUARTZ", "LINEN", "TIMBER", "VESSEL", "FOLIO",
+    ]
+    num_zh = {2: "两", 3: "三", 4: "四"}
+    num_en = {2: "two", 3: "three", 4: "four"}
+
+    rng = random.Random(seed)
+    seen: set[str] = set()
+
+    def _build_one(
+        pool: list[tuple[str, str, str, str, str]],
+        idx_cursor: int,
+        lang: str,
+        style: int,
+    ) -> tuple[str, str]:
+        # Uniform cycling across all concepts in `pool` -> true Zipf-flattened coverage!
+        c1 = pool[idx_cursor % len(pool)]
+        c2 = pool[(idx_cursor * 7 + rng.randrange(1, len(pool))) % len(pool)]
+        if c2 == c1:
+            c2 = pool[(idx_cursor + 1) % len(pool)]
+
+        cl1, zh1, en1_sg, en1_pl, _ = c1
+        cl2, zh2, en2_sg, en2_pl, _ = c2
+        (cz1, ce1), (cz2, ce2) = rng.sample(colors, 2)
+        mz, me = rng.choice(materials)
+        sz = rng.choice(surfaces_zh)
+        se = rng.choice(surfaces_en)
+
+        if style == 0:
+            # Close-up studio single-concept material & color grounding
+            if lang == "zh":
+                return (
+                    f"{sz}特写静物摄影：一{cl1}{cz1}色{mz}材质的{zh1}摆放在正中央，"
+                    f"自然柔和侧光展现清晰轮廓与质感，画面干净无任何文字。"
+                ), "concept_single"
+            return (
+                f"Crisp studio close-up photograph {se}: a single {ce1} {me} {en1_sg} "
+                f"centered in frame, soft directional daylight highlighting texture and silhouette, no text."
+            ), "concept_single"
+
+        if style == 1:
+            # Exact count (2..4) + color binding in one horizontal row
+            n_k = rng.choice([2, 3, 4])
+            if lang == "zh":
+                return (
+                    f"{sz}俯拍，画面中恰好有{num_zh[n_k]}{cl1}{cz1}色{zh1}，"
+                    f"严格排成单行横排，间距均匀互不遮挡，画面中不要出现任何文字。"
+                ), "concept_row_count"
+            return (
+                f"Overhead flat lay {se}: exactly {num_en[n_k]} {ce1} {en1_pl} "
+                f"lined up in one neat horizontal row, evenly spaced with no overlap and zero text."
+            ), "concept_row_count"
+
+        if style == 2:
+            # Dual-concept color-object binding + spatial relation (top/bottom or left/right)
+            n_a = rng.choice([2, 3])
+            n_b = rng.choice([2, 3])
+            flip = rng.random() < 0.50
+            named = rng.random() < 0.50
+            if lang == "zh":
+                pa = f"{num_zh[n_a]}{cl1}{cz1}色{zh1}"
+                pb = f"{num_zh[n_b]}{cl2}{cz2}色{zh2}"
+                pair = f"{pb}和{pa}" if flip else f"{pa}和{pb}"
+                if named:
+                    lay = f"整齐分成上下两排，{zh1}放在上排，{zh2}放在下排。"
+                else:
+                    lay = "整齐分成上下两排，先提到的那一组放在上排，后提到的那一组放在下排。"
+                return f"{sz}俯拍，仅有{pair}。{lay}画面干净无文字，所有物品清晰分开。", "concept_dual_bind"
+            pa = f"{num_en[n_a]} {ce1} {en1_pl}"
+            pb = f"{num_en[n_b]} {ce2} {en2_pl}"
+            pair = f"{pb} and {pa}" if flip else f"{pa} and {pb}"
+            if named:
+                lay = f"Arrange them in two neat horizontal rows with all {en1_pl} in the top row and all {en2_pl} in the bottom row."
+            else:
+                lay = "Arrange them in two neat horizontal rows with the first mentioned group on top and the second mentioned group below."
+            return f"Top-down studio photo {se} showing only {pair}. {lay} Keep the image free of text and none overlap.", "concept_dual_bind"
+
+        if style == 3:
+            # Natural 3D spatial relationship between two distinct visual concepts
+            rel_idx = rng.randrange(3)
+            if lang == "zh":
+                rels = [
+                    f"左侧是一{cl1}{cz1}色{zh1}，右侧是一{cl2}{cz2}色{zh2}",
+                    f"前景中央放着一{cl1}{cz1}色{zh1}，正后方立着一{cl2}{cz2}色{zh2}",
+                    f"两{cl1}{cz1}色{zh1}并排放在左边，一{cl2}{cz2}色{zh2}斜放在右边",
+                ]
+                return f"自然光实拍{sz}：{rels[rel_idx]}，景深自然，细节清晰，无文字水印。", "concept_spatial_3d"
+            rels = [
+                f"a {ce1} {en1_sg} rests on the left while a {ce2} {en2_sg} sits on the right",
+                f"a {ce1} {en1_sg} stands in the foreground directly in front of a {ce2} {en2_sg}",
+                f"two {ce1} {en1_pl} sit side by side on the left next to a single {ce2} {en2_sg} on the right",
+            ]
+            return f"Natural daylight photograph {se}: {rels[rel_idx]}. Crisp editorial focus, no text.", "concept_spatial_3d"
+
+        # style == 4: Minimalist concept poster with clean title
+        if lang == "zh":
+            tz = rng.choice(titles_zh)
+            return (
+                f"极简浅米色平面海报，上下两栏构图：上方单行居中黑色粗体字写着「{tz}」，"
+                f"下方居中展示一{cl1}{cz1}色{zh1}，画面整洁，不要把排版说明印到画面中。"
+            ), "concept_poster"
+        te = rng.choice(titles_en)
+        return (
+            f'Minimalist warm cream editorial poster: centered bold uppercase heading "{te}" on one line at the top, '
+            f"above a single clean studio illustration of a {ce1} {en1_sg}. No other text."
+        ), "concept_poster"
+
+    out: dict[str, list[dict[str, Any]]] = {"train": [], "dev": []}
+    for split_name, target_n, pool in [
+        ("train", num_train_concepts, train_cat),
+        ("dev", num_dev_concepts, dev_cat),
+    ]:
+        order = list(range(len(pool)))
+        rng.shuffle(order)
+        count = 0
+        attempts = 0
+        while count < target_n and attempts < target_n * 12:
+            attempts += 1
+            lang = "zh" if (count % 2 == 0) else "en"
+            style = count % 5
+            concept_slot = order[(count // 2) % len(order)]
+            prompt, src = _build_one(pool, concept_slot, lang, style)
+            fp = fingerprint(prompt)
+            if fp in forbidden or fp in seen or _contains_forbidden_eval_term(prompt):
+                continue
+            seen.add(fp)
+            out[split_name].append(
+                {
+                    "id": f"concept_{split_name}_{count:05d}",
+                    "split": split_name,
+                    "lang": lang,
+                    "source": src,
+                    "prompt": prompt,
+                }
+            )
+            count += 1
+
+    return out["train"], out["dev"]
+
+
+# ---------------------------------------------------------------------------
+# v6 Innovation 5: Canonical-Prompt Super-Distillation Pairs (p_hard -> p_canon)
+# ---------------------------------------------------------------------------
+
+
+def generate_canonical_super_pairs(
+    num_train_pairs: int = 600,
+    num_dev_pairs: int = 64,
+    *,
+    seed: int = 6099,
+    extra_forbidden: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Generate strictly eval-disjoint `(p_hard, p_canon)` scene-equivalent pairs.
+
+    Both prompts describe the EXACT SAME physical visual scene (identical objects, counts,
+    colors, background, top-row group, bottom-row group, and optional banner), differing ONLY
+    in discourse complexity:
+      - `p_hard`: tricky `order_flip + rows`, reversed anaphora ("second mentioned on top"),
+        or flipped mention order vs explicit named layout.
+      - `p_canon`: canonical crystal-clear phrasing mentioning the top-row group FIRST and
+        using explicit `named` top/bottom specification (where Qwen3.5-9B achieves ~98-100%).
+    """
+    if num_train_pairs <= 0 and num_dev_pairs <= 0:
+        return [], []
+
+    forbidden = forbidden_eval_fingerprints()
+    if extra_forbidden:
+        forbidden |= extra_forbidden
+
+    safe_fams = [
+        fam
+        for fam in TRAIN_FAMILIES
+        if not any(_contains_forbidden_eval_term(field) for field in fam)
+    ]
+    n_fam = len(safe_fams)
+    dev_fam_start = max(1, n_fam - 6)
+    train_fams = safe_fams[:dev_fam_start]
+    dev_fams = safe_fams[dev_fam_start:]
+
+    safe_cat = [
+        item
+        for item in VISUAL_CONCEPT_CATALOG
+        if not any(_contains_forbidden_eval_term(field) for field in item[:4])
+    ]
+    n_dev_cat = max(24, len(safe_cat) // 6)
+    train_cat = safe_cat[:-n_dev_cat]
+    dev_cat = safe_cat[-n_dev_cat:]
+
+    colors = [
+        ("红", "red"),
+        ("蓝", "blue"),
+        ("黄", "yellow"),
+        ("绿", "green"),
+        ("紫", "purple"),
+        ("橙", "orange"),
+        ("粉", "pink"),
+        ("棕", "brown"),
+    ]
+    titles_zh = ["春茶", "秋实", "晨钟", "陶然", "清音", "星野", "雅集", "风物", "青园", "霜林"]
+    titles_en = ["BLOOM", "HARVEST", "NORTH", "KILN", "CHIME", "SCOUT", "CRAFT", "FIELD", "ORBIT", "EMBER"]
+    num_zh = {2: "两", 3: "三", 4: "四"}
+    num_en = {2: "two", 3: "three", 4: "four"}
+
+    rng = random.Random(seed)
+    seen: set[str] = set()
+
+    def _make_pair(
+        fam_pool: list[tuple[str, ...]],
+        cat_pool: list[tuple[str, str, str, str, str]],
+        lang: str,
+        variant: int,
+    ) -> tuple[str, str, str]:
+        # 50% structured TRAIN_FAMILIES, 50% open-vocabulary VISUAL_CONCEPT_CATALOG pairs
+        if rng.random() < 0.5:
+            fam = rng.choice(fam_pool)
+            zh_a_clf, en_a, zh_b_clf, en_b, zh_c1, en_c1, zh_c2, en_c2, zh_t, en_t = fam
+            cl_a, zh_a = zh_a_clf[0], zh_a_clf[1:]
+            cl_b, zh_b = zh_b_clf[0], zh_b_clf[1:]
+            if rng.random() < 0.5:
+                zh_ca, en_ca, zh_cb, en_cb = zh_c2, en_c2, zh_c1, en_c1
+            else:
+                zh_ca, en_ca, zh_cb, en_cb = zh_c1, en_c1, zh_c2, en_c2
+        else:
+            c1, c2 = rng.sample(cat_pool, 2)
+            cl_a, zh_a, _, en_a, _ = c1
+            cl_b, zh_b, _, en_b, _ = c2
+            (zh_ca, en_ca), (zh_cb, en_cb) = rng.sample(colors, 2)
+            zh_t = rng.choice(titles_zh)
+            en_t = rng.choice(titles_en)
+
+        # Define ground-truth TOP group and BOTTOM group identically for p_hard & p_canon!
+        n_top = rng.choice([2, 3])
+        n_bot = rng.choice([2, 3])
+        has_ban = rng.random() < 0.50
+        wood_bg = rng.random() < 0.50
+
+        if lang == "zh":
+            bg = "暖色调原木桌面上俯拍" if wood_bg else "纯白色桌面上俯拍"
+            p_top = f"{num_zh[n_top]}{cl_a}{zh_ca}色{zh_a}"
+            p_bot = f"{num_zh[n_bot]}{cl_b}{zh_cb}色{zh_b}"
+            if has_ban:
+                ban = f"画面正上方横放一块白底小标牌，单行黑色大字清晰写着「{zh_t}」，无其他文字。"
+            else:
+                ban = "画面干净，没有任何文字或标牌。"
+
+            # p_canon: ALWAYS top-mentioned first + explicit named top/bottom
+            p_canon = (
+                f"{bg}，桌面仅有{p_top}、{p_bot}。"
+                f"整齐分成上下两排，{zh_a}放在上排，{zh_b}放在下排。"
+                f"{ban}所有物品彼此分开互不遮挡。"
+            )
+            if variant == 0:
+                # order_flip + rows ("first mentioned on top"): top is mentioned first as B-style slot,
+                # expressed via pure anaphoric pointer instead of object names
+                p_hard = (
+                    f"{bg}，桌面仅有{p_top}、{p_bot}。"
+                    f"整齐分成上下两排，先提到的那一组放在上排，后提到的那一组放在下排。"
+                    f"{ban}所有物品彼此分开互不遮挡。"
+                )
+                vname = "anaphora_first_top"
+            elif variant == 1:
+                # Reversed mention (bottom mentioned FIRST, top SECOND) + reversed anaphora ("latter on top")
+                p_hard = (
+                    f"{bg}，桌面仅有{p_bot}、{p_top}。"
+                    f"整齐分成上下两排，后提到的那一组放在上排，先提到的那一组放在下排。"
+                    f"{ban}所有物品彼此分开互不遮挡。"
+                )
+                vname = "anaphora_second_top"
+            else:
+                # Reversed mention (bottom mentioned FIRST, top SECOND) + explicit named override
+                p_hard = (
+                    f"{bg}，桌面仅有{p_bot}、{p_top}。"
+                    f"整齐分成上下两排，{zh_a}放在上排，{zh_b}放在下排。"
+                    f"{ban}所有物品彼此分开互不遮挡。"
+                )
+                vname = "flipped_named_override"
+            return p_hard, p_canon, vname
+
+        else:
+            bg = (
+                "Top-down photograph on a warm natural wooden table."
+                if wood_bg
+                else "Top-down studio photograph on a plain white tabletop."
+            )
+            p_top = f"{num_en[n_top]} {en_ca} {en_a}"
+            p_bot = f"{num_en[n_bot]} {en_cb} {en_b}"
+            if has_ban:
+                ban = (
+                    f' Place a small white horizontal sign along the very top edge reading "{en_t}" '
+                    "in bold black uppercase letters on one line, with no other text anywhere."
+                )
+            else:
+                ban = " Keep the image completely free of any text, signs, or labels."
+
+            p_canon = (
+                f"{bg} Show only {p_top} and {p_bot}. "
+                f"Arrange them cleanly in two horizontal rows, with the {en_a} in the top row "
+                f"and the {en_b} in the bottom row.{ban} Every object is clearly separated and none overlap."
+            )
+            if variant == 0:
+                p_hard = (
+                    f"{bg} Show only {p_top} and {p_bot}. "
+                    "Arrange them cleanly in two horizontal rows, with the first mentioned group "
+                    f"in the top row and the second mentioned group in the bottom row.{ban} "
+                    "Every object is clearly separated and none overlap."
+                )
+                vname = "anaphora_first_top"
+            elif variant == 1:
+                p_hard = (
+                    f"{bg} Show only {p_bot} and {p_top}. "
+                    "Arrange them cleanly in two horizontal rows, with the second mentioned group "
+                    f"in the top row and the first mentioned group in the bottom row.{ban} "
+                    "Every object is clearly separated and none overlap."
+                )
+                vname = "anaphora_second_top"
+            else:
+                p_hard = (
+                    f"{bg} Show only {p_bot} and {p_top}. "
+                    f"Arrange them cleanly in two horizontal rows, with the {en_a} in the top row "
+                    f"and the {en_b} in the bottom row.{ban} Every object is clearly separated and none overlap."
+                )
+                vname = "flipped_named_override"
+            return p_hard, p_canon, vname
+
+    splits: dict[str, list[dict[str, Any]]] = {"train": [], "dev": []}
+    for split_name, target_n, f_pool, c_pool in [
+        ("train", num_train_pairs, train_fams, train_cat),
+        ("dev", num_dev_pairs, dev_fams, dev_cat),
+    ]:
+        count = 0
+        attempts = 0
+        while count < target_n and attempts < target_n * 15:
+            attempts += 1
+            lang = "zh" if (count % 2 == 0) else "en"
+            variant = (count // 2) % 3
+            p_hard, p_canon, vname = _make_pair(f_pool, c_pool, lang, variant)
+            fp_h, fp_c = fingerprint(p_hard), fingerprint(p_canon)
+            if (
+                fp_h in forbidden
+                or fp_c in forbidden
+                or fp_h in seen
+                or _contains_forbidden_eval_term(p_hard)
+                or _contains_forbidden_eval_term(p_canon)
+            ):
+                continue
+            seen.add(fp_h)
+            splits[split_name].append(
+                {
+                    "pair_id": f"canon_{split_name}_{count:05d}",
+                    "split": split_name,
+                    "lang": lang,
+                    "variant": vname,
+                    "hard_prompt": p_hard,
+                    "canon_prompt": p_canon,
+                }
+            )
+            count += 1
+
+    return splits["train"], splits["dev"]
+
+
+def build_or_load_canonical_pair_cache(
+    canon_cache_dir: Path,
+    *,
+    num_train_pairs: int = 600,
+    num_dev_pairs: int = 64,
+    reuse_cache_dirs: list[Path] | None = None,
+    extract_batch: int = 16,
+    max_len: int = 384,
+) -> Path:
+    """Build or load cached Qwen3.5-9B teacher states for canonical `(p_hard, p_canon)` pairs.
+
+    Only needs Qwen3.5-9B hidden states for `p_canon` (~664 prompts -> ~25 seconds on Blackwell G4!)
+    and automatically reuses any exact token matches from existing teacher caches.
+    """
+    canon_cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = canon_cache_dir / "canon_meta.json"
+    feat_path = canon_cache_dir / "canon_teacher_y.safetensors"
+
+    spec = {
+        "version": "seft-comb-canon-v6",
+        "moss_rev": MOSS_REVISION,
+        "num_train_pairs": num_train_pairs,
+        "num_dev_pairs": num_dev_pairs,
+        "max_len": max_len,
+    }
+    sig = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
+    if meta_path.is_file() and feat_path.is_file():
+        old = json.loads(meta_path.read_text(encoding="utf-8"))
+        if old.get("sig") == sig:
+            print(f"CANON_CACHE_HIT: {canon_cache_dir} (sig={sig})", flush=True)
+            return canon_cache_dir
+
+    train_pairs, dev_pairs = generate_canonical_super_pairs(
+        num_train_pairs=num_train_pairs, num_dev_pairs=num_dev_pairs
+    )
+    tokenizer = load_moss_teacher_tokenizer()
+
+    records: list[dict[str, Any]] = []
+    hard_ids_list: list[list[int]] = []
+    canon_ids_list: list[list[int]] = []
+
+    for pair in train_pairs + dev_pairs:
+        h_ids = tokenizer(moss_format_prompt(pair["hard_prompt"]), add_special_tokens=False, truncation=False)["input_ids"]
+        c_ids = tokenizer(moss_format_prompt(pair["canon_prompt"]), add_special_tokens=False, truncation=False)["input_ids"]
+        if len(h_ids) > max_len or len(c_ids) > max_len or len(h_ids) < 10 or len(c_ids) < 10:
+            continue
+        if tuple(h_ids[:3]) != MOSS_PREFIX_IDS or tuple(h_ids[-7:]) != MOSS_SUFFIX_IDS:
+            continue
+        if tuple(c_ids[:3]) != MOSS_PREFIX_IDS or tuple(c_ids[-7:]) != MOSS_SUFFIX_IDS:
+            continue
+        idx = len(records)
+        records.append({**pair, "idx": idx, "hard_len": len(h_ids), "canon_len": len(c_ids)})
+        hard_ids_list.append(h_ids)
+        canon_ids_list.append(c_ids)
+
+    reuse_index: dict[tuple[int, ...], torch.Tensor] = {}
+    for rdir in reuse_cache_dirs or []:
+        if rdir.is_dir():
+            reuse_index.update(_load_reusable_teacher_index(rdir))
+
+    canon_states: list[torch.Tensor | None] = [None] * len(canon_ids_list)
+    missing_idx: list[int] = []
+    for i, c_ids in enumerate(canon_ids_list):
+        hit = reuse_index.get(tuple(c_ids))
+        if hit is not None:
+            canon_states[i] = hit
+        else:
+            missing_idx.append(i)
+
+    if missing_idx:
+        print(
+            f"CANON_EXTRACT: extracting {len(missing_idx)}/{len(canon_ids_list)} canonical prompts "
+            f"with Qwen3.5-9B teacher...",
+            flush=True,
+        )
+        teacher = load_moss_teacher_encoder("cuda")
+        new_states = extract_teacher_states_same_length(
+            teacher, [canon_ids_list[i] for i in missing_idx], batch_size=extract_batch
+        )
+        del teacher
+        torch.cuda.empty_cache()
+        for i, st in zip(missing_idx, new_states, strict=True):
+            canon_states[i] = st
+
+    del reuse_index
+    final_states = [s for s in canon_states if s is not None]
+    assert len(final_states) == len(canon_ids_list)
+
+    h_lens = np.array([len(x) for x in hard_ids_list], dtype=np.int64)
+    h_offs = np.zeros(len(hard_ids_list), dtype=np.int64)
+    if len(h_lens) > 1:
+        h_offs[1:] = np.cumsum(h_lens[:-1])
+    flat_h_ids = torch.tensor([t for ids in hard_ids_list for t in ids], dtype=torch.int32)
+
+    c_lens = np.array([len(x) for x in canon_ids_list], dtype=np.int64)
+    c_offs = np.zeros(len(canon_ids_list), dtype=np.int64)
+    if len(c_lens) > 1:
+        c_offs[1:] = np.cumsum(c_lens[:-1])
+    flat_c_y = torch.cat(final_states, dim=0).contiguous()
+
+    atomic_write(
+        feat_path,
+        lambda p: save_file(
+            {
+                "hard_ids": flat_h_ids,
+                "hard_offsets": torch.from_numpy(h_offs),
+                "hard_lengths": torch.from_numpy(h_lens),
+                "canon_y": flat_c_y,
+                "canon_offsets": torch.from_numpy(c_offs),
+                "canon_lengths": torch.from_numpy(c_lens),
+            },
+            str(p),
+        ),
+    )
+    write_json(
+        meta_path,
+        {
+            "sig": sig,
+            "spec": spec,
+            "total_pairs": len(records),
+            "records": records,
+        },
+    )
+    print(
+        f"CANON_CACHE_SAVED: {len(records)} pairs "
+        f"({flat_c_y.numel() * 2 / 2**20:.1f} MiB) -> {canon_cache_dir}",
+        flush=True,
+    )
+    return canon_cache_dir
+
+
+class CanonicalPairBank:
+    """In-memory bank for Innovation-5 `(p_hard -> teacher_9B(p_canon))` super-distillation."""
+
+    def __init__(self, canon_cache_dir: Path, device: str | torch.device = "cpu"):
+        meta = json.loads((canon_cache_dir / "canon_meta.json").read_text(encoding="utf-8"))
+        tensors = load_file(str(canon_cache_dir / "canon_teacher_y.safetensors"), device=str(device))
+        self.meta = meta
+        self.device = torch.device(device)
+        self.records: list[dict[str, Any]] = meta["records"]
+        self.hard_ids = tensors["hard_ids"].long()
+        self.hard_offsets = tensors["hard_offsets"].cpu().numpy()
+        self.hard_lengths = tensors["hard_lengths"].cpu().numpy()
+        self.canon_y = tensors["canon_y"]
+        self.canon_offsets = tensors["canon_offsets"].cpu().numpy()
+        self.canon_lengths = tensors["canon_lengths"].cpu().numpy()
+        self.train_indices = [r["idx"] for r in self.records if r["split"] == "train"]
+        self.dev_indices = [r["idx"] for r in self.records if r["split"] == "dev"]
+
+    def collate(self, indices: list[int], target_device: torch.device) -> dict[str, torch.Tensor]:
+        b = len(indices)
+        h_lens = [int(self.hard_lengths[i]) for i in indices]
+        c_lens = [int(self.canon_lengths[i]) for i in indices]
+        sh_max = max(h_lens)
+        sc_max = max(c_lens)
+        y_dim = int(self.canon_y.shape[-1])
+
+        h_ids = torch.zeros(b, sh_max, dtype=torch.long, device=target_device)
+        h_mask = torch.zeros(b, sh_max, dtype=torch.bool, device=target_device)
+        h_roles = torch.zeros(b, sh_max, dtype=torch.long, device=target_device)
+
+        c_y = torch.zeros(b, sc_max, y_dim, dtype=torch.bfloat16, device=target_device)
+        c_mask = torch.zeros(b, sc_max, dtype=torch.bool, device=target_device)
+
+        for row, idx in enumerate(indices):
+            ho, hn = int(self.hard_offsets[idx]), int(self.hard_lengths[idx])
+            h_ids[row, :hn] = self.hard_ids[ho : ho + hn].to(target_device)
+            h_mask[row, :hn] = True
+            h_roles[row, 0:3] = torch.tensor([1, 2, 3], device=target_device)
+            h_roles[row, hn - 7 : hn] = torch.arange(4, 11, device=target_device)
+
+            co, cn = int(self.canon_offsets[idx]), int(self.canon_lengths[idx])
+            c_y[row, :cn] = self.canon_y[co : co + cn].to(target_device)
+            c_mask[row, :cn] = True
+
+        return {
+            "hard_input_ids": h_ids,
+            "hard_attention_mask": h_mask,
+            "hard_role_ids": h_roles,
+            "hard_lengths": torch.tensor(h_lens, dtype=torch.long, device=target_device),
+            "canon_y": c_y,
+            "canon_attention_mask": c_mask,
+            "canon_lengths": torch.tensor(c_lens, dtype=torch.long, device=target_device),
+        }
+
+
 def _load_reusable_teacher_index(reuse_cache_dir: Path) -> dict[tuple[int, ...], torch.Tensor]:
     """Load an existing verified teacher cache keyed by exact token_ids tuple so incremental
     v4 cache builds only run Qwen3.5-9B on genuinely new prompts!
@@ -946,6 +1889,8 @@ def build_or_load_teacher_cache(
     num_dev_quads: int = 80,
     num_hard_train: int = 0,
     num_hard_dev: int = 0,
+    num_concept_train: int = 0,
+    num_concept_dev: int = 0,
     reuse_cache_dir: Path | None = None,
     extract_batch: int = 16,
     max_len: int = 384,
@@ -968,6 +1913,10 @@ def build_or_load_teacher_cache(
         spec["version"] = "seft-comb-cache-v4"
         spec["num_hard_train"] = num_hard_train
         spec["num_hard_dev"] = num_hard_dev
+    if num_concept_train > 0 or num_concept_dev > 0:
+        spec["version"] = "seft-comb-cache-v6"
+        spec["num_concept_train"] = num_concept_train
+        spec["num_concept_dev"] = num_concept_dev
     sig = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
     if meta_path.is_file() and feat_path.is_file():
         old = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -986,6 +1935,12 @@ def build_or_load_teacher_cache(
         extra_forbidden=nat_fps,
     )
     used_fps = nat_fps | {fingerprint(r["prompt"]) for r in hard_train + hard_dev}
+    concept_train, concept_dev = generate_visual_concept_prompts(
+        num_train_concepts=num_concept_train,
+        num_dev_concepts=num_concept_dev,
+        extra_forbidden=used_fps,
+    )
+    used_fps = used_fps | {fingerprint(r["prompt"]) for r in concept_train + concept_dev}
     train_quads, dev_quads = generate_seft_quads(
         num_train_quads=num_train_quads,
         num_dev_quads=num_dev_quads,
@@ -994,6 +1949,7 @@ def build_or_load_teacher_cache(
     print(
         f"CORPUS: nat_train={len(nat_train)} nat_dev={len(nat_dev)} "
         f"hard_train={len(hard_train)} hard_dev={len(hard_dev)} "
+        f"concept_train={len(concept_train)} concept_dev={len(concept_dev)} "
         f"train_quads={len(train_quads)} ({4*len(train_quads)} prompts) "
         f"dev_quads={len(dev_quads)} ({4*len(dev_quads)} prompts)",
         flush=True,
@@ -1023,6 +1979,8 @@ def build_or_load_teacher_cache(
         try_add({"kind": "natural", **r})
     for r in hard_train + hard_dev:
         try_add({"kind": "hard", **r})
+    for r in concept_train + concept_dev:
+        try_add({"kind": "concept", **r})
 
     quad_index_table: dict[str, list[dict[str, Any]]] = {"train": [], "dev": []}
     for split_name, qlist in [("train", train_quads), ("dev", dev_quads)]:

@@ -81,6 +81,9 @@ VALID_ARMS = (
     "v3_pyramid_comb",
     # v4 0.8B Keep-24L + 4-tap Full-Attention Pyramid + 4 Zero-Init Bidirectional Blocks
     "v4_pyramid_bidir4",
+    # v6 Keep-24L + Zero-Init Interleaved Anti-Causal Bridges @ Full-Attn (3,7,11,15,19)
+    #    + 4-tap Pyramid + 4 Zero-Init Bidirectional Blocks
+    "v6_interleaved_bidir4",
 )
 
 # MOSS chat template token IDs (identical in Qwen3.5-0.8B and MOSS-Image 9B)
@@ -133,6 +136,8 @@ class EncoderConfig:
     local_mlp_dim: int = 2560  # local token FFN in COMB-v2/v3 (parameter-matched)
     conv_kernel: int = 5   # local depthwise conv receptive field in COMB-v2/v3
     pyramid_taps: tuple[int, ...] = (11, 15, 19)  # upper full-attention taps fused with L23 in v3_*
+    interleaved_layers: tuple[int, ...] = (3, 7, 11, 15, 19)  # internal Full-Attn layers with anti-causal bridges in v6_*
+    interleaved_bridge_dim: int = 0  # 0 -> auto dim // 2 (512 @ 0.8B, 1024 @ 2B)
     default_loops: int = 4
     dropout: float = 0.0
     backbone_mode: str = "lora"  # 'lora' | 'partial' | 'frozen' | 'full'
@@ -159,6 +164,7 @@ class EncoderConfig:
                 "v3_pyramid_bidir2",
                 "v3_pyramid_comb",
                 "v4_pyramid_bidir4",
+                "v6_interleaved_bidir4",
             )
             and self.keep_layers != max_layers
         ):
@@ -191,15 +197,30 @@ class EncoderConfig:
 
     @property
     def is_v3(self) -> bool:
-        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4")
+        return self.arm in (
+            "v3_pyramid_bidir2",
+            "v3_pyramid_comb",
+            "v4_pyramid_bidir4",
+            "v6_interleaved_bidir4",
+        )
 
     @property
     def uses_pyramid(self) -> bool:
-        return self.arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4")
+        return self.arm in (
+            "v3_pyramid_bidir2",
+            "v3_pyramid_comb",
+            "v4_pyramid_bidir4",
+            "v6_interleaved_bidir4",
+        )
+
+    @property
+    def uses_interleaved_anticausal(self) -> bool:
+        return self.arm == "v6_interleaved_bidir4"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["pyramid_taps"] = list(self.pyramid_taps)
+        d["interleaved_layers"] = list(self.interleaved_layers)
         return d
 
 
@@ -223,13 +244,14 @@ def default_config_for_arm(arm: str, backbone: str = "qwen35_08b", **overrides: 
         "v3_pyramid_bidir2",
         "v3_pyramid_comb",
         "v4_pyramid_bidir4",
+        "v6_interleaved_bidir4",
     ):
         base["keep_layers"] = spec["num_layers"]
     else:
         base["keep_layers"] = 20
     if arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
         base["bidir_depth"] = 2
-    elif arm == "v4_pyramid_bidir4":
+    elif arm in ("v4_pyramid_bidir4", "v6_interleaved_bidir4"):
         base["bidir_depth"] = 4
     elif arm in ("v2_keep24_comb_v2", "v3_pyramid_comb"):
         # Parameter-matched against bidir2 at both 0.8B (~30.6M) and 2B (~98.1M)
@@ -238,6 +260,8 @@ def default_config_for_arm(arm: str, backbone: str = "qwen35_08b", **overrides: 
         base["local_mlp_dim"] = spec["local_mlp_dim"]
     if "pyramid_taps" in overrides and isinstance(overrides["pyramid_taps"], list):
         overrides["pyramid_taps"] = tuple(overrides["pyramid_taps"])
+    if "interleaved_layers" in overrides and isinstance(overrides["interleaved_layers"], list):
+        overrides["interleaved_layers"] = tuple(overrides["interleaved_layers"])
     base.update(overrides)
     cfg = EncoderConfig(**base)
     cfg.validate()
@@ -715,6 +739,77 @@ class ZeroInitResidualBidirBlock(nn.Module):
         x = x + torch.tanh(self.attn_gate).to(x.dtype) * self.drop(self.o_proj(out))
         x = x + torch.tanh(self.ffn_gate).to(x.dtype) * self.ffn(self.norm2(x))
         return x
+
+
+class ZeroInitAntiCausalBridge(nn.Module):
+    """v6 Innovation 1: Lightweight Interleaved Anti-Causal Lookahead Bridge.
+
+    Inserted after Qwen3.5's internal Full-Attention layers (3, 7, 11, 15, 19) to break
+    strict left-to-right causality INSIDE the 24-layer backbone:
+      - Bottleneck projection `bridge_dim = dim // 2` (~1.3-1.9% total params for all 5 bridges).
+      - Inclusive upper-triangular anti-causal attention (`j >= i`): every token can peek at
+        future layout directives, reversed anaphora, and trailing color/banner instructions
+        20 layers earlier while the remaining GDN + Full-Attn layers plan global composition.
+      - ControlNet-style exact zero-init on `o_proj.weight` (NO multiplicative `tanh(0)`
+        saddle per Theorem 6B -> exact 0 step-0 shock, zero Theorem-8 forgetting, non-zero
+        gradient immediately from step 1!).
+      - Pad-safe diagonal fallback prevents softmax NaN on padded rows and strictly masks
+        padded outputs to zero.
+    """
+
+    def __init__(self, dim: int, heads: int, bridge_dim: int = 0, dropout: float = 0.0):
+        super().__init__()
+        bdim = int(bridge_dim) if bridge_dim > 0 else max(dim // 2, 2)
+        bheads = max(1, heads // 2)
+        while bheads > 1 and bdim % (2 * bheads) != 0:
+            bheads -= 1
+        if bdim % (2 * bheads) != 0:
+            raise ValueError(f"bridge_dim={bdim} must be divisible by 2 * bridge_heads={2 * bheads}")
+        self.dim = dim
+        self.bridge_dim = bdim
+        self.heads = bheads
+        self.head_dim = bdim // bheads
+        self.norm = RMSNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * bdim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.o_proj = nn.Linear(bdim, dim, bias=False)
+        # ControlNet exact zero-init: zero perturbation at step 0, immediate gradient at step 1!
+        nn.init.zeros_(self.o_proj.weight)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, s, _ = x.shape
+        sin, cos = compute_1d_rope(s, self.head_dim, x.device)
+        q, k, v = (
+            self.qkv(self.norm(x))
+            .view(b, s, 3, self.heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(0)
+        )
+        q = apply_1d_rope(self.q_norm(q), sin, cos)
+        k = apply_1d_rope(self.k_norm(k), sin, cos)
+
+        # Inclusive anti-causal mask (j >= i) with diagonal self-fallback so pad rows never NaN
+        triu = torch.triu(torch.ones((s, s), device=x.device, dtype=torch.bool))
+        if valid_mask is not None:
+            vm = valid_mask.bool()
+            diag = torch.eye(s, device=x.device, dtype=torch.bool)
+            allowed = (triu[None, :, :] & vm[:, None, :]) | diag[None, :, :]
+            attn_mask = allowed[:, None, :, :]
+        else:
+            attn_mask = triu[None, None, :, :]
+
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+        out = out.transpose(1, 2).reshape(b, s, self.bridge_dim)
+        delta = self.drop(self.o_proj(out))
+        if valid_mask is not None:
+            delta = delta * valid_mask.bool().unsqueeze(-1).to(delta.dtype)
+        return x + delta
 
 
 class CompetitiveSinkSlotRead(nn.Module):
@@ -1417,9 +1512,9 @@ class MossCombEncoder(nn.Module):
         self.backbone = backbone
         self.adapt_stats = apply_backbone_adaptation(self.backbone, cfg)
 
-        # Resolve valid upper Full-Attention pyramid tap indices for v3_* arms
+        # Resolve valid upper Full-Attention pyramid tap indices for v3/v4/v6 arms
+        n_layers = len(getattr(self.backbone, "layers", []))
         if cfg.uses_pyramid:
-            n_layers = len(getattr(self.backbone, "layers", []))
             valid_taps = tuple(i for i in cfg.pyramid_taps if 0 <= i < n_layers - 1)
             if not valid_taps and n_layers >= 2:
                 valid_taps = (0,)
@@ -1431,6 +1526,46 @@ class MossCombEncoder(nn.Module):
             self.pyramid_tap_indices = ()
             self.pyramid_tap = None
 
+        # v6 Innovation 1: Persistent Zero-Init Interleaved Anti-Causal Bridges after internal Full-Attn layers
+        # Registered ONCE in __init__ (NOT removed before backward) so gradient_checkpointing recomputation
+        # executes the exact same bridged forward graph while preserving 100% of `backbone.layers.*` key names!
+        self._bridge_valid_mask: torch.Tensor | None = None
+        self._bridge_handles: list[Any] = []
+        if cfg.uses_interleaved_anticausal:
+            valid_bridges = tuple(i for i in cfg.interleaved_layers if 0 <= i < n_layers - 1)
+            if not valid_bridges and n_layers >= 2:
+                valid_bridges = (0,)
+            self.interleaved_layer_indices = valid_bridges
+            self.interleaved_bridges: nn.ModuleDict | None = nn.ModuleDict(
+                {
+                    str(idx): ZeroInitAntiCausalBridge(
+                        cfg.dim, cfg.heads, cfg.interleaved_bridge_dim, cfg.dropout
+                    )
+                    for idx in valid_bridges
+                }
+            )
+            for idx in valid_bridges:
+                key = str(idx)
+
+                def _make_bridge_hook(layer_key: str):
+                    def _hook(_mod, _inp, out):
+                        bridge = self.interleaved_bridges[layer_key]
+                        h_in = out[0] if isinstance(out, tuple) else out
+                        vm = self._bridge_valid_mask
+                        if vm is not None and vm.shape[:2] != h_in.shape[:2]:
+                            vm = None
+                        h_new = bridge(h_in, valid_mask=vm)
+                        return (h_new, *out[1:]) if isinstance(out, tuple) else h_new
+
+                    return _hook
+
+                self._bridge_handles.append(
+                    self.backbone.layers[idx].register_forward_hook(_make_bridge_hook(key))
+                )
+        else:
+            self.interleaved_layer_indices = ()
+            self.interleaved_bridges = None
+
         if cfg.arm in ("arm0_full24", "v2_keep24_base"):
             self.head_blocks = None
         elif cfg.arm == "arm1_bidir4":
@@ -1440,7 +1575,12 @@ class MossCombEncoder(nn.Module):
                     for _ in range(cfg.bidir_depth)
                 ]
             )
-        elif cfg.arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
+        elif cfg.arm in (
+            "v2_keep24_bidir2",
+            "v3_pyramid_bidir2",
+            "v4_pyramid_bidir4",
+            "v6_interleaved_bidir4",
+        ):
             self.head_blocks = nn.ModuleList(
                 [
                     ZeroInitResidualBidirBlock(cfg.dim, cfg.heads, cfg.mlp_dim, cfg.dropout)
@@ -1466,12 +1606,19 @@ class MossCombEncoder(nn.Module):
         head = sum(p.numel() for p in self.readout.parameters())
         if self.pyramid_tap is not None:
             head += sum(p.numel() for p in self.pyramid_tap.parameters())
+        if self.interleaved_bridges is not None:
+            head += sum(p.numel() for p in self.interleaved_bridges.parameters())
         if self.head_blocks is not None:
             head += sum(p.numel() for p in self.head_blocks.parameters())
         return {
             "total_params": total,
             "trainable_params": trainable,
             "head_params": head,
+            "bridge_params": (
+                sum(p.numel() for p in self.interleaved_bridges.parameters())
+                if self.interleaved_bridges is not None
+                else 0
+            ),
             **self.adapt_stats,
         }
 
@@ -1484,6 +1631,8 @@ class MossCombEncoder(nn.Module):
         num_loops: int | None = None,
         return_all_steps: bool = False,
         intervene_slots: Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+        concept_mid: torch.Tensor | None = None,
+        concept_out: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Forward pass on exact MOSS token grid.
 
@@ -1495,7 +1644,11 @@ class MossCombEncoder(nn.Module):
           - 'diagnostics': per-step convergence & operator routing stats
         """
         valid = attention_mask.bool()
-        # Run Qwen3.5 text backbone (with lightweight forward hooks if v3 pyramid taps are active)
+        # Expose valid mask for persistent v6 interleaved anti-causal bridges (retained until next forward
+        # so gradient_checkpointing recomputation sees the exact same mask!)
+        self._bridge_valid_mask = valid
+        # Run Qwen3.5 text backbone (with lightweight forward hooks if v3/v4/v6 pyramid taps are active;
+        # registered AFTER persistent bridge hooks so pyramid captures post-bridge representations!)
         captured: list[torch.Tensor] = []
         handles = []
         try:
@@ -1517,6 +1670,9 @@ class MossCombEncoder(nn.Module):
         h_0 = bb_out.last_hidden_state  # [B, S, D]
         if self.pyramid_tap is not None:
             h_0 = self.pyramid_tap([*captured, h_0])
+        # Optional plug-and-play Concept Cartridge mid-space injection (zero-overhead when None)
+        if concept_mid is not None:
+            h_0 = h_0 + concept_mid.to(device=h_0.device, dtype=h_0.dtype)
 
         b, s, _ = h_0.shape
         head_dim = self.cfg.dim // self.cfg.heads
@@ -1535,7 +1691,13 @@ class MossCombEncoder(nn.Module):
             pred = self.readout(h, role_ids)
             if return_all_steps:
                 step_preds.append(pred)
-        elif self.cfg.arm in ("arm1_bidir4", "v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4"):
+        elif self.cfg.arm in (
+            "arm1_bidir4",
+            "v2_keep24_bidir2",
+            "v3_pyramid_bidir2",
+            "v4_pyramid_bidir4",
+            "v6_interleaved_bidir4",
+        ):
             h = h_0
             for blk in self.head_blocks:
                 h = blk(h, sin, cos, valid)
@@ -1620,6 +1782,13 @@ class MossCombEncoder(nn.Module):
                     step_preds.append(p_t)
             pred = step_preds[-1]
 
+        # Optional plug-and-play Concept Cartridge 4096d readout injection (zero-overhead when None)
+        if concept_out is not None:
+            co = concept_out.to(device=pred.device, dtype=pred.dtype)
+            pred = pred + co
+            if step_preds:
+                step_preds[-1] = pred
+
         return {
             "pred": pred,
             "step_preds": step_preds,
@@ -1632,7 +1801,7 @@ class MossCombEncoder(nn.Module):
         }
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
-        """Extract compact delta checkpoint (head + pyramid + LoRA / unfrozen weights + buffers).
+        """Extract compact delta checkpoint (head + pyramid + interleaved bridges + LoRA / unfrozen weights + buffers).
         Strips `._orig_mod.` if submodules were wrapped by `torch.compile`.
         Stores large 2D+ unfrozen backbone weights in BF16 (preserving FP32 on A_log/dt_bias/norms)
         so full-backbone checkpoints stay compact (~860 MB instead of 1.7 GB).
@@ -1645,7 +1814,7 @@ class MossCombEncoder(nn.Module):
             clean_k = k.replace("._orig_mod.", ".")
             if (
                 clean_k in trainable_names
-                or clean_k.startswith(("head_blocks.", "readout.", "pyramid_tap."))
+                or clean_k.startswith(("head_blocks.", "readout.", "pyramid_tap.", "interleaved_bridges."))
                 or "lora_" in clean_k
             ):
                 t = v.detach().cpu()
@@ -1675,7 +1844,9 @@ class MossCombEncoder(nn.Module):
         bad_missing = [
             k
             for k in missing
-            if k.replace("._orig_mod.", ".").startswith(("head_blocks.", "readout.", "pyramid_tap."))
+            if k.replace("._orig_mod.", ".").startswith(
+                ("head_blocks.", "readout.", "pyramid_tap.", "interleaved_bridges.")
+            )
             or "lora_" in k
         ]
         if bad_missing:

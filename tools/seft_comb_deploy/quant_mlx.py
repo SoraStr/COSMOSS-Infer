@@ -14,6 +14,8 @@ Exact pure-NumPy + MLX implementation of `tools/seft_comb/quantize_seft.py`:
 
 from __future__ import annotations
 
+import hashlib
+import math
 from typing import Any
 
 import mlx.core as mx
@@ -56,13 +58,16 @@ def resolve_module_quant_bits(
         return 8
     if mixed_precision in ("gdn_attn_head_int8", "gdn_attn_head_emb_int8"):
         if (
-            clean.startswith(("head_blocks.", "pyramid_tap."))
+            clean.startswith(("head_blocks.", "pyramid_tap.", "interleaved_bridges."))
             or ".self_attn." in clean
             or ".linear_attn." in clean
         ):
             return 8
     if mixed_precision == "attn_head_int8":
-        if clean.startswith(("head_blocks.", "pyramid_tap.")) or ".self_attn." in clean:
+        if (
+            clean.startswith(("head_blocks.", "pyramid_tap.", "interleaved_bridges."))
+            or ".self_attn." in clean
+        ):
             return 8
     return 4
 
@@ -248,6 +253,112 @@ class SEFTQuantizedLinear(nn.QuantizedLinear):
         return out.astype(x.dtype)
 
 
+# ---------------------------------------------------------------------------
+# v6 Innovation 4: Orthogonal Block Hadamard-Rotated INT4 MLP (Bit-Exact with PyTorch!)
+# ---------------------------------------------------------------------------
+
+HADAMARD_MLP_SUFFIXES = (".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj")
+_MLX_HADAMARD_CACHE: dict[int, mx.array] = {}
+
+
+def resolve_hadamard_block_size(in_features: int, requested_block: int = 256) -> int:
+    if requested_block <= 0 or (requested_block & (requested_block - 1)) != 0:
+        raise ValueError(f"requested_block must be a positive power of 2, got {requested_block}")
+    b = requested_block
+    while b > 1 and (in_features % b != 0):
+        b //= 2
+    return b
+
+
+def make_hadamard_signs_np(mod_path: str, in_features: int, seed: int = 202606) -> np.ndarray:
+    """Cross-framework deterministic +/-1 signs (exact SHA-256 mirror of quantize_seft.py)."""
+    out = np.empty(in_features, dtype=np.float32)
+    pos = 0
+    ctr = 0
+    while pos < in_features:
+        digest = hashlib.sha256(f"hadamard:{seed}:{mod_path}:{in_features}:{ctr}".encode("utf-8")).digest()
+        for byte in digest:
+            for bit in range(8):
+                out[pos] = 1.0 if ((byte >> bit) & 1) else -1.0
+                pos += 1
+                if pos >= in_features:
+                    break
+            if pos >= in_features:
+                break
+        ctr += 1
+    return out
+
+
+def build_hadamard_matrix_np(block_size: int) -> np.ndarray:
+    """Orthonormal symmetric Sylvester Walsh-Hadamard matrix H_B in float32."""
+    if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"block_size must be a positive power of 2, got {block_size}")
+    h = np.ones((1, 1), dtype=np.float32)
+    while h.shape[0] < block_size:
+        h = np.block([[h, h], [h, -h]])
+    return (h / np.float32(math.sqrt(float(block_size)))).astype(np.float32)
+
+
+def hadamard_transform_last_dim_np(
+    arr: np.ndarray, *, mod_path: str, block_size: int = 256, seed: int = 202606
+) -> tuple[np.ndarray, int]:
+    """Apply exact orthogonal involution T(W) = (W * signs) @ (I x H_B) offline in NumPy."""
+    a = np.asarray(arr, dtype=np.float32)
+    in_dim = a.shape[-1]
+    eff_b = resolve_hadamard_block_size(in_dim, block_size)
+    signs = make_hadamard_signs_np(mod_path, in_dim, seed=seed)
+    h_mat = build_hadamard_matrix_np(eff_b)
+    orig_shape = a.shape
+    a_rot = ((a * signs).reshape(-1, in_dim // eff_b, eff_b) @ h_mat).reshape(orig_shape)
+    return a_rot, eff_b
+
+
+def _get_mlx_hadamard_matrix(block_size: int) -> mx.array:
+    if block_size not in _MLX_HADAMARD_CACHE:
+        _MLX_HADAMARD_CACHE[block_size] = mx.array(build_hadamard_matrix_np(block_size), dtype=mx.float32)
+    return _MLX_HADAMARD_CACHE[block_size]
+
+
+class HadamardQuantizedLinear(SEFTQuantizedLinear):
+    """MLX Hadamard-Rotated QuantizedLinear (zero extra serialized weight bytes on disk!)."""
+
+    def __init__(
+        self,
+        input_dims: int,
+        output_dims: int,
+        *,
+        mod_path: str,
+        hadamard_block: int = 256,
+        hadamard_seed: int = 202606,
+        bias: bool = False,
+        group_size: int = 64,
+        bits: int = 4,
+        mode: str = "affine",
+    ):
+        super().__init__(
+            input_dims=input_dims,
+            output_dims=output_dims,
+            bias=bias,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        )
+        self.mod_path = mod_path
+        self.hadamard_block = resolve_hadamard_block_size(input_dims, hadamard_block)
+        self.hadamard_seed = int(hadamard_seed)
+        self._h_signs = mx.array(
+            make_hadamard_signs_np(mod_path, input_dims, seed=self.hadamard_seed), dtype=mx.float32
+        )
+
+    def __call__(self, x: mx.array) -> mx.array:
+        b = self.hadamard_block
+        orig_shape = x.shape
+        xf = x.astype(mx.float32) * self._h_signs
+        xb = xf.reshape(-1, orig_shape[-1] // b, b)
+        x_rot = (xb @ _get_mlx_hadamard_matrix(b)).reshape(orig_shape).astype(x.dtype)
+        return super().__call__(x_rot)
+
+
 class SEFTQuantizedEmbedding(nn.QuantizedEmbedding):
     """MLX 4-bit QuantizedEmbedding returning `embed_dtype` (BF16) token embeddings."""
 
@@ -305,14 +416,19 @@ def apply_quantized_modules(
     mode: str = "affine",
     embed_dtype: mx.Dtype = mx.bfloat16,
     module_bits: dict[str, int] | None = None,
+    hadamard_modules: list[str] | None = None,
+    hadamard_block: int = 0,
+    hadamard_seed: int = 202606,
 ) -> int:
     """Replace named `nn.Linear` / `nn.Embedding` leaves with `SEFTQuantizedLinear` /
-    `SEFTQuantizedEmbedding` prior to `model.load_weights(...)`.
+    `HadamardQuantizedLinear` / `SEFTQuantizedEmbedding` prior to `model.load_weights(...)`.
 
-    Supports mixed precision via `module_bits` mapping `{module_path: 4|8}`.
+    Supports mixed precision via `module_bits` mapping `{module_path: 4|8}` and v6 Innovation-4
+    orthogonal Hadamard rotation via `hadamard_modules` + `hadamard_block`.
     """
     want = set(quantized_modules)
     bit_map = module_bits or {}
+    had_set = set(hadamard_modules or ())
     replaced = 0
     for path, mod in model.named_modules():
         if path not in want:
@@ -320,14 +436,27 @@ def apply_quantized_modules(
         mod_bits = int(bit_map.get(path, bits))
         if isinstance(mod, nn.Linear):
             out_dims, in_dims = mod.weight.shape
-            ql = SEFTQuantizedLinear(
-                input_dims=in_dims,
-                output_dims=out_dims,
-                bias="bias" in mod,
-                group_size=group_size,
-                bits=mod_bits,
-                mode=mode,
-            )
+            if path in had_set and hadamard_block > 0:
+                ql: nn.Module = HadamardQuantizedLinear(
+                    input_dims=in_dims,
+                    output_dims=out_dims,
+                    mod_path=path,
+                    hadamard_block=hadamard_block,
+                    hadamard_seed=hadamard_seed,
+                    bias="bias" in mod,
+                    group_size=group_size,
+                    bits=mod_bits,
+                    mode=mode,
+                )
+            else:
+                ql = SEFTQuantizedLinear(
+                    input_dims=in_dims,
+                    output_dims=out_dims,
+                    bias="bias" in mod,
+                    group_size=group_size,
+                    bits=mod_bits,
+                    mode=mode,
+                )
             _set_by_path(model, path, ql)
             replaced += 1
         elif isinstance(mod, nn.Embedding):

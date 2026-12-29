@@ -58,7 +58,7 @@ from .quantize_seft import (
     unwrap_ste_qat_inplace,
     wrap_model_for_ste_qat,
 )
-from .seft_data import EDIT_OPS, TeacherFeatureBank
+from .seft_data import EDIT_OPS, CanonicalPairBank, TeacherFeatureBank
 
 
 @dataclass(frozen=True)
@@ -94,6 +94,7 @@ class TrainConfig:
     body_raw_end_weight: float = 1.0  # set to 0.25 on v4_* (0.02 on v3_*) to anneal body raw_loss while keeping suffix=1.0
     dit_probe_layers: tuple[int, ...] = (0, 14, 28)  # (0..41) with sample_probes_per_step=5 for v4_*
     sample_probes_per_step: int = 0  # 0 = use all probe_layers; >0 = stratified random subset per step
+    dit_fisher: bool = False  # v6 Innovation 2: offline DiT CFG-Jacobian Fisher weighting on K/V probes
     enable_seft_loss: bool = False  # True automatically for arm4; opt-in via --seft-loss for v2/v3/v4 arms
     eval_every: int = 300
     backbone_mode: str = "lora"
@@ -172,6 +173,37 @@ class MultiDepthDiTReadout(nn.Module):
                 ).reshape(6, -1)
                 mods.append(torch.stack([m[0].float(), m[1].float()], dim=0))  # [2, D]
         self.register_buffer("time_mods", torch.stack(mods, dim=0))  # [4, 2, D]
+        # Optional v6 Innovation-2 offline CFG-Jacobian Fisher weights (None -> uniform 1.0)
+        self.register_buffer("fisher_layer_w", None)
+        self.register_buffer("fisher_k_w", None)
+        self.register_buffer("fisher_v_w", None)
+
+    def set_fisher_weights(
+        self,
+        layer_w: torch.Tensor,
+        k_w: torch.Tensor,
+        v_w: torch.Tensor,
+    ) -> None:
+        """Install offline-calibrated DiT CFG-Jacobian Fisher weights for `self.probe_layers`."""
+        dev = self.time_mods.device
+        lw = layer_w.detach().float().to(dev)
+        kw = k_w.detach().float().to(dev)
+        vw = v_w.detach().float().to(dev)
+        n_probes = len(self.probe_layers)
+        if lw.shape[0] != n_probes:
+            idx = torch.tensor(self.probe_layers, device=dev, dtype=torch.long)
+            lw = lw[idx]
+            kw = kw[idx]
+            vw = vw[idx]
+        lw = lw.clamp(0.25, 3.0)
+        lw = lw / lw.mean().clamp_min(1e-6)
+        kw = kw.clamp(0.35, 2.5)
+        kw = kw / kw.mean(dim=-1, keepdim=True).clamp_min(1e-6)
+        vw = vw.clamp(0.35, 2.5)
+        vw = vw / vw.mean(dim=-1, keepdim=True).clamp_min(1e-6)
+        self.fisher_layer_w = lw.contiguous()
+        self.fisher_k_w = kw.contiguous()
+        self.fisher_v_w = vw.contiguous()
 
     def refine(self, h_4096: torch.Tensor, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Project [B, S, 4096] -> [B, S, 3072] through frozen MOSS 2-layer Text Refiner.
@@ -235,19 +267,229 @@ class MultiDepthDiTReadout(nn.Module):
             chosen.append(rng.randrange(lo, max(lo + 1, hi)))
         return chosen
 
-    def multidepth_kv(self, z_3072: torch.Tensor, step_idx: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Compute (K, V) projections at sampled early/mid/deep DiT blocks for a sampled timestep."""
+    def multidepth_kv_with_indices(
+        self, z_3072: torch.Tensor, step_idx: int
+    ) -> list[tuple[int, torch.Tensor, torch.Tensor]]:
+        """Compute `(probe_idx, K, V)` projections at sampled early/mid/deep DiT blocks."""
         tm = self.time_mods[step_idx % self.time_mods.shape[0]]
         shift_a, scale_a = tm[0], tm[1]
-        outputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        outputs: list[tuple[int, torch.Tensor, torch.Tensor]] = []
         for p_idx in self.select_probe_indices(step_idx):
             probe = self.probes[p_idx]
             w_dtype = probe["k"].weight.dtype
             h = (probe["norm1"](z_3072).float() * (1.0 + scale_a) + shift_a).to(w_dtype)
             k = probe["k_norm"](probe["k"](h).unflatten(-1, (self.heads, -1))).flatten(2)
             v = probe["v"](h)
-            outputs.append((k, v))
+            outputs.append((p_idx, k, v))
         return outputs
+
+    def multidepth_kv(self, z_3072: torch.Tensor, step_idx: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Compute (K, V) projections at sampled early/mid/deep DiT blocks for a sampled timestep."""
+        return [(k, v) for _, k, v in self.multidepth_kv_with_indices(z_3072, step_idx)]
+
+
+def calibrate_dit_probe_fisher(
+    dit,
+    dit_readout: MultiDepthDiTReadout,
+    bank: TeacherFeatureBank,
+    *,
+    neg_4096: torch.Tensor | None = None,
+    device: str | torch.device = "cuda",
+    num_samples: int = 32,
+    batch_size: int = 4,
+    resolution: int = 256,
+    timesteps: tuple[float, ...] = (840.0, 640.0, 420.0),
+    shift: float = 5.0,
+    seed: int = 202606,
+) -> dict[str, torch.Tensor]:
+    """v6 Innovation 2: Offline 42-Layer MOSS DiT CFG-Jacobian Fisher Calibration.
+
+    Measures the exact per-layer & per-channel Gauss-Newton sensitivity of the MOSS DiT
+    velocity field `v_DiT(x_t, t, R(c))` with respect to every layer's text K/V projections:
+      - Probe 1 (directional CFG-Delta): `d <u_cfg, v_DiT> / d (k_l, v_l)` where
+        `u_cfg = (v_tea - v_uncond) / rms(v_tea - v_uncond)` targets pure text guidance!
+      - Probe 2 (isotropic Hutchinson-Rademacher): `d <r, v_DiT> / d (k_l, v_l)` guarantees
+        Theorem-5 Null-Space Completeness across all spatial/channel directions.
+    Combines both with square-root damping & bounded clamping (`layer_w in [0.25, 3.0]`,
+    `k_w/v_w in [0.35, 2.5]`, unit-mean normalized) for ZERO extra training step cost!
+    """
+    if resolution % 16 != 0:
+        raise ValueError(f"resolution must be divisible by 16, got {resolution}")
+    dev = torch.device(device)
+    dit.eval().requires_grad_(False)
+    dit_readout.eval().requires_grad_(False)
+
+    n_layers = len(dit.layers)
+    dim = int(dit.config.dim)
+    latent_c = int(dit.config.latent_channels)
+    lh = lw_sp = resolution // 16
+    hw = lh * lw_sp
+    v_dtype = dit.video_embedder.weight.dtype
+
+    # Strictly balanced ZH/EN dev subset sorted by length for clean low-pad batches
+    dev_zh = bank.dev_zh_indices[: num_samples // 2]
+    dev_en = bank.dev_en_indices[: num_samples - len(dev_zh)]
+    sample_ids = sorted(dev_zh + dev_en, key=lambda i: int(bank.lengths[i]))
+    if not sample_ids:
+        sample_ids = sorted(bank.dev_indices[:num_samples], key=lambda i: int(bank.lengths[i]))
+    if not sample_ids:
+        sample_ids = sorted(bank.train_indices[:num_samples], key=lambda i: int(bank.lengths[i]))
+
+    neg_ref = None
+    neg_len = 0
+    if neg_4096 is not None:
+        neg_in = neg_4096.unsqueeze(0) if neg_4096.ndim == 2 else neg_4096
+        neg_in = neg_in.to(device=dev, dtype=torch.float32)
+        with torch.no_grad():
+            neg_ref = dit_readout.refine(
+                neg_in, valid_mask=torch.ones((1, neg_in.shape[1]), device=dev, dtype=torch.bool)
+            ).to(v_dtype)
+        neg_len = int(neg_ref.shape[1])
+
+    k_cfg = torch.zeros((n_layers, dim), device=dev, dtype=torch.float32)
+    v_cfg = torch.zeros((n_layers, dim), device=dev, dtype=torch.float32)
+    k_hutch = torch.zeros((n_layers, dim), device=dev, dtype=torch.float32)
+    v_hutch = torch.zeros((n_layers, dim), device=dev, dtype=torch.float32)
+    active_acc: list[tuple[torch.Tensor, torch.Tensor]] = [(k_hutch, v_hutch)]
+    active_vm: list[torch.Tensor] = [torch.ones((1, 1, 1), device=dev, dtype=torch.float32)]
+
+    # Register ephemeral hooks on every layer's k_norm & proj['v'] to accumulate exact text-slice gradients
+    fwd_handles = []
+    for li, layer in enumerate(dit.layers):
+        def _make_k_hook(layer_idx: int):
+            def _fwd_hook(_mod, _inp, out):
+                if out.requires_grad:
+                    def _on_grad(grad):
+                        ka, _ = active_acc[0]
+                        g_txt = grad[:, hw:].flatten(2).detach().float() * active_vm[0]
+                        ka[layer_idx].add_(g_txt.square().sum(dim=(0, 1)))
+                    out.register_hook(_on_grad)
+            return _fwd_hook
+
+        def _make_v_hook(layer_idx: int):
+            def _fwd_hook(_mod, _inp, out):
+                if out.requires_grad:
+                    def _on_grad(grad):
+                        _, va = active_acc[0]
+                        g_txt = grad[:, hw:].detach().float() * active_vm[0]
+                        va[layer_idx].add_(g_txt.square().sum(dim=(0, 1)))
+                    out.register_hook(_on_grad)
+            return _fwd_hook
+
+        fwd_handles.append(layer.k_norm.register_forward_hook(_make_k_hook(li)))
+        fwd_handles.append(layer.proj["v"].register_forward_hook(_make_v_hook(li)))
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    has_cfg = False
+    n_tokens_tot = 0.0
+
+    def _shifted_sigma(t_v: float) -> float:
+        s_raw = max(min(t_v / 1000.0, 1.0), 1e-4)
+        return (shift * s_raw) / (1.0 + (shift - 1.0) * s_raw)
+
+    try:
+        with torch.enable_grad():
+            for start in range(0, len(sample_ids), batch_size):
+                sub = sample_ids[start : start + batch_size]
+                batch = bank.collate(sub, dev)
+                bsz = len(sub)
+                vmask = batch["attention_mask"].bool()
+                active_vm[0] = vmask.unsqueeze(-1).float()
+                text_lens = [int(x) for x in batch["lengths"].tolist()]
+                n_tokens_tot += float(vmask.float().sum().item()) * len(timesteps)
+
+                with torch.no_grad():
+                    rope, sdpa_mask = build_batched_rope(dit, lh, lw_sp, text_lens, dev, v_dtype)
+                    t_ref_base = dit_readout.refine(batch["y"], valid_mask=vmask).to(v_dtype)
+                    noise = torch.randn((bsz, latent_c, lh, lw_sp), generator=gen, dtype=torch.float32).to(dev)
+                    mod_1000, head_1000 = compute_timestep_modulation(dit, 1000.0, dev)
+                    v_init = dit_velocity_batch(dit, noise, t_ref_base, rope, sdpa_mask, mod_1000, head_1000)
+                    neg_rope = (
+                        build_batched_rope(dit, lh, lw_sp, [neg_len] * bsz, dev, v_dtype)[0]
+                        if neg_ref is not None
+                        else None
+                    )
+
+                for t_val in timesteps:
+                    with torch.no_grad():
+                        if t_val >= 950.0:
+                            x_t = noise
+                        else:
+                            x_t = noise + (_shifted_sigma(t_val) - 1.0) * v_init
+                        mod_t, head_t = compute_timestep_modulation(dit, t_val, dev)
+                        u_cfg = None
+                        if neg_ref is not None and neg_rope is not None:
+                            v_tea = dit_velocity_batch(dit, x_t, t_ref_base, rope, sdpa_mask, mod_t, head_t)
+                            v_unc = dit_velocity_batch(
+                                dit, x_t, neg_ref.expand(bsz, -1, -1), neg_rope, None, mod_t, head_t
+                            )
+                            dv = (v_tea - v_unc).float()
+                            u_cfg = dv / (dv.square().mean().sqrt().clamp_min(1e-4) * math.sqrt(dv.numel()))
+
+                    # Single differentiable 42L DiT forward (`checkpoint_layers=False` at res=256 is fast & <3.5 GiB!)
+                    t_ref_req = t_ref_base.detach().clone().requires_grad_(True)
+                    v_out = dit_velocity_batch_differentiable(
+                        dit,
+                        x_t,
+                        t_ref_req,
+                        rope,
+                        sdpa_mask,
+                        mod_t,
+                        head_t,
+                        checkpoint_layers=False,
+                    )
+                    r_hutch = (
+                        torch.randint(0, 2, v_out.shape, generator=gen, dtype=torch.int8)
+                        .to(dev, dtype=torch.float32)
+                        .mul_(2.0)
+                        .sub_(1.0)
+                        / math.sqrt(float(v_out.numel()))
+                    )
+                    if u_cfg is not None:
+                        has_cfg = True
+                        active_acc[0] = (k_cfg, v_cfg)
+                        (v_out.float() * u_cfg).sum().backward(retain_graph=True)
+                    active_acc[0] = (k_hutch, v_hutch)
+                    (v_out.float() * r_hutch).sum().backward()
+                    del v_out, t_ref_req
+    finally:
+        for hdl in fwd_handles:
+            hdl.remove()
+
+    # Combine CFG-Delta + isotropic Hutchinson Fisher with square-root damping & bounded clamping
+    def _norm_tensor(t: torch.Tensor) -> torch.Tensor:
+        return t / t.mean().clamp_min(1e-18)
+
+    if has_cfg:
+        f_k = 0.5 * _norm_tensor(k_cfg) + 0.5 * _norm_tensor(k_hutch)
+        f_v = 0.5 * _norm_tensor(v_cfg) + 0.5 * _norm_tensor(v_hutch)
+    else:
+        f_k = _norm_tensor(k_hutch)
+        f_v = _norm_tensor(v_hutch)
+
+    raw_layer_energy = 0.5 * (f_k.mean(dim=-1) + f_v.mean(dim=-1))  # [L]
+    layer_w = (raw_layer_energy / raw_layer_energy.mean().clamp_min(1e-18)).clamp_min(1e-12).sqrt().clamp(0.25, 3.0)
+    layer_w = layer_w / layer_w.mean().clamp_min(1e-6)
+
+    k_w = (f_k / f_k.mean(dim=-1, keepdim=True).clamp_min(1e-18)).clamp_min(1e-12).sqrt().clamp(0.35, 2.5)
+    k_w = k_w / k_w.mean(dim=-1, keepdim=True).clamp_min(1e-6)
+    v_w = (f_v / f_v.mean(dim=-1, keepdim=True).clamp_min(1e-18)).clamp_min(1e-12).sqrt().clamp(0.35, 2.5)
+    v_w = v_w / v_w.mean(dim=-1, keepdim=True).clamp_min(1e-6)
+
+    top_idx = torch.topk(layer_w, k=min(5, n_layers)).indices.tolist()
+    bot_idx = torch.topk(-layer_w, k=min(5, n_layers)).indices.tolist()
+    print(
+        f"DIT_FISHER_CALIBRATED ({n_layers}L, samples={len(sample_ids)}, cfg_delta={has_cfg}, tokens={int(n_tokens_tot)}): "
+        f"top5={[(i, round(float(layer_w[i]), 2)) for i in top_idx]} "
+        f"bot5={[(i, round(float(layer_w[i]), 2)) for i in bot_idx]}",
+        flush=True,
+    )
+    return {
+        "layer_w": layer_w.detach().cpu().contiguous(),
+        "k_w": k_w.detach().cpu().contiguous(),
+        "v_w": v_w.detach().cpu().contiguous(),
+        "raw_layer_energy": raw_layer_energy.detach().cpu().contiguous(),
+    }
 
 
 def build_multidepth_readout(
@@ -255,6 +497,7 @@ def build_multidepth_readout(
     probe_layers: tuple[int, ...] = (0, 14, 28),
     *,
     sample_probes_per_step: int = 0,
+    fisher_weights: dict[str, torch.Tensor] | None = None,
 ) -> MultiDepthDiTReadout:
     api = load_pinned_pipeline_module()
     dit = load_moss_component(api, "transformer", device=device)
@@ -263,6 +506,10 @@ def build_multidepth_readout(
     readout = MultiDepthDiTReadout(
         dit, probe_layers=probe_layers, sample_probes_per_step=sample_probes_per_step
     ).to(device)
+    if fisher_weights is not None:
+        readout.set_fisher_weights(
+            fisher_weights["layer_w"], fisher_weights["k_w"], fisher_weights["v_w"]
+        )
     # Free all other transformer blocks immediately!
     del dit
     if torch.cuda.is_available():
@@ -314,10 +561,21 @@ def weighted_feature_loss(
     cos_weight: float = 0.30,
     *,
     denom: torch.Tensor | None = None,
+    channel_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     p, y = pred.float(), target.float()
-    rel_mse = (p - y).square().mean(dim=-1) / y.square().mean(dim=-1).clamp_min(1e-6)
-    cos_loss = 1.0 - F.cosine_similarity(p, y, dim=-1, eps=1e-6)
+    if channel_weight is None:
+        rel_mse = (p - y).square().mean(dim=-1) / y.square().mean(dim=-1).clamp_min(1e-6)
+        cos_loss = 1.0 - F.cosine_similarity(p, y, dim=-1, eps=1e-6)
+    else:
+        cw = channel_weight.to(device=p.device, dtype=torch.float32)
+        rel_mse = ((p - y).square() * cw).mean(dim=-1) / (y.square() * cw).mean(dim=-1).clamp_min(1e-6)
+        num = (p * y * cw).sum(dim=-1)
+        den = (
+            (p.square() * cw).sum(dim=-1).clamp_min(1e-12)
+            * (y.square() * cw).sum(dim=-1).clamp_min(1e-12)
+        ).sqrt()
+        cos_loss = 1.0 - (num / den)
     norm_denom = weights.sum().clamp_min(1.0) if denom is None else denom.clamp_min(1.0)
     return ((rel_mse + cos_weight * cos_loss) * weights).sum() / norm_denom
 
@@ -483,7 +741,7 @@ def compute_step_loss(
         vmask = batch["attention_mask"]
         with torch.no_grad():
             t_ref = dit_readout.refine(y, valid_mask=vmask)
-            t_kvs = dit_readout.multidepth_kv(t_ref, step_idx)
+            t_kvs = dit_readout.multidepth_kv_with_indices(t_ref, step_idx)
         s_ref = dit_readout.refine(final_pred, valid_mask=vmask)
         if model.cfg.is_v3 and model.cfg.is_looped and len(preds) >= 2:
             # v3 DiT-native multi-step deep supervision in bidirectional Refiner space!
@@ -501,11 +759,33 @@ def compute_step_loss(
                     s_ref_prev, t_ref, w, cos_weight=0.25
                 )
 
-        s_kvs = dit_readout.multidepth_kv(s_ref, step_idx)
+        s_kvs = dit_readout.multidepth_kv_with_indices(s_ref, step_idx)
+        use_fisher = (
+            dit_readout.fisher_layer_w is not None
+            and dit_readout.fisher_k_w is not None
+            and dit_readout.fisher_v_w is not None
+        )
         kv_terms = []
-        for (sk, sv), (tk, tv) in zip(s_kvs, t_kvs, strict=True):
-            kv_terms.append(0.5 * (weighted_feature_loss(sk, tk, w, 0.25) + weighted_feature_loss(sv, tv, w, 0.25)))
-        kv_loss = sum(kv_terms) / len(kv_terms)
+        lw_sum = 0.0
+        for (p_idx, sk, sv), (_, tk, tv) in zip(s_kvs, t_kvs, strict=True):
+            if use_fisher:
+                lw_i = float(dit_readout.fisher_layer_w[p_idx].item())
+                kw_i = dit_readout.fisher_k_w[p_idx]
+                vw_i = dit_readout.fisher_v_w[p_idx]
+            else:
+                lw_i = 1.0
+                kw_i = None
+                vw_i = None
+            kv_terms.append(
+                lw_i
+                * 0.5
+                * (
+                    weighted_feature_loss(sk, tk, w, 0.25, channel_weight=kw_i)
+                    + weighted_feature_loss(sv, tv, w, 0.25, channel_weight=vw_i)
+                )
+            )
+            lw_sum += lw_i
+        kv_loss = sum(kv_terms) / max(lw_sum, 1e-6)
 
         # 3. True SEFT-28 Cross-Scene Loss (on quad batches when enabled)
         if use_seft:
@@ -816,6 +1096,10 @@ def _unwrap_compiled_submodules(model: MossCombEncoder) -> None:
                 setattr(hb, child_name, child._orig_mod)
     if model.pyramid_tap is not None and hasattr(model.pyramid_tap, "_orig_mod"):
         model.pyramid_tap = model.pyramid_tap._orig_mod
+    if model.interleaved_bridges is not None:
+        for k in list(model.interleaved_bridges.keys()):
+            if hasattr(model.interleaved_bridges[k], "_orig_mod"):
+                model.interleaved_bridges[k] = model.interleaved_bridges[k]._orig_mod
     if hasattr(model.readout, "_orig_mod"):
         model.readout = model.readout._orig_mod
 
@@ -1151,6 +1435,9 @@ def train_arm(
                         setattr(hb, child_name, torch.compile(getattr(hb, child_name), dynamic=True))
             if model.pyramid_tap is not None:
                 model.pyramid_tap = torch.compile(model.pyramid_tap, dynamic=True)
+            if model.interleaved_bridges is not None:
+                for k in list(model.interleaved_bridges.keys()):
+                    model.interleaved_bridges[k] = torch.compile(model.interleaved_bridges[k], dynamic=True)
             model.readout = torch.compile(model.readout, dynamic=True)
             if dit_readout is not None and not hasattr(dit_readout.text_embedder, "_orig_mod"):
                 dit_readout.text_embedder = torch.compile(dit_readout.text_embedder, dynamic=True)
@@ -1761,3 +2048,426 @@ def run_dit_velocity_distillation(
     write_json(vel_dir / "summary.json", vel_summary)
     print(f"VEL_DISTILL_DONE {vel_tag}: best={best_score:.4f}@{best_step}", flush=True)
     return vel_summary
+
+
+# ---------------------------------------------------------------------------
+# v6 Innovation 5: Canonical-Prompt Latent Velocity + Suffix Super-Distillation
+# Aligns `student(p_hard)` -> `teacher_9B(p_canon)` in length-agnostic DiT latent
+# space (`128 x h x w`) + fixed 7-token chat suffix Refiner space!
+# ---------------------------------------------------------------------------
+
+
+class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
+    """Length-agnostic CFG-Delta Velocity + 7-Token Chat Suffix Super-Distiller.
+
+    Overcomes the teacher's own failure on tricky discourse phrasing (`order_flip + rows`,
+    reversed anaphora) where Qwen3.5-9B drops from ~98% -> ~45%:
+      1. Anchors `x_t` and teacher CFG guidance `Δv_tea = v_DiT(x_t, t, R(p_canon)) - v_uncond`
+         using the canonical explicit `named` phrasing `p_canon` of the EXACT SAME scene!
+      2. Runs the student differentiably on `p_hard` (different length `L_hard != L_canon`)
+         with its own `(rope_hard, sdpa_hard)` on the SAME `x_t`, yielding `Δv_stu` of
+         IDENTICAL latent shape `[B, C, h, w]`!
+      3. Adds fixed-length 7-token chat suffix Refiner alignment `s_ref_hard[:, -7:]` vs
+         `t_ref_canon[:, -7:]` for fast, low-variance global layout signal.
+    """
+
+    def compute_canonical_loss(
+        self,
+        pred_hard_4096: torch.Tensor,
+        hard_mask: torch.Tensor,
+        hard_lengths: torch.Tensor,
+        canon_y_4096: torch.Tensor,
+        canon_mask: torch.Tensor,
+        canon_lengths: torch.Tensor,
+        *,
+        t_val: float,
+        noise: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
+        dev = pred_hard_4096.device
+        v_dtype = self.dit.video_embedder.weight.dtype
+        b = pred_hard_4096.shape[0]
+        h_lens = [int(x) for x in hard_lengths.tolist()]
+        c_lens = [int(x) for x in canon_lengths.tolist()]
+
+        if noise is None:
+            noise = torch.randn(
+                (b, self.latent_c, self.latent_h, self.latent_w),
+                device=dev,
+                dtype=torch.float32,
+            )
+        else:
+            noise = noise.to(device=dev, dtype=torch.float32)
+
+        with torch.no_grad():
+            rope_c, sdpa_c = build_batched_rope(
+                self.dit, self.latent_h, self.latent_w, c_lens, dev, v_dtype
+            )
+            rope_h, sdpa_h = build_batched_rope(
+                self.dit, self.latent_h, self.latent_w, h_lens, dev, v_dtype
+            )
+            t_ref_c = self.dit_readout.refine(canon_y_4096, valid_mask=canon_mask).to(v_dtype)
+            if t_val >= 950.0:
+                x_t = noise
+            else:
+                mod_1000, head_1000 = compute_timestep_modulation(self.dit, 1000.0, dev)
+                v_init = dit_velocity_batch(
+                    self.dit, noise, t_ref_c, rope_c, sdpa_c, mod_1000, head_1000
+                )
+                x_t = noise + (self._shifted_sigma(t_val) - 1.0) * v_init
+
+            mod_t, head_t = compute_timestep_modulation(self.dit, t_val, dev)
+            v_tea = dit_velocity_batch(self.dit, x_t, t_ref_c, rope_c, sdpa_c, mod_t, head_t)
+            v_uncond = None
+            if self.neg_ref is not None:
+                neg_rope = self._get_neg_rope(b, dev, v_dtype)
+                neg_cond = self.neg_ref.to(device=dev, dtype=v_dtype).expand(b, -1, -1)
+                v_uncond = dit_velocity_batch(
+                    self.dit, x_t, neg_cond, neg_rope, None, mod_t, head_t
+                )
+
+        # Differentiable student forward on `p_hard`
+        s_ref_h = self.dit_readout.refine(pred_hard_4096, valid_mask=hard_mask)
+        v_stu = dit_velocity_batch_differentiable(
+            self.dit,
+            x_t,
+            s_ref_h,
+            rope_h,
+            sdpa_h,
+            mod_t,
+            head_t,
+            checkpoint_layers=self.checkpoint_layers,
+        )
+
+        # 1. Batch-pooled Tikhonov-stabilized CFG-Delta velocity matching in latent space
+        err_sq = (v_stu - v_tea).square().mean(dim=(1, 2, 3))
+        v_sq = v_tea.square().mean(dim=(1, 2, 3))
+        if v_uncond is not None:
+            dv_stu = v_stu - v_uncond
+            dv_tea = v_tea - v_uncond
+            dv_sq = dv_tea.square().mean(dim=(1, 2, 3))
+            denom_stable = dv_sq.mean() + 0.02 * v_sq.mean() + 1e-4
+            rel_l2_loss = err_sq.mean() / denom_stable
+            cos_batch = F.cosine_similarity(
+                dv_stu.reshape(1, -1), dv_tea.reshape(1, -1), dim=-1, eps=1e-6
+            ).squeeze(0)
+            vel_loss = rel_l2_loss + 0.25 * (1.0 - cos_batch)
+            metric_rel_l2 = err_sq.detach().mean() / dv_sq.detach().mean().clamp_min(1e-4)
+            metric_cos = cos_batch.detach()
+        else:
+            rel_l2_loss = err_sq.mean() / v_sq.mean().clamp_min(1e-4)
+            cos_batch = F.cosine_similarity(
+                v_stu.reshape(1, -1), v_tea.reshape(1, -1), dim=-1, eps=1e-6
+            ).squeeze(0)
+            vel_loss = rel_l2_loss + 0.25 * (1.0 - cos_batch)
+            metric_rel_l2 = rel_l2_loss.detach()
+            metric_cos = cos_batch.detach()
+
+        # 2. Fixed-length 7-token chat suffix Refiner alignment (`p_hard` suffix -> `p_canon` suffix!)
+        s_suf = torch.stack(
+            [s_ref_h[i, h_lens[i] - 7 : h_lens[i]].float() for i in range(b)], dim=0
+        )  # [B, 7, D_dit]
+        t_suf = torch.stack(
+            [t_ref_c[i, c_lens[i] - 7 : c_lens[i]].float() for i in range(b)], dim=0
+        )
+        suf_rel = (s_suf - t_suf).square().mean(dim=-1) / t_suf.square().mean(dim=-1).clamp_min(1e-6)
+        suf_cos = 1.0 - F.cosine_similarity(s_suf, t_suf, dim=-1, eps=1e-6)
+        suf_loss = (suf_rel + 0.25 * suf_cos).mean()
+
+        return vel_loss, suf_loss, {
+            "canon_vel_rmse": float(metric_rel_l2.clamp_min(0.0).sqrt().item()),
+            "canon_vel_cos": float(metric_cos.item()),
+            "canon_suf_rmse": float(suf_rel.detach().mean().clamp_min(0.0).sqrt().item()),
+            "t_val": float(t_val),
+        }
+
+
+@torch.no_grad()
+def evaluate_dev_canonical(
+    model: MossCombEncoder,
+    distiller: CanonicalVelocitySuperDistiller,
+    canon_bank: CanonicalPairBank,
+    device: torch.device,
+    *,
+    max_samples: int = 32,
+    batch_size: int = 4,
+    num_loops: int = 4,
+) -> dict[str, float]:
+    """Deterministic dev eval on unseen canonical `(p_hard -> teacher_9B(p_canon))` pairs at t=740."""
+    model.eval()
+    ids = sorted(canon_bank.dev_indices[:max_samples], key=lambda i: int(canon_bank.hard_lengths[i]))
+    if not ids:
+        ids = sorted(canon_bank.train_indices[:max_samples], key=lambda i: int(canon_bank.hard_lengths[i]))
+    gen = torch.Generator(device="cpu").manual_seed(20260609)
+
+    v_mse = v_cos = s_mse = 0.0
+    n_tot = 0
+    for start in range(0, len(ids), batch_size):
+        sub = ids[start : start + batch_size]
+        cb = canon_bank.collate(sub, device)
+        noise = torch.randn(
+            (len(sub), distiller.latent_c, distiller.latent_h, distiller.latent_w),
+            generator=gen,
+            dtype=torch.float32,
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            out = model(
+                cb["hard_input_ids"],
+                cb["hard_attention_mask"],
+                cb["hard_role_ids"],
+                num_loops=num_loops if model.cfg.is_looped else None,
+            )
+            _, _, met = distiller.compute_canonical_loss(
+                out["pred"],
+                cb["hard_attention_mask"].bool(),
+                cb["hard_lengths"],
+                cb["canon_y"],
+                cb["canon_attention_mask"].bool(),
+                cb["canon_lengths"],
+                t_val=740.0,
+                noise=noise,
+            )
+        w = len(sub)
+        v_mse += (met["canon_vel_rmse"] ** 2) * w
+        v_cos += met["canon_vel_cos"] * w
+        s_mse += (met["canon_suf_rmse"] ** 2) * w
+        n_tot += w
+    return {
+        "canon_vel_rmse": math.sqrt(v_mse / max(n_tot, 1)),
+        "canon_vel_cos": v_cos / max(n_tot, 1),
+        "canon_suf_rmse": math.sqrt(s_mse / max(n_tot, 1)),
+        "n_dev_canon": n_tot,
+    }
+
+
+def run_canonical_super_distillation(
+    model: MossCombEncoder,
+    dit,
+    nat_bank: TeacherFeatureBank,
+    canon_bank: CanonicalPairBank,
+    out_dir: Path,
+    tcfg: TrainConfig,
+    *,
+    dit_readout: MultiDepthDiTReadout,
+    neg_4096: torch.Tensor | None = None,
+    device: str = "cuda",
+    arm_tag: str | None = None,
+    canon_steps: int = 600,
+    canon_batch_size: int = 4,
+    anchor_batch_size: int = 8,
+    canon_resolution: int = 384,
+    canon_lr_scale: float = 0.04,
+    w_canon_vel: float = 1.0,
+    w_canon_suf: float = 0.50,
+    w_anchor_raw: float = 0.35,
+    w_anchor_ref: float = 1.0,
+    w_anchor_kv: float = 0.50,
+    canon_grad_clip: float = 0.5,
+    canon_eval_every: int = 100,
+    canon_tag_suffix: str = "_canon",
+) -> dict[str, Any]:
+    """v6 Innovation 5: Canonical-Prompt Super-Distillation saving sibling `<arm_tag><canon_tag_suffix>`.
+
+    Each step accumulates two complementary micro-batches before one stabilized AdamW update:
+      - Micro 0 (Canonical Super-Distill): aligns `student(p_hard)` -> `teacher_9B(p_canon)` in
+        exact 42L DiT CFG-Delta latent space + 7-token chat suffix Refiner space!
+      - Micro 1 (Natural Anchor): pins standard natural & visual encyclopedia representations in
+        raw + Refiner + Multi-Depth KV space so wild/rare-CJK quality never drifts!
+    """
+    dev = torch.device(device)
+    rng = random.Random(tcfg.seed + 6099)
+    base_tag = arm_tag or tcfg.arm
+    canon_tag = f"{base_tag}{canon_tag_suffix}"
+    _unwrap_compiled_submodules(model)
+
+    distiller = CanonicalVelocitySuperDistiller(
+        dit,
+        dit_readout,
+        neg_4096=neg_4096,
+        resolution=canon_resolution,
+        checkpoint_layers=True,
+    )
+    print(
+        f"CANON_DISTILL_MODE {canon_tag}: cfg_delta={distiller.neg_ref is not None} "
+        f"(pairs={len(canon_bank.train_indices)}/{len(canon_bank.dev_indices)}, res={canon_resolution}, "
+        f"lr_scale={canon_lr_scale}, w_vel={w_canon_vel}, w_suf={w_canon_suf}, "
+        f"w_anchor_ref={w_anchor_ref}, clip={canon_grad_clip})",
+        flush=True,
+    )
+
+    param_groups = _build_adamw_param_groups(
+        model,
+        head_lr=tcfg.head_lr * canon_lr_scale,
+        backbone_lr=tcfg.backbone_lr * canon_lr_scale,
+        weight_decay=tcfg.weight_decay,
+    )
+    optim = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), fused=(dev.type == "cuda"))
+
+    canon_dir = out_dir / canon_tag
+    canon_dir.mkdir(parents=True, exist_ok=True)
+    best_path = canon_dir / "best_delta.safetensors"
+    canon_meta = {
+        "canon_steps": canon_steps,
+        "canon_batch_size": canon_batch_size,
+        "anchor_batch_size": anchor_batch_size,
+        "canon_resolution": canon_resolution,
+        "canon_lr_scale": canon_lr_scale,
+        "w_canon_vel": w_canon_vel,
+        "w_canon_suf": w_canon_suf,
+        "w_anchor_raw": w_anchor_raw,
+        "w_anchor_ref": w_anchor_ref,
+        "w_anchor_kv": w_anchor_kv,
+        "cfg_delta": distiller.neg_ref is not None,
+        "source_arm": base_tag,
+    }
+    write_json(
+        canon_dir / "config.json",
+        {
+            "arm_tag": canon_tag,
+            "encoder": model.cfg.to_dict(),
+            "train": asdict(tcfg),
+            "canon_distill": canon_meta,
+            "params": model.parameter_summary(),
+        },
+    )
+
+    def _eval_both(step_i: int) -> tuple[float, dict[str, Any]]:
+        dev_feat = evaluate_dev(model, nat_bank, dit_readout, tcfg, dev, loop_counts=(tcfg.eval_loops,))
+        dev_can = evaluate_dev_canonical(
+            model, distiller, canon_bank, dev, max_samples=32, batch_size=canon_batch_size, num_loops=tcfg.eval_loops
+        )
+        key_t = f"T{tcfg.eval_loops}" if model.cfg.is_looped else "T1"
+        cur = dev_feat[key_t]
+        ref_v = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"]
+        # Balanced canonical-alignment + natural-anchor score
+        sc = 0.45 * dev_can["canon_vel_rmse"] + 0.25 * dev_can["canon_suf_rmse"] + 0.30 * ref_v
+        z_en = (
+            f" [ZH={cur['zh_refiner_rmse']:.4f} EN={cur['en_refiner_rmse']:.4f}]"
+            if cur.get("zh_refiner_rmse") is not None and cur.get("en_refiner_rmse") is not None
+            else ""
+        )
+        print(
+            f"  CANON_DEV [{canon_tag}] step {step_i}: c_vel={dev_can['canon_vel_rmse']:.4f} "
+            f"(cos={dev_can['canon_vel_cos']:.4f}) c_suf={dev_can['canon_suf_rmse']:.4f} "
+            f"| nat_body={cur['body_rmse']:.4f} nat_suf={cur['suffix_rmse']:.4f} nat_ref={ref_v:.4f}{z_en}",
+            flush=True,
+        )
+        return sc, {"feat": dev_feat, "canon": dev_can}
+
+    best_score, eval0 = _eval_both(0)
+    best_step = 0
+    atomic_write(best_path, lambda p: save_file(model.trainable_state_dict(), str(p)))
+    history: list[dict[str, Any]] = [{"step": 0, "score": best_score, **eval0}]
+
+    canon_queue: list[list[int]] = []
+    anchor_queue: list[list[int]] = []
+    t_start = time.perf_counter()
+
+    for step in range(1, canon_steps + 1):
+        model.train()
+        for pg in optim.param_groups:
+            pg["lr"] = cosine_lr(step - 1, canon_steps, pg["base_lr"], warmup_ratio=0.10)
+
+        optim.zero_grad(set_to_none=True)
+        loops_t = rng.randint(tcfg.loop_min, tcfg.loop_max) if model.cfg.is_looped else None
+        t_val = rng.choice(distiller.timesteps)
+
+        # Micro-batch 0: Canonical Super-Distill (`p_hard` -> `teacher_9B(p_canon)`)
+        if not canon_queue:
+            canon_queue = build_length_bucketed_batches(
+                canon_bank.train_indices, canon_bank.hard_lengths, canon_batch_size, rng
+            )
+        c_ids = canon_queue.pop()
+        cb = canon_bank.collate(c_ids, dev)
+
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+            out_h = model(
+                cb["hard_input_ids"],
+                cb["hard_attention_mask"],
+                cb["hard_role_ids"],
+                num_loops=loops_t,
+            )
+            c_vel_loss, c_suf_loss, c_met = distiller.compute_canonical_loss(
+                out_h["pred"],
+                cb["hard_attention_mask"].bool(),
+                cb["hard_lengths"],
+                cb["canon_y"],
+                cb["canon_attention_mask"].bool(),
+                cb["canon_lengths"],
+                t_val=t_val,
+            )
+            loss_canon = 0.5 * (w_canon_vel * c_vel_loss + w_canon_suf * c_suf_loss)
+        loss_canon.backward()
+
+        # Micro-batch 1: Standard Natural Anchor (`TeacherFeatureBank`, preserves wild + CJK!)
+        if not anchor_queue:
+            anchor_queue = build_length_bucketed_batches(
+                nat_bank.train_indices, nat_bank.lengths, anchor_batch_size, rng
+            )
+        a_ids = anchor_queue.pop()
+        ab = nat_bank.collate(a_ids, dev)
+
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+            out_a = model(
+                ab["input_ids"],
+                ab["attention_mask"],
+                ab["role_ids"],
+                num_loops=loops_t,
+            )
+            pred_a = out_a["pred"]
+            y_a = ab["y"]
+            vm_a = ab["attention_mask"].bool()
+            w_full = token_weights(ab["role_ids"], vm_a, tcfg, body_scale=1.0)
+            w_raw = token_weights(ab["role_ids"], vm_a, tcfg, body_scale=tcfg.body_raw_end_weight)
+            raw_loss = weighted_feature_loss(pred_a, y_a, w_raw, denom=w_full.sum())
+            s_ref_a = dit_readout.refine(pred_a, valid_mask=vm_a)
+            with torch.no_grad():
+                t_ref_a = dit_readout.refine(y_a, valid_mask=vm_a)
+                t_kvs_a = dit_readout.multidepth_kv_with_indices(t_ref_a, step)
+            ref_loss = weighted_feature_loss(s_ref_a, t_ref_a, w_full, cos_weight=0.25)
+            s_kvs_a = dit_readout.multidepth_kv_with_indices(s_ref_a, step)
+            kv_loss = sum(
+                0.5 * (weighted_feature_loss(sk, tk, w_full, 0.25) + weighted_feature_loss(sv, tv, w_full, 0.25))
+                for (_, sk, sv), (_, tk, tv) in zip(s_kvs_a, t_kvs_a, strict=True)
+            ) / max(len(s_kvs_a), 1)
+            loss_anchor = 0.5 * (w_anchor_raw * raw_loss + w_anchor_ref * ref_loss + w_anchor_kv * kv_loss)
+        loss_anchor.backward()
+
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), canon_grad_clip))
+        skipped = not math.isfinite(grad_norm) or grad_norm > 50.0
+        if not skipped:
+            optim.step()
+
+        if step == 1 or step % 25 == 0 or step == canon_steps or skipped:
+            sk_str = " [SKIPPED_SPIKE]" if skipped else ""
+            print(
+                f"[{canon_tag}] step {step}/{canon_steps} "
+                f"c_vel={float(c_vel_loss.detach()):.4f} (rmse={c_met['canon_vel_rmse']:.4f} cos={c_met['canon_vel_cos']:.4f}) "
+                f"c_suf={float(c_suf_loss.detach()):.4f} | a_ref={float(ref_loss.detach()):.4f} "
+                f"gn={grad_norm:.2f}{sk_str} ({time.perf_counter() - t_start:.1f}s)",
+                flush=True,
+            )
+
+        if step % canon_eval_every == 0 or step == canon_steps:
+            sc, ev = _eval_both(step)
+            history.append({"step": step, "score": sc, **ev})
+            if sc < best_score:
+                best_score = sc
+                best_step = step
+                atomic_write(best_path, lambda p: save_file(model.trainable_state_dict(), str(p)))
+            print(f"    -> score={sc:.4f} (best={best_score:.4f}@{best_step})", flush=True)
+            write_json(canon_dir / "history.json", history)
+
+    model.load_trainable_state_dict(load_file(str(best_path), device=str(dev)))
+    canon_summary = {
+        "arm_tag": canon_tag,
+        "arm": model.cfg.arm,
+        "backbone": model.cfg.backbone,
+        "canon_distill": canon_meta,
+        "best_step": best_step,
+        "best_score": best_score,
+        "elapsed_seconds": time.perf_counter() - t_start,
+        "checkpoint": str(best_path),
+    }
+    write_json(canon_dir / "summary.json", canon_summary)
+    print(f"CANON_DISTILL_DONE {canon_tag}: best={best_score:.4f}@{best_step}", flush=True)
+    return canon_summary
