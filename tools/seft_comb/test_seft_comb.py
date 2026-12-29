@@ -1558,9 +1558,12 @@ class TestV5BlackwellVelAndAWQ(unittest.TestCase):
         mini_dit = _MiniMOSSDiT(dim=64, ffn_dim=128, heads=4, layers=4, text_dim=48, freq_dim=16).eval()
         mini_dit.requires_grad_(False)
         dit_ro = MultiDepthDiTReadout(mini_dit, probe_layers=(0, 2, 3)).eval()
+        neg_4096 = torch.randn(10, 48)
         distiller = FrozenDiTVelocityDistiller(
-            mini_dit, dit_ro, resolution=32, checkpoint_layers=True
+            mini_dit, dit_ro, neg_4096=neg_4096, resolution=32, checkpoint_layers=True
         )
+        self.assertIsNotNone(distiller.neg_ref)
+        self.assertEqual(distiller.neg_len, 10)
 
         # Mixed-length padded batch: lengths 16 and 10
         lens = torch.tensor([16, 10], dtype=torch.long)
@@ -1578,9 +1581,26 @@ class TestV5BlackwellVelAndAWQ(unittest.TestCase):
             loss_oracle, met_oracle = distiller.compute_velocity_loss(
                 s_oracle, y_tea, vmask, lens, t_val=740.0, noise=noise
             )
+        self.assertTrue(met_oracle["cfg_delta"])
         self.assertLess(float(loss_oracle.item()), 1e-5)
         self.assertLess(met_oracle["vel_rmse"], 1e-3)
         self.assertGreater(met_oracle["vel_cos"], 0.99999)
+
+        # Verify CFG-delta mode amplifies text-guidance loss scale strictly ABOVE full-velocity mode!
+        distiller_full = FrozenDiTVelocityDistiller(
+            mini_dit, dit_ro, neg_4096=None, resolution=32, checkpoint_layers=True
+        )
+        s_perturbed = y_tea + 0.15 * torch.randn_like(y_tea)
+        with torch.no_grad():
+            l_cfg, m_cfg = distiller.compute_velocity_loss(
+                s_perturbed, y_tea, vmask, lens, t_val=740.0, noise=noise
+            )
+            l_full, m_full = distiller_full.compute_velocity_loss(
+                s_perturbed, y_tea, vmask, lens, t_val=740.0, noise=noise
+            )
+        self.assertGreater(float(l_cfg.item()), float(l_full.item()))
+        self.assertGreater(m_cfg["vel_rmse"], m_full["vel_rmse"])
+        self.assertLess(m_cfg["vel_cos"], m_full["vel_cos"])
 
         # Gradient flow through checkpointed DiT -> LoRA + 4L head + readout, with ALL DiT & base weights frozen!
         bb = ToyBackbone(64, 64, 2)

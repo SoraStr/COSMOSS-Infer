@@ -1328,7 +1328,7 @@ def train_arm(
 
 
 class FrozenDiTVelocityDistiller(nn.Module):
-    """Differentiable 1-Step Frozen-DiT Velocity Matcher for MOSS-Image text encoders.
+    """Differentiable 1-Step Frozen-DiT CFG-Delta Velocity Matcher for MOSS-Image text encoders.
 
     Directly backpropagates the EXACT 42-layer MOSS DiT spatial cross-attention Jacobian
     into the student text encoder (`LoRA + 4L Head + Readout`) while keeping all 42 DiT
@@ -1336,8 +1336,10 @@ class FrozenDiTVelocityDistiller(nn.Module):
       1. Draws a layout/composition timestep `t in (960, 900, 820, 740, 640, 520)`.
       2. Anchors `x_t` on the exact teacher flow-matching manifold via 1 `no_grad` teacher
          Euler step from `t=1000` -> `sigma(t)` (for `t < 950`, or `x_t = eps` for `t >= 950`).
-      3. Matches student vs teacher DiT velocity `v_DiT(x_t, t, R(c))` with scale-invariant
-         relative-L2 + cosine loss, eliminating the proxy mismatch of isotropic static K/V L2!
+      3. When `neg_4096` (official empty-prompt teacher state `""`) is provided, subtracts the
+         unconditional denoising trunk `v_uncond = v_DiT(x_t, t, R(∅))` (which otherwise carries
+         95-99% of `||v||^2` and dilutes text gradients ~25x) and matches the pure CFG text-
+         guidance delta `Δv = v_DiT(x_t, t, R(c)) - v_uncond`!
     """
 
     def __init__(
@@ -1345,6 +1347,7 @@ class FrozenDiTVelocityDistiller(nn.Module):
         dit,
         dit_readout: MultiDepthDiTReadout,
         *,
+        neg_4096: torch.Tensor | None = None,
         resolution: int = 384,
         timesteps: tuple[float, ...] = (960.0, 900.0, 820.0, 740.0, 640.0, 520.0),
         shift: float = 5.0,
@@ -1362,6 +1365,28 @@ class FrozenDiTVelocityDistiller(nn.Module):
         self.timesteps = tuple(float(t) for t in timesteps)
         self.shift = float(shift)
         self.checkpoint_layers = bool(checkpoint_layers)
+        self._neg_rope_cache: dict[tuple[int, str], torch.Tensor] = {}
+
+        self.neg_ref: torch.Tensor | None = None
+        self.neg_len: int = 0
+        if neg_4096 is not None:
+            dev = next(dit.parameters()).device
+            v_dtype = dit.video_embedder.weight.dtype
+            neg_in = neg_4096.unsqueeze(0) if neg_4096.ndim == 2 else neg_4096
+            neg_in = neg_in.to(device=dev, dtype=torch.float32)
+            vm = torch.ones((1, neg_in.shape[1]), device=dev, dtype=torch.bool)
+            with torch.no_grad():
+                self.neg_ref = self.dit_readout.refine(neg_in, valid_mask=vm).to(v_dtype).detach()
+            self.neg_len = int(self.neg_ref.shape[1])
+
+    def _get_neg_rope(self, batch_size: int, dev: torch.device, v_dtype: torch.dtype) -> torch.Tensor:
+        key = (batch_size, str(dev))
+        if key not in self._neg_rope_cache:
+            rope, _ = build_batched_rope(
+                self.dit, self.latent_h, self.latent_w, [self.neg_len] * batch_size, dev, v_dtype
+            )
+            self._neg_rope_cache[key] = rope
+        return self._neg_rope_cache[key]
 
     def _shifted_sigma(self, t_val: float) -> float:
         s_raw = max(min(t_val / 1000.0, 1.0), 1e-4)
@@ -1408,6 +1433,13 @@ class FrozenDiTVelocityDistiller(nn.Module):
 
             mod_t, head_t = compute_timestep_modulation(self.dit, t_val, dev)
             v_tea = dit_velocity_batch(self.dit, x_t, t_ref, rope, sdpa_mask, mod_t, head_t)
+            v_uncond = None
+            if self.neg_ref is not None:
+                neg_rope = self._get_neg_rope(b, dev, v_dtype)
+                neg_cond = self.neg_ref.to(device=dev, dtype=v_dtype).expand(b, -1, -1)
+                v_uncond = dit_velocity_batch(
+                    self.dit, x_t, neg_cond, neg_rope, None, mod_t, head_t
+                )
 
         # Differentiable student refiner + gradient-checkpointed 42-layer DiT velocity forward!
         s_ref = self.dit_readout.refine(pred_4096, valid_mask=valid_mask)
@@ -1422,14 +1454,27 @@ class FrozenDiTVelocityDistiller(nn.Module):
             checkpoint_layers=self.checkpoint_layers,
         )
 
-        rel_l2 = (v_stu - v_tea).square().mean(dim=(1, 2, 3)) / v_tea.square().mean(
+        full_rel_l2 = (v_stu - v_tea).square().mean(dim=(1, 2, 3)) / v_tea.square().mean(
             dim=(1, 2, 3)
         ).clamp_min(1e-4)
-        cos_sim = F.cosine_similarity(v_stu.flatten(1), v_tea.flatten(1), dim=-1, eps=1e-6)
+        if v_uncond is not None:
+            # Pure CFG text-guidance delta matching: removes the 95-99% unconditional trunk!
+            dv_stu = v_stu - v_uncond
+            dv_tea = v_tea - v_uncond
+            rel_l2 = (dv_stu - dv_tea).square().mean(dim=(1, 2, 3)) / dv_tea.square().mean(
+                dim=(1, 2, 3)
+            ).clamp_min(1e-3)
+            cos_sim = F.cosine_similarity(dv_stu.flatten(1), dv_tea.flatten(1), dim=-1, eps=1e-6)
+        else:
+            rel_l2 = full_rel_l2
+            cos_sim = F.cosine_similarity(v_stu.flatten(1), v_tea.flatten(1), dim=-1, eps=1e-6)
+
         vel_loss = (rel_l2 + 0.25 * (1.0 - cos_sim)).mean()
         return vel_loss, {
             "vel_rmse": float(rel_l2.detach().mean().clamp_min(0.0).sqrt().item()),
             "vel_cos": float(cos_sim.detach().mean().item()),
+            "full_rmse": float(full_rel_l2.detach().mean().clamp_min(0.0).sqrt().item()),
+            "cfg_delta": v_uncond is not None,
             "t_val": float(t_val),
         }
 
@@ -1498,6 +1543,7 @@ def run_dit_velocity_distillation(
     tcfg: TrainConfig,
     *,
     dit_readout: MultiDepthDiTReadout,
+    neg_4096: torch.Tensor | None = None,
     device: str = "cuda",
     arm_tag: str | None = None,
     vel_steps: int = 1200,
@@ -1511,10 +1557,10 @@ def run_dit_velocity_distillation(
     vel_eval_every: int = 200,
     vel_tag_suffix: str = "_vel",
 ) -> dict[str, Any]:
-    """Post-Stage-1 Frozen-DiT 1-Step Velocity Distillation saving sibling `<arm_tag><vel_tag_suffix>`.
+    """Post-Stage-1 Frozen-DiT 1-Step CFG-Delta Velocity Distillation saving `<arm_tag><vel_tag_suffix>`.
 
     Preserves exact Stage-1 LoRA/frozen-base parameter mask (0 full-rank updates -> zero rare-CJK
-    forgetting) while directly aligning the 42-layer MOSS DiT spatial cross-attention Jacobian!
+    forgetting) while directly aligning the 42-layer MOSS DiT CFG text-guidance Jacobian!
     """
     dev = torch.device(device)
     rng = random.Random(tcfg.seed + 5555)
@@ -1525,8 +1571,15 @@ def run_dit_velocity_distillation(
     distiller = FrozenDiTVelocityDistiller(
         dit,
         dit_readout,
+        neg_4096=neg_4096,
         resolution=vel_resolution,
         checkpoint_layers=True,
+    )
+    print(
+        f"VEL_DISTILL_MODE {vel_tag}: cfg_delta={distiller.neg_ref is not None} "
+        f"(neg_len={distiller.neg_len}, res={vel_resolution}, w_vel={w_vel}, "
+        f"w_raw={w_anchor_raw}, w_ref={w_anchor_ref})",
+        flush=True,
     )
 
     vel_head_lr = tcfg.head_lr * vel_lr_scale
@@ -1548,6 +1601,7 @@ def run_dit_velocity_distillation(
         "w_vel": w_vel,
         "w_anchor_raw": w_anchor_raw,
         "w_anchor_ref": w_anchor_ref,
+        "cfg_delta": distiller.neg_ref is not None,
         "source_arm": base_tag,
     }
     write_json(

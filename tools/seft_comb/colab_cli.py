@@ -761,7 +761,7 @@ def cmd_qat(args) -> None:
         dit_probe_layers=resolved_probes,
         sample_probes_per_step=sample_probes,
         length_bucketed=not args.no_length_bucket,
-        balance_lang=not args.no_balance_lang,
+        balance_lang=bool(args.balance_lang and not args.no_balance_lang),
         qat_steps=args.qat_steps,
         qat_lr_scale=args.qat_lr_scale,
         qat_mode=args.qat_mode,
@@ -799,12 +799,55 @@ def cmd_qat(args) -> None:
     print("STANDALONE_QAT_SUMMARY:", qat_summary, flush=True)
 
 
+@torch.no_grad()
+def _load_or_extract_negative_state(
+    cache_dir: Path, work_dir: Path, drive_root: Path
+) -> torch.Tensor:
+    """Obtain exact Qwen3.5-9B teacher state for empty prompt `""` (cached across runs)."""
+    local_neg = cache_dir / "negative_state.safetensors"
+    drive_neg = drive_root / "seft-comb" / "negative_state.safetensors"
+    for cand in (local_neg, drive_neg):
+        if cand.is_file():
+            sd = load_file(str(cand), device="cpu")
+            if "__negative__" in sd:
+                print(f"NEG_STATE_CACHE_HIT: {cand}", flush=True)
+                return sd["__negative__"]
+
+    # Reuse from any existing eval teacher cache in work_dir (instant 0.01s, no 9B load!)
+    if work_dir.is_dir():
+        for cand in sorted(work_dir.glob("*/cond_cache/teacher_eval_*.safetensors")):
+            try:
+                sd = load_file(str(cand), device="cpu")
+                if "__negative__" in sd:
+                    neg = sd["__negative__"]
+                    atomic_write(local_neg, lambda p: save_file({"__negative__": neg}, str(p)))
+                    print(f"NEG_STATE_REUSED_FROM_EVAL: {cand}", flush=True)
+                    return neg
+            except Exception:
+                continue
+
+    # Extract once from pinned Qwen3.5-9B teacher (~12s), then immediately free VRAM!
+    print("NEG_STATE_EXTRACTING: encoding empty prompt '' with Qwen3.5-9B teacher...", flush=True)
+    tok = load_moss_teacher_tokenizer()
+    all_ids = tokenize_moss_prompts(tok, [""])
+    teacher = load_moss_teacher_encoder("cuda")
+    neg = extract_teacher_states_same_length(teacher, all_ids, batch_size=1, verify_parity=False)[0]
+    del teacher
+    _cleanup_gpu()
+    atomic_write(local_neg, lambda p: save_file({"__negative__": neg}, str(p)))
+    if drive_neg.parent.parent.is_dir():
+        drive_neg.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(drive_neg, lambda p: save_file({"__negative__": neg}, str(p)))
+        print(f"NEG_STATE_SAVED: {drive_neg}", flush=True)
+    return neg
+
+
 def cmd_distill_vel(args) -> None:
-    """Run Frozen-DiT 1-step flow-matching velocity distillation on an existing Stage-1 checkpoint.
+    """Run Frozen-DiT 1-step CFG-Delta flow-matching velocity distillation on an existing Stage-1 checkpoint.
 
     Loads the pinned 42-layer MOSS-Image-Base DiT ONCE (shared with MultiDepthDiTReadout -> zero
-    duplicate DiT VRAM) and backprops the exact spatial cross-attention Jacobian into LoRA + 4L
-    Head + Readout while keeping 100% of pretrained backbone weights frozen (zero rare-CJK drift!).
+    duplicate DiT VRAM) and backprops the exact CFG text-guidance Jacobian `Δv = v(c) - v(∅)` into
+    LoRA + 4L Head + Readout while keeping 100% of pretrained backbone weights frozen (zero rare-CJK drift!).
     """
     cache_dir = Path(args.cache_dir)
     if not (cache_dir / "cache_meta.json").is_file():
@@ -820,6 +863,9 @@ def cmd_distill_vel(args) -> None:
         enc_dict["pyramid_taps"] = tuple(enc_dict["pyramid_taps"])
     ecfg = EncoderConfig(**enc_dict)
     tr_raw = dict(cfg_raw.get("train", {}))
+
+    # Extract/load exact empty-prompt teacher state BEFORE loading DiT + Bank so peak VRAM stays minimal!
+    neg_4096 = _load_or_extract_negative_state(cache_dir, Path(args.work_dir), Path(args.drive_root))
 
     cache_dev = _resolve_cache_device(args.cache_device)
     print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
@@ -870,6 +916,7 @@ def cmd_distill_vel(args) -> None:
         out_dir,
         tcfg,
         dit_readout=dit_readout,
+        neg_4096=neg_4096,
         device="cuda",
         arm_tag=args.arm,
         vel_steps=args.vel_steps,
