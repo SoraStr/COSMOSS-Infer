@@ -927,6 +927,7 @@ def cmd_distill_vel(args) -> None:
         w_vel=args.w_vel,
         w_anchor_raw=args.w_anchor_raw,
         w_anchor_ref=args.w_anchor_ref,
+        vel_grad_clip=args.vel_grad_clip,
         vel_eval_every=args.vel_eval_every,
         vel_tag_suffix=args.vel_tag_suffix,
     )
@@ -1276,15 +1277,16 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p3v)
     p3v.add_argument("--trained-dir", nargs="+", default=["/content/seft-comb-work/trained_arms"])
     p3v.add_argument("--arm", required=True, help="Existing trained arm dir name (e.g. v4l_v4_pyramid_bidir4)")
-    p3v.add_argument("--vel-steps", type=int, default=1200)
-    p3v.add_argument("--vel-batch-size", type=int, default=4, help="Micro-batch size (4 on A100, 4-8 on PRO 6000 96G)")
+    p3v.add_argument("--vel-steps", type=int, default=800)
+    p3v.add_argument("--vel-batch-size", type=int, default=4, help="Micro-batch size (4 on A100, 6-8 on PRO 6000 96G)")
     p3v.add_argument("--vel-grad-accum", type=int, default=2)
     p3v.add_argument("--vel-resolution", type=int, default=384, help="Spatial resolution for velocity matching (multiple of 16)")
-    p3v.add_argument("--vel-lr-scale", type=float, default=0.25)
-    p3v.add_argument("--w-vel", type=float, default=1.5)
-    p3v.add_argument("--w-anchor-raw", type=float, default=0.25)
-    p3v.add_argument("--w-anchor-ref", type=float, default=0.50)
-    p3v.add_argument("--vel-eval-every", type=int, default=200)
+    p3v.add_argument("--vel-lr-scale", type=float, default=0.04)
+    p3v.add_argument("--w-vel", type=float, default=1.0)
+    p3v.add_argument("--w-anchor-raw", type=float, default=0.35)
+    p3v.add_argument("--w-anchor-ref", type=float, default=1.0)
+    p3v.add_argument("--vel-grad-clip", type=float, default=0.5)
+    p3v.add_argument("--vel-eval-every", type=int, default=100)
     p3v.add_argument("--vel-tag-suffix", default="_vel")
     p3v.add_argument("--quad-every", type=int, default=4)
     p3v.add_argument("--head-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")

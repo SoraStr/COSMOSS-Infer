@@ -1586,6 +1586,25 @@ class TestV5BlackwellVelAndAWQ(unittest.TestCase):
         self.assertLess(met_oracle["vel_rmse"], 1e-3)
         self.assertGreater(met_oracle["vel_cos"], 0.99999)
 
+        # Verify exact zero gradient at oracle (dv_stu == dv_tea) AND bounded gradient when 1 sample
+        # has dv_tea == 0 (near-unconditional prompt must NOT cause gn explosion!)
+        s_leaf = y_tea.clone().detach().requires_grad_(True)
+        l_zero, _ = distiller.compute_velocity_loss(
+            s_leaf, y_tea, vmask, lens, t_val=740.0, noise=noise
+        )
+        l_zero.backward()
+        self.assertLess(float(s_leaf.grad.abs().max()), 1e-5)
+
+        y_weak = y_tea.clone()
+        y_weak[1, :10] = neg_4096[:10]  # sample 1 has IDENTICAL neg_4096 -> dv_tea[1] == 0!
+        s_weak = (y_weak + 0.05 * torch.randn_like(y_weak)).detach().requires_grad_(True)
+        l_weak, _ = distiller.compute_velocity_loss(
+            s_weak, y_weak, vmask, lens, t_val=740.0, noise=noise
+        )
+        l_weak.backward()
+        self.assertTrue(torch.isfinite(s_weak.grad).all().item())
+        self.assertLess(float(s_weak.grad.norm()), 20.0)
+
         # Verify CFG-delta mode amplifies text-guidance loss scale strictly ABOVE full-velocity mode!
         distiller_full = FrozenDiTVelocityDistiller(
             mini_dit, dit_ro, neg_4096=None, resolution=32, checkpoint_layers=True

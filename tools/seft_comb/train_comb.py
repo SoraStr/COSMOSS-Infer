@@ -1349,7 +1349,7 @@ class FrozenDiTVelocityDistiller(nn.Module):
         *,
         neg_4096: torch.Tensor | None = None,
         resolution: int = 384,
-        timesteps: tuple[float, ...] = (960.0, 900.0, 820.0, 740.0, 640.0, 520.0),
+        timesteps: tuple[float, ...] = (840.0, 740.0, 640.0, 520.0, 420.0),
         shift: float = 5.0,
         checkpoint_layers: bool = True,
     ):
@@ -1454,26 +1454,40 @@ class FrozenDiTVelocityDistiller(nn.Module):
             checkpoint_layers=self.checkpoint_layers,
         )
 
-        full_rel_l2 = (v_stu - v_tea).square().mean(dim=(1, 2, 3)) / v_tea.square().mean(
-            dim=(1, 2, 3)
-        ).clamp_min(1e-4)
+        err_sq = (v_stu - v_tea).square().mean(dim=(1, 2, 3))
+        v_sq = v_tea.square().mean(dim=(1, 2, 3))
+        full_rel_l2 = err_sq.mean() / v_sq.mean().clamp_min(1e-4)
         if v_uncond is not None:
-            # Pure CFG text-guidance delta matching: removes the 95-99% unconditional trunk!
+            # Batch-pooled Tikhonov-stabilized CFG-Delta matching:
+            # 1) Removes the 95-99% unconditional denoising trunk so gradients focus on CFG delta.
+            # 2) Batch-pooled denominator + 2% full-velocity Tikhonov floor + batch-flat cosine
+            #    completely eliminate per-sample 1/||dv_tea||^2 explosions (which caused gn=269)
+            #    while preserving an EXACT zero minimum & zero gradient at dv_stu == dv_tea!
             dv_stu = v_stu - v_uncond
             dv_tea = v_tea - v_uncond
-            rel_l2 = (dv_stu - dv_tea).square().mean(dim=(1, 2, 3)) / dv_tea.square().mean(
-                dim=(1, 2, 3)
-            ).clamp_min(1e-3)
-            cos_sim = F.cosine_similarity(dv_stu.flatten(1), dv_tea.flatten(1), dim=-1, eps=1e-6)
+            dv_sq = dv_tea.square().mean(dim=(1, 2, 3))
+            denom_stable = dv_sq.mean() + 0.02 * v_sq.mean() + 1e-4
+            rel_l2_loss = err_sq.mean() / denom_stable
+            cos_batch = F.cosine_similarity(
+                dv_stu.reshape(1, -1), dv_tea.reshape(1, -1), dim=-1, eps=1e-6
+            ).squeeze(0)
+            vel_loss = rel_l2_loss + 0.25 * (1.0 - cos_batch)
+            # Report pure batch-pooled CFG-Delta RMSE & cosine for clean comparability
+            metric_rel_l2 = err_sq.detach().mean() / dv_sq.detach().mean().clamp_min(1e-4)
+            metric_cos = cos_batch.detach()
         else:
-            rel_l2 = full_rel_l2
-            cos_sim = F.cosine_similarity(v_stu.flatten(1), v_tea.flatten(1), dim=-1, eps=1e-6)
+            rel_l2_loss = full_rel_l2
+            cos_batch = F.cosine_similarity(
+                v_stu.reshape(1, -1), v_tea.reshape(1, -1), dim=-1, eps=1e-6
+            ).squeeze(0)
+            vel_loss = rel_l2_loss + 0.25 * (1.0 - cos_batch)
+            metric_rel_l2 = full_rel_l2.detach()
+            metric_cos = cos_batch.detach()
 
-        vel_loss = (rel_l2 + 0.25 * (1.0 - cos_sim)).mean()
         return vel_loss, {
-            "vel_rmse": float(rel_l2.detach().mean().clamp_min(0.0).sqrt().item()),
-            "vel_cos": float(cos_sim.detach().mean().item()),
-            "full_rmse": float(full_rel_l2.detach().mean().clamp_min(0.0).sqrt().item()),
+            "vel_rmse": float(metric_rel_l2.clamp_min(0.0).sqrt().item()),
+            "vel_cos": float(metric_cos.item()),
+            "full_rmse": float(full_rel_l2.detach().clamp_min(0.0).sqrt().item()),
             "cfg_delta": v_uncond is not None,
             "t_val": float(t_val),
         }
@@ -1546,15 +1560,16 @@ def run_dit_velocity_distillation(
     neg_4096: torch.Tensor | None = None,
     device: str = "cuda",
     arm_tag: str | None = None,
-    vel_steps: int = 1200,
+    vel_steps: int = 800,
     vel_batch_size: int = 4,
     vel_grad_accum: int = 2,
     vel_resolution: int = 384,
-    vel_lr_scale: float = 0.25,
-    w_vel: float = 1.5,
-    w_anchor_raw: float = 0.25,
-    w_anchor_ref: float = 0.50,
-    vel_eval_every: int = 200,
+    vel_lr_scale: float = 0.04,
+    w_vel: float = 1.0,
+    w_anchor_raw: float = 0.35,
+    w_anchor_ref: float = 1.0,
+    vel_grad_clip: float = 0.5,
+    vel_eval_every: int = 100,
     vel_tag_suffix: str = "_vel",
 ) -> dict[str, Any]:
     """Post-Stage-1 Frozen-DiT 1-Step CFG-Delta Velocity Distillation saving `<arm_tag><vel_tag_suffix>`.
@@ -1577,8 +1592,9 @@ def run_dit_velocity_distillation(
     )
     print(
         f"VEL_DISTILL_MODE {vel_tag}: cfg_delta={distiller.neg_ref is not None} "
-        f"(neg_len={distiller.neg_len}, res={vel_resolution}, w_vel={w_vel}, "
-        f"w_raw={w_anchor_raw}, w_ref={w_anchor_ref})",
+        f"(neg_len={distiller.neg_len}, res={vel_resolution}, lr_scale={vel_lr_scale}, "
+        f"head_lr={tcfg.head_lr * vel_lr_scale:.2e}, bb_lr={tcfg.backbone_lr * vel_lr_scale:.2e}, "
+        f"w_vel={w_vel}, w_raw={w_anchor_raw}, w_ref={w_anchor_ref}, clip={vel_grad_clip})",
         flush=True,
     )
 
@@ -1651,7 +1667,7 @@ def run_dit_velocity_distillation(
     for step in range(1, vel_steps + 1):
         model.train()
         for pg in optim.param_groups:
-            pg["lr"] = cosine_lr(step - 1, vel_steps, pg["base_lr"], warmup_ratio=0.06)
+            pg["lr"] = cosine_lr(step - 1, vel_steps, pg["base_lr"], warmup_ratio=0.10)
 
         optim.zero_grad(set_to_none=True)
         agg_vel = agg_raw = agg_ref = agg_vrmse = agg_vcos = 0.0
@@ -1708,13 +1724,16 @@ def run_dit_velocity_distillation(
             agg_vrmse += vmet["vel_rmse"] / vel_grad_accum
             agg_vcos += vmet["vel_cos"] / vel_grad_accum
 
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip))
-        optim.step()
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), vel_grad_clip))
+        skipped = not math.isfinite(grad_norm) or grad_norm > 50.0
+        if not skipped:
+            optim.step()
 
-        if step == 1 or step % 25 == 0 or step == vel_steps:
+        if step == 1 or step % 25 == 0 or step == vel_steps or skipped:
+            sk_str = " [SKIPPED_SPIKE]" if skipped else ""
             print(
                 f"[{vel_tag}] step {step}/{vel_steps} vel={agg_vel:.4f} (rmse={agg_vrmse:.4f} cos={agg_vcos:.4f}) "
-                f"raw={agg_raw:.4f} ref={agg_ref:.4f} gn={grad_norm:.2f} ({time.perf_counter() - t_start:.1f}s)",
+                f"raw={agg_raw:.4f} ref={agg_ref:.4f} gn={grad_norm:.2f}{sk_str} ({time.perf_counter() - t_start:.1f}s)",
                 flush=True,
             )
 
@@ -1725,6 +1744,7 @@ def run_dit_velocity_distillation(
                 best_score = sc
                 best_step = step
                 atomic_write(best_path, lambda p: save_file(model.trainable_state_dict(), str(p)))
+            print(f"    -> score={sc:.4f} (best={best_score:.4f}@{best_step})", flush=True)
             write_json(vel_dir / "history.json", history)
 
     model.load_trainable_state_dict(load_file(str(best_path), device=str(dev)))
