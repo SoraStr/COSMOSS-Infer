@@ -338,6 +338,8 @@ def apply_backbone_adaptation(backbone: nn.Module, cfg: EncoderConfig) -> dict[s
                         wrapped += 1
         if hasattr(backbone, "norm"):
             for p in backbone.norm.parameters():
+                if p.dtype != torch.float32:
+                    p.data = p.data.float()
                 p.requires_grad_(True)
     elif cfg.backbone_mode == "frozen":
         pass

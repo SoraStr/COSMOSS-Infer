@@ -43,9 +43,71 @@ OCR_PROMPT = (
 FOIL_PROMPT = ASK_PREFIX + "A large purple submarine is clearly visible in the picture."
 
 
+# Built-in zero-dependency Traditional -> Simplified equivalence table for diagnostic OCR triage
+# (never alters strict `banner_ok` / `ocr_exact`, only adds `ocr_s2t_equiv` & `ocr_status`!).
+_TRAD_TO_SIMP = str.maketrans(
+    {
+        "嵐": "岚",
+        "紙": "纸",
+        "鳶": "鸢",
+        "驛": "驿",
+        "雲": "云",
+        "瀾": "澜",
+        "鶴": "鹤",
+        "實": "实",
+        "風": "风",
+        "錦": "锦",
+        "繡": "绣",
+        "園": "园",
+        "書": "书",
+        "畫": "画",
+        "燈": "灯",
+        "壺": "壶",
+        "鐘": "钟",
+        "銀": "银",
+        "藍": "蓝",
+        "紅": "红",
+        "綠": "绿",
+        "黃": "黄",
+        "點": "点",
+        "語": "语",
+        "開": "开",
+        "門": "门",
+        "東": "东",
+        "國": "国",
+        "學": "学",
+        "時": "时",
+        "華": "华",
+        "龍": "龙",
+        "鳳": "凤",
+        "靜": "静",
+        "韻": "韵",
+        "廣": "广",
+        "樓": "楼",
+        "橋": "桥",
+        "島": "岛",
+        "嶺": "岭",
+        "峽": "峡",
+        "灣": "湾",
+        "濱": "滨",
+        "濤": "涛",
+        "漁": "渔",
+        "葉": "叶",
+        "蓮": "莲",
+        "蘭": "兰",
+        "藝": "艺",
+        "館": "馆",
+    }
+)
+
+
 def clean_text(text: str) -> str:
     s = unicodedata.normalize("NFKC", text).strip().strip("\"'“”‘’「」『』`")
     return re.sub(r"\s+", "", s)
+
+
+def normalize_cjk_s2t(text: str) -> str:
+    return clean_text(text).translate(_TRAD_TO_SIMP)
 
 
 def edit_similarity(actual: str, ref: str) -> float:
@@ -130,7 +192,12 @@ def score_row_answers(row: dict[str, Any], answers: dict[str, Any]) -> dict[str,
             out["count_ok"] and out["color_ok"] and out["placement_ok"] and q_ok
         )
     if has_text:
-        out["ocr_exact"] = per_check_bin.get("banner", 0)
+        ocr_raw = str(answers.get("ocr", ""))
+        exact = int(per_check_bin.get("banner", 0))
+        s2t_ok = int(normalize_cjk_s2t(ocr_raw) == normalize_cjk_s2t(target_text))
+        out["ocr_exact"] = exact
+        out["ocr_s2t_equiv"] = s2t_ok
+        out["ocr_status"] = "exact" if exact else ("s2t_equiv" if s2t_ok else "corrupt")
         out["ocr_sim"] = per_check_soft.get("banner", 0.0)
     return out
 

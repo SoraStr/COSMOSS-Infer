@@ -311,7 +311,7 @@ const TeTensor* find_qwen35_text_tensor(std::string_view name) {
   return it != t.end() && it->name == name ? &*it : nullptr;
 }
 
-void check_supported_bundle(const fs::path& dir) {
+void check_supported_bundle(const fs::path& dir, bool require_text_encoder) {
   if (!util::file_info(dir).directory()) throw IndexError(path_utf8(dir) + ": not a directory");
 
   // Class names only describe what was found: a folder whose architecture fields all match is accepted whatever its
@@ -356,8 +356,8 @@ void check_supported_bundle(const fs::path& dir) {
     add(!cls.empty() && cls != "MOSSImageTransformer" ? "transformer " + cls : "", std::move(diffs));
   }
 
-  const json::Value te = required("text_encoder/config.json");
-  {
+  if (require_text_encoder) {
+    const json::Value te = required("text_encoder/config.json");
     std::vector<std::string> diffs;
     const json::Value* tc = te.find("text_config");
     if (tc == nullptr || !tc->is_object()) {

@@ -37,6 +37,7 @@ from .quant_mlx import (
     pack_seft_to_mlx,
     quantize_tensor_rtn_np,
     quantize_tensor_seft_np,
+    resolve_embedding_quant_bits,
     resolve_module_quant_bits,
 )
 
@@ -332,7 +333,7 @@ def convert_to_mlx_weights(
                     mod_path, keep_readout_fp16=keep_readout_fp16, mixed_precision=mixed_precision
                 )
                 if is_lin
-                else (4 if is_emb else 16)
+                else (resolve_embedding_quant_bits(mixed_precision) if is_emb else 16)
             )
             if mod_bits in (4, 8) and (is_lin or is_emb) and arr.ndim == 2 and arr.shape[1] % group_size == 0:
                 if is_lin and quantize_method in ("seft_jacobian", "seft_gn") and k in clean_sens:
@@ -417,6 +418,47 @@ def convert_to_mlx_weights(
     return mlx_weights, quant_info
 
 
+def apply_awq_scales_np(
+    merged_f32: dict[str, Any],
+    awq_scales: dict[str, Any],
+) -> int:
+    """Fold saved PyTorch AWQ MLP smoothing scales (`backbone.layers.{i}.s_in` & `.s_mid`) into
+    merged weights BEFORE MLX quantization (exact mirror of `calibrate_and_apply_awq_mlp_smoothing`).
+    """
+    folded = 0
+    layer_indices = sorted(
+        {
+            int(k.split(".")[2])
+            for k in awq_scales
+            if k.startswith("backbone.layers.") and k.endswith((".s_in", ".s_mid"))
+        }
+    )
+    for idx in layer_indices:
+        k_in = f"backbone.layers.{idx}.s_in"
+        if k_in in awq_scales:
+            s_in = _to_f32_np(awq_scales[k_in])
+            kn = f"backbone.layers.{idx}.post_attention_layernorm.weight"
+            kg = f"backbone.layers.{idx}.mlp.gate_proj.weight"
+            ku = f"backbone.layers.{idx}.mlp.up_proj.weight"
+            if kn in merged_f32 and kg in merged_f32:
+                nw = _to_f32_np(merged_f32[kn])
+                merged_f32[kn] = (np.float32(1.0) + nw) / s_in - np.float32(1.0)
+                merged_f32[kg] = mx.array(_to_f32_np(merged_f32[kg]) * s_in[None, :], dtype=mx.float32).astype(mx.bfloat16)
+                if ku in merged_f32:
+                    merged_f32[ku] = mx.array(_to_f32_np(merged_f32[ku]) * s_in[None, :], dtype=mx.float32).astype(mx.bfloat16)
+                folded += 1
+        k_mid = f"backbone.layers.{idx}.s_mid"
+        if k_mid in awq_scales:
+            s_mid = _to_f32_np(awq_scales[k_mid])
+            ku = f"backbone.layers.{idx}.mlp.up_proj.weight"
+            kd = f"backbone.layers.{idx}.mlp.down_proj.weight"
+            if ku in merged_f32 and kd in merged_f32:
+                merged_f32[ku] = mx.array(_to_f32_np(merged_f32[ku]) / s_mid[:, None], dtype=mx.float32).astype(mx.bfloat16)
+                merged_f32[kd] = mx.array(_to_f32_np(merged_f32[kd]) * s_mid[None, :], dtype=mx.float32).astype(mx.bfloat16)
+                folded += 1
+    return folded
+
+
 def export_bundle(
     *,
     base_model: str | Path,
@@ -424,6 +466,7 @@ def export_bundle(
     output_dir: str | Path,
     quantize: str = "none",
     sensitivities_path: str | Path | None = None,
+    awq_scales_path: str | Path | None = None,
     group_size: int = 64,
     quantize_embeddings: bool = True,
     keep_readout_fp16: bool = True,
@@ -463,6 +506,15 @@ def export_bundle(
 
     merged_f32, merge_stats = merge_checkpoint_weights_np(base_weights, delta_weights, encoder_cfg)
     del base_weights, delta_weights
+
+    # Optional zero-overhead AWQ activation-aware MLP smoothing fold (matches Colab awq_rtn/awq_seft_gn!)
+    awq_folded = 0
+    eff_awq_path = Path(awq_scales_path).expanduser().resolve() if awq_scales_path else (arm_path / "awq_scales.safetensors")
+    if eff_quant != "none" and eff_awq_path.is_file() and (awq_scales_path is not None or eff_mixed in ("gdn_attn_head_int8", "gdn_attn_head_emb_int8")):
+        awq_lazy = mx.load(str(eff_awq_path))
+        awq_folded = apply_awq_scales_np(merged_f32, awq_lazy)
+        del awq_lazy
+    merge_stats["awq_scales_folded"] = awq_folded
 
     sens_lazy = None
     if sensitivities_path is not None:
@@ -563,8 +615,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--arm-dir", required=True, help="Colab trained arm dir containing config.json + best_delta.safetensors")
     p.add_argument("--output", required=True, help="Destination MLX bundle directory")
     p.add_argument("--quantize", choices=["auto", "none", "rtn", "seft_jacobian", "seft_gn"], default="auto")
-    p.add_argument("--mixed-precision", choices=["auto", "none", "attn_head_int8"], default="auto")
+    p.add_argument("--mixed-precision", choices=["auto", *VALID_MIXED_PROFILES], default="auto")
     p.add_argument("--sensitivities", help="Optional sensitivities_{seft_jacobian|seft_gn}.safetensors (auto-detected in --arm-dir if present)")
+    p.add_argument("--awq-scales", help="Optional awq_scales.safetensors for zero-overhead AWQ MLP channel smoothing")
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--no-quantize-embeddings", action="store_true")
     p.add_argument(
@@ -583,6 +636,7 @@ def main(argv: list[str] | None = None) -> None:
         output_dir=a.output,
         quantize=a.quantize,
         sensitivities_path=a.sensitivities,
+        awq_scales_path=a.awq_scales,
         group_size=a.group_size,
         quantize_embeddings=not a.no_quantize_embeddings,
         keep_readout_fp16=not a.quantize_readout,

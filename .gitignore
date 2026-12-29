@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 tests/golden/**/*.npy
 tests/reference_images/*.npy
+.DS_Store

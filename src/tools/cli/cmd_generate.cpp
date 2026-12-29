@@ -1,6 +1,7 @@
 // `moss-infer generate`: prompt or parameters.json -> PNG (and optionally the final latents and a JSON report).
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
@@ -70,7 +71,7 @@ constexpr const char* kUsage =
     "layout) instead of the bundle's, or from a GGUF file (Q8_0, Q6_K, Q5_K, Q5_1, Q5_0, Q4_K, Q4_1, Q4_0, BF16, F16),\n"
     "converted once into INT8 ConvRot (--tier high; bf16 for --tier reference from BF16 / F16 / F32 only) and kept in\n"
     "--cache-dir;\n"
-    "--te loads an INT8 ConvRot / W4A8 text encoder file, --vae a FLUX.2 VAE file (e.g. the full decoder); the tokenizer\n"
+    "--te loads an INT8 ConvRot / W4A8 text encoder file (or \"none\" to skip text_encoder/ when using external conditioning), --vae a FLUX.2 VAE file (e.g. the full decoder); the tokenizer\n"
     "and configs always come from --model. --preview rewrites a latent preview PNG (no VAE) every N steps.\n"
     "--tier (required): reference = the DiT's bf16 GEMMs, exact attention; high = the loaded DiT's GEMMs (INT8 or bf16)\n"
     "+ 8-bit attention; turbo = an INT4 ConvRot or NVFP4 DiT (--dit) + 8-bit attention. A tier the loaded models cannot\n"
@@ -296,7 +297,8 @@ int run_check(pipeline::PipelineOptions options, const pipeline::Request& req, c
     if (!r->gguf_pending) {
       const planner::HardwareProfile rates = api::stored_rates(options.cache_dir);
       const api::Estimate e = api::estimate_of(
-          api::generate_segments(r->plan, rates, api::HeldModels{}, api::model_bytes(req.model, options.text_encoder_file, options.vae_file),
+          api::generate_segments(r->plan, rates, api::HeldModels{},
+                                 api::model_bytes(req.model, options.text_encoder_file, options.vae_file, options.skip_text_encoder),
                                  api::job_shape(req)),
           r->plan, rates);
       estimate_json = api::estimate_json(e);
@@ -469,7 +471,17 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--te-host-pin") options.te_host_pin = planner::parse_te_host_pin(v);
       else if (f == "--dit-blocks") options.block_path = moss_dit::parse_block_path(v);
       else if (f == "--dit") options.dit_file = path_arg(v, f);
-      else if (f == "--te") options.text_encoder_file = path_arg(v, f);
+      else if (f == "--te") {
+        std::string lower = v;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower == "none") {
+          options.skip_text_encoder = true;
+          options.text_encoder_file.clear();
+        } else {
+          options.skip_text_encoder = false;
+          options.text_encoder_file = path_arg(v, f);
+        }
+      }
       else if (f == "--vae") options.vae_file = path_arg(v, f);
       else if (f == "--preview") preview_png = path_arg(v, f);
       else if (f == "--preview-every") preview_every = to_int32(f, v);
@@ -593,7 +605,8 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   pipeline::GenerateControl control;
   control.cancel = &g_cancel;
   // The estimate before each image (api/progress_model.h): rates and the warm / cold record as an engine keeps them.
-  const api::ModelBytes model_bytes = api::model_bytes(req.model, options.text_encoder_file, options.vae_file);
+  const api::ModelBytes model_bytes =
+      api::model_bytes(req.model, options.text_encoder_file, options.vae_file, options.skip_text_encoder);
   planner::HardwareProfile rates = api::stored_rates(options.cache_dir);
   api::HeldModels held;
   api::JobShape shape;

@@ -336,7 +336,7 @@ typedef struct mi_engine_params {
   /* Component files used instead of the bundle's folders (MI_CAP_MODEL_FILES); the tokenizer and configs always come
    * from model_path. UTF-8; NULL or "" = the bundle's. A given file must exist. */
   const char* dit_file;            /* single-file DiT: INT8 ConvRot, mixed INT8/bf16 or bf16 (ComfyUI layout) */
-  const char* text_encoder_file;   /* INT8 ConvRot or W4A8 Qwen3.5 text encoder */
+  const char* text_encoder_file;   /* INT8 ConvRot or W4A8 Qwen3.5 text encoder, or "none" for external conditioning (mi_conditioning_import) */
   const char* vae_file;            /* single FLUX.2 VAE file */
   mi_tier tier;                    /* required: REFERENCE, HIGH or TURBO (the default MI_TIER_AUTO is refused) */
   mi_attention attention;          /* default MI_ATTENTION_DEFAULT */

@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -150,6 +151,13 @@ mi_block_path to_block_path(moss_dit::BlockPath path) {
   return MI_BLOCK_PATH_DEFAULT;
 }
 
+bool is_none_sentinel(const char* utf8) {
+  if (utf8 == nullptr) return false;
+  std::string s(utf8);
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s == "none";
+}
+
 // The bundle directory `p` names, after the format checks.
 fs::path model_dir(const mi_engine_params& p) {
   if (p.model_path == nullptr || *p.model_path == '\0') throw std::invalid_argument("model_path is required.");
@@ -163,7 +171,9 @@ fs::path model_dir(const mi_engine_params& p) {
     unknown("model_format", static_cast<int>(p.model_format));
   }
   if (!info.directory()) throw std::invalid_argument("model bundle not found: " + std::string(p.model_path));
+  const bool skip_te = is_none_sentinel(p.text_encoder_file);
   for (const char* component : {"text_encoder", "tokenizer", "transformer", "vae"}) {
+    if (skip_te && std::strcmp(component, "text_encoder") == 0) continue;
     if (!util::file_info(path / component).directory()) {
       throw ModelError("not a MOSS-Image bundle (no " + std::string(component) + "/ directory): " + std::string(p.model_path));
     }
@@ -683,7 +693,11 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
     return utf8 != nullptr && *utf8 != '\0' ? existing_file(utf8, name) : fs::path();
   };
   o.dit_file = component(p.dit_file, "dit_file");
-  o.text_encoder_file = component(p.text_encoder_file, "text_encoder_file");
+  if (is_none_sentinel(p.text_encoder_file)) {
+    o.skip_text_encoder = true;
+  } else {
+    o.text_encoder_file = component(p.text_encoder_file, "text_encoder_file");
+  }
   o.vae_file = component(p.vae_file, "vae_file");
   o.tier = to_tier(p.tier);
   o.attention = to_attention(p.attention);
@@ -918,7 +932,7 @@ PipelineAdapter::PipelineAdapter(const mi_engine_params& params, bool plan_only)
   options.plan_only = plan_only;
   impl_->time_embedding = options.time_embedding_file;
   impl_->cache_dir = options.cache_dir;
-  impl_->model_bytes = model_bytes(impl_->model, options.text_encoder_file, options.vae_file);
+  impl_->model_bytes = model_bytes(impl_->model, options.text_encoder_file, options.vae_file, options.skip_text_encoder);
   backend::load_cublaslt();  // before any CUDA work: no usable copy is CudaLibraryError (MI_ERR_CUDA), with every candidate
   const backend::ScopedCurrentContext restore;  // the caller's CUDA context is current again on return
   int count = 0;

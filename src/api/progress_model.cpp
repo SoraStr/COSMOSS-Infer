@@ -100,9 +100,9 @@ JobShape job_shape(const pipeline::Request& q) {
 }
 
 ModelBytes model_bytes(const std::filesystem::path& model, const std::filesystem::path& text_encoder_file,
-                       const std::filesystem::path& vae_file) {
+                       const std::filesystem::path& vae_file, bool skip_text_encoder) {
   ModelBytes b;
-  b.text_encoder = weight_bytes(text_encoder_file, model / "text_encoder");
+  b.text_encoder = skip_text_encoder ? 0 : weight_bytes(text_encoder_file, model / "text_encoder");
   b.vae = weight_bytes(vae_file, model / "vae");
   return b;
 }

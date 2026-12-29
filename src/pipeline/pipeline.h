@@ -301,6 +301,9 @@ struct PipelineOptions {
   std::filesystem::path dit_file;
   std::filesystem::path text_encoder_file;
   std::filesystem::path vae_file;
+  // Skip opening/indexing the bundle's text_encoder/ completely (set when text_encoder_file / --te is "none"):
+  // allows external encoders (e.g. Qwen3.5-0.8B via mi_conditioning_import) to run with zero 9B weights on disk.
+  bool skip_text_encoder = false;
   // P6 step 41: a step-embedder replacement (moss_dit::load_time_embedding, e.g. a distill bundle's
   // time_embedding.safetensors) applied to whichever DiT is loaded, computed in fp32 (MossDit::set_time_embedding).
   // Read when the pipeline is constructed (moss_dit::DistillError for a bad file).

@@ -647,7 +647,7 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
   const auto name = [](const std::string& p) { return util::path_utf8(util::path_from_utf8(p).filename()); };
   m.models.push_back({"bundle", util::path_utf8(util::path_key(q.model).filename()), ""});
   if (!r.dit_source.empty()) m.models.push_back({"dit", name(r.dit_source), ""});
-  if (!r.te_source.empty()) m.models.push_back({"text_encoder", name(r.te_source), ""});
+  if (!r.te_source.empty() && r.te_source != "none") m.models.push_back({"text_encoder", name(r.te_source), ""});
   if (!r.vae_source.empty()) m.models.push_back({"vae", name(r.vae_source), ""});
   m.prompt = q.prompt;
   m.negative_prompt = q.negative_prompt;
@@ -878,8 +878,8 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   DitSource& src = m.dit_source(b, tm.index_load_s);
   const TeSource& tes = m.te_source(b, tm.index_load_s);
   const VaeSource& vs = m.vae_source(b, tm.index_load_s);
-  r.te_source = util::path_utf8(tes.path);
-  r.te_precision = qwen35_text::precision_name(tes.precision);
+  r.te_source = tes.disabled ? "none" : util::path_utf8(tes.path);
+  r.te_precision = tes.disabled ? "external" : qwen35_text::precision_name(tes.precision);
   r.vae_source = util::path_utf8(vs.path);
   r.dit_source = util::path_utf8(src.path);
   r.dit_linears = src.linears;
@@ -981,7 +981,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
           "has no LoRA side-branch kernels; use tier high (INT8 ConvRot) or tier reference");
     }
     r.tier = planner::resolve_tier(m.options.tier, m.options.attention, src.precision, supported,
-                                   tes.precision != qwen35_text::Precision::kBF16,
+                                   !tes.disabled && tes.precision != qwen35_text::Precision::kBF16,
                                    src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available(),
                                    exact_when_no_q8);
     if (lora_requested) r.tier.reason += "; runtime LoRAs active";
@@ -1234,8 +1234,12 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   in.request.weights_cached = m.weights_cached();
   in.request.dit_weights_cached = m.dit_weights_cached();
   in.request.vae_resident = needed_vae + held_vae > 0;
+  if (tes.disabled && !te_lengths.empty()) {
+    throw std::invalid_argument(
+        "text encoder is disabled (text_encoder_file=\"none\"); provide external conditionings via mi_conditioning_import or remove text_encoder_file=\"none\".");
+  }
   in.workspaces.text_encoder = [&](planner::TeResidency residency, int buffers) {
-    return m.te_workspace(tes, te_lengths, m.te_options(tes, residency, buffers, false)) + c.vision_bytes;
+    return tes.disabled ? std::size_t{0} : (m.te_workspace(tes, te_lengths, m.te_options(tes, residency, buffers, false)) + c.vision_bytes);
   };
   in.workspaces.denoise = c.denoise;
   if (need_decoder) {
@@ -1258,11 +1262,11 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   // the baseline, so they count once).
   if (!merge_key.empty()) in.workspaces.host_buffers += moss_dit::MossDit::pristine_bytes(*m.lora_stack, src.quant.get());
   in.caps.te_max_buffers = 2;
-  in.caps.te_ring_bytes = Impl::te_host(tes, m.te_options(tes, planner::TeResidency::kStreamed, 2, false));
-  in.caps.te_host_resident = true;
-  in.caps.te_host_pinned = !tes.pin_failed;
-  in.caps.te_host_pageable = !tes.model;  // a quantized encoder held in RAM is always pinned (te_options)
-  in.caps.te_quantized = tes.model != nullptr;
+  in.caps.te_ring_bytes = tes.disabled ? 0 : Impl::te_host(tes, m.te_options(tes, planner::TeResidency::kStreamed, 2, false));
+  in.caps.te_host_resident = !tes.disabled;
+  in.caps.te_host_pinned = !tes.disabled && !tes.pin_failed;
+  in.caps.te_host_pageable = !tes.disabled && !tes.model;  // a quantized encoder held in RAM is always pinned (te_options)
+  in.caps.te_quantized = !tes.disabled && tes.model != nullptr;
   in.caps.te_pin = m.options.te_host_pin;
   if (tes.pin_failed) {
     r.te_note = "pinning disabled for this text encoder after a failed pinned allocation (until "
@@ -1780,6 +1784,14 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
       ++r.te_cache_hits;
     } else if (need_dit) {
       missing.push_back(i);
+    }
+  }
+  if (tes.disabled && !missing.empty()) {
+    if (preload) {
+      missing.clear();
+    } else {
+      throw std::invalid_argument(
+          "cannot encode prompt when text_encoder_file is \"none\"; use Session + mi_conditioning_import for external text encoders.");
     }
   }
   r.te_skipped = missing.empty();

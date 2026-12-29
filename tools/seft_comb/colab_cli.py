@@ -25,6 +25,8 @@ from safetensors.torch import load_file, save_file
 
 from .batched_render import (
     atomic_write,
+    load_moss_component,
+    load_pinned_pipeline_module,
     render_jobs_batched,
     sha256_file,
     write_json,
@@ -40,6 +42,7 @@ from .comb_encoder import (
 from .factorial_eval import (
     analyze_arms_comparison,
     build_factorial_roster,
+    build_hard_wild_roster,
     build_wild_sanity_roster,
     format_spectrum_summary,
     select_minimax_probe_menu,
@@ -47,7 +50,9 @@ from .factorial_eval import (
 from .liquid_h6_eval import encode_liquid_h6_for_rows
 from .quantize_seft import (
     VALID_MIXED_PROFILES,
+    VALID_QAT_MODES,
     apply_fake_int4_quantization,
+    calibrate_and_apply_awq_mlp_smoothing,
     collect_output_edit_gn_sensitivities,
     collect_paired_edit_sensitivities,
     select_balanced_calib_quads,
@@ -60,7 +65,14 @@ from .seft_data import (
     load_moss_teacher_tokenizer,
     tokenize_moss_prompts,
 )
-from .train_comb import TrainConfig, build_multidepth_readout, train_arm
+from .train_comb import (
+    MultiDepthDiTReadout,
+    TrainConfig,
+    build_multidepth_readout,
+    run_dit_velocity_distillation,
+    run_ste_qat_phase,
+    train_arm,
+)
 from .vlm_judge import evaluate_render_dir
 
 
@@ -70,6 +82,16 @@ def _cleanup_gpu() -> None:
         torch.cuda.empty_cache()
 
 
+def _gpu_capabilities() -> tuple[bool, int, int, float]:
+    """Return (is_blackwell, major, minor, vram_gb) for active CUDA device."""
+    if not torch.cuda.is_available():
+        return False, 0, 0, 0.0
+    props = torch.cuda.get_device_properties(0)
+    major, minor = int(props.major), int(props.minor)
+    vram_gb = float(props.total_memory) / (2**30)
+    return major >= 10, major, minor, vram_gb
+
+
 def _configure_cuda_accel(enable_tf32: bool = True) -> None:
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = enable_tf32
@@ -77,17 +99,42 @@ def _configure_cuda_accel(enable_tf32: bool = True) -> None:
         torch.backends.cudnn.benchmark = True
         if enable_tf32:
             torch.set_float32_matmul_precision("high")
+        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+            torch.backends.cuda.enable_flash_sdp(True)
+        if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
+        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(True)
+        is_bw, major, minor, vram_gb = _gpu_capabilities()
+        if major >= 9 and hasattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction"):
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+        if is_bw:
+            print(
+                f"BLACKWELL_ACCEL: sm{major}{minor} ({vram_gb:.1f} GiB) -> "
+                f"cudnn_sdp=True, bf16_fast_red=True, tf32={enable_tf32}",
+                flush=True,
+            )
 
 
 def _resolve_cache_device(mode: str) -> str:
     if mode in ("cpu", "cuda"):
         return mode
-    # Auto: place TeacherFeatureBank (~9-16 GiB) directly on GPU when VRAM >= 60 GiB (PRO 6000 96G / A100-80G)
-    if torch.cuda.is_available():
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
-        if vram_gb >= 60.0:
-            return "cuda"
+    # Auto: place TeacherFeatureBank (~12-16 GiB) directly on GPU VRAM on >=85 GiB cards
+    # (RTX PRO 6000 Blackwell 96 GB), keeping 80 GB A100 safely on pinned CPU RAM.
+    _, _, _, vram_gb = _gpu_capabilities()
+    if vram_gb >= 85.0:
+        return "cuda"
     return "cpu"
+
+
+def _resolve_eval_batches(dit_batch: int, vae_batch: int, judge_batch: int) -> tuple[int, int, int]:
+    """Auto-scale render/judge batch sizes on 96 GiB Blackwell GPUs when set to 0."""
+    is_bw, _, _, vram_gb = _gpu_capabilities()
+    big_bw = is_bw and vram_gb >= 85.0
+    eff_dit = dit_batch if dit_batch > 0 else (16 if big_bw else 8)
+    eff_vae = vae_batch if vae_batch > 0 else (8 if big_bw else 4)
+    eff_judge = judge_batch if judge_batch > 0 else (48 if big_bw else 24)
+    return eff_dit, eff_vae, eff_judge
 
 
 def _runtime_info() -> dict[str, Any]:
@@ -97,15 +144,27 @@ def _runtime_info() -> dict[str, Any]:
         "cuda": torch.version.cuda,
     }
     if torch.cuda.is_available():
+        is_bw, major, minor, vram_gb = _gpu_capabilities()
         info["gpu"] = torch.cuda.get_device_name(0)
-        info["vram_gb"] = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 2)
+        info["sm_cap"] = f"sm{major}{minor}"
+        info["is_blackwell"] = is_bw
+        info["vram_gb"] = round(vram_gb, 2)
+        if hasattr(torch.backends.cuda, "cudnn_sdp_enabled"):
+            info["cudnn_sdp"] = bool(torch.backends.cuda.cudnn_sdp_enabled())
     return info
 
 
-def _build_eval_rows(families: list[int], include_wild: bool = True, full_256: bool = False):
+def _build_eval_rows(
+    families: list[int],
+    include_wild: bool = True,
+    include_hard_wild: bool = False,
+    full_256: bool = False,
+):
     rows = build_factorial_roster(families=tuple(families), full_256=full_256)
     if include_wild:
         rows = rows + build_wild_sanity_roster()
+    if include_hard_wild:
+        rows = rows + build_hard_wild_roster()
     return rows
 
 
@@ -156,10 +215,11 @@ def _encode_student_for_rows(
     ablate_slots: bool = False,
     batch_size: int = 16,
     save_sensitivities_path: Path | None = None,
+    save_awq_scales_path: Path | None = None,
     keep_readout_fp16: bool = True,
     mixed_precision: str = "none",
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Load trained arm checkpoint, optionally apply SEFT INT4/INT8 quantization or do(slot=0),
+    """Load trained arm checkpoint, optionally apply AWQ/SEFT INT4/INT8 quantization or do(slot=0),
     and encode all eval prompts to [S_i, 4096] BF16 on CPU.
     """
     cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
@@ -200,19 +260,43 @@ def _encode_student_for_rows(
         "ablate_slots": ablate_slots,
     }
 
-    if eff_quant in ("rtn", "seft_jacobian", "seft_gn"):
-        sens = None
-        if eff_quant in ("seft_jacobian", "seft_gn"):
+    if eff_quant in ("rtn", "seft_jacobian", "seft_gn", "awq_rtn", "awq_seft_gn"):
+        use_awq = eff_quant.startswith("awq_")
+        base_quant = eff_quant[4:] if use_awq else eff_quant
+        calib_batches: list[dict[str, Any]] = []
+        if use_awq or base_quant in ("seft_jacobian", "seft_gn"):
             if calib_bank is None:
-                raise ValueError(f"{eff_quant} quantization requires --cache-dir with quad data")
+                raise ValueError(f"{eff_quant} quantization requires --cache-dir with calibration data")
             # Strictly 50/50 ZH/EN op-stratified calibration slice (fixes v1's 12:4 ZH skew!)
             dev_quads = select_balanced_calib_quads(calib_bank.quads.get("dev", []), target_quads=28)
-            calib_batches = []
             for start in range(0, len(dev_quads), 4):
                 sub_q = dev_quads[start : start + 4]
                 ids = [idx for q in sub_q for idx in q["indices"]]
                 calib_batches.append(calib_bank.collate(ids, torch.device("cuda")))
-            if eff_quant == "seft_gn":
+            if not calib_batches and use_awq:
+                # Fallback to balanced dev natural prompts when only awq_rtn is requested
+                dev_ids = (calib_bank.dev_zh_indices[:64] + calib_bank.dev_en_indices[:64]) or calib_bank.dev_indices[:128]
+                for start in range(0, len(dev_ids), 16):
+                    calib_batches.append(calib_bank.collate(dev_ids[start : start + 16], torch.device("cuda")))
+
+        if use_awq:
+            mlp_bits = 8 if eff_mixed == "all_int8" else 4
+            awq_scales, awq_stats = calibrate_and_apply_awq_mlp_smoothing(
+                model,
+                calib_batches,
+                group_size=eff_group,
+                bits=mlp_bits,
+                num_loops=extra_meta["num_loops"],
+            )
+            extra_meta["awq_stats"] = awq_stats
+            print(f"AWQ_SMOOTH {arm_dir.name} ({eff_mixed}): {awq_stats}", flush=True)
+            if save_awq_scales_path is not None and awq_scales:
+                atomic_write(save_awq_scales_path, lambda p: save_file(awq_scales, str(p)))
+                extra_meta["awq_scales_path"] = str(save_awq_scales_path)
+
+        sens = None
+        if base_quant in ("seft_jacobian", "seft_gn"):
+            if base_quant == "seft_gn":
                 sens = collect_output_edit_gn_sensitivities(
                     model,
                     calib_batches,
@@ -228,7 +312,7 @@ def _encode_student_for_rows(
                 )
         q_stats = apply_fake_int4_quantization(
             model,
-            method=eff_quant,
+            method=base_quant,
             sensitivities=sens,
             group_size=eff_group,
             quantize_embeddings=eff_q_emb,
@@ -317,6 +401,7 @@ def _summarize_and_analyze(
     for arm in arms:
         fact_items = [v for v in ratings.values() if v["arm"] == arm and v["kind"] == "factorial"]
         wild_items = [v for v in ratings.values() if v["arm"] == arm and v["kind"] == "wild"]
+        hard_wild_items = [v for v in ratings.values() if v["arm"] == arm and v["kind"] == "hard_wild"]
 
         def avg(items, key):
             return float(np.mean([x[key] for x in items])) if items else 0.0
@@ -325,6 +410,7 @@ def _summarize_and_analyze(
         en_fact = [x for x in fact_items if row_by_id[x["id"]]["lang"] == "en"]
         rows_fact = [x for x in fact_items if row_by_id[x["id"]]["layout_form"] == "rows"]
         named_fact = [x for x in fact_items if row_by_id[x["id"]]["layout_form"] == "named"]
+        ocr_fact = [x for x in fact_items if "ocr_s2t_equiv" in x]
 
         arm_table[arm] = {
             "factorial_n": len(fact_items),
@@ -335,6 +421,9 @@ def _summarize_and_analyze(
             "color_ok": avg(fact_items, "color_ok"),
             "placement_ok": avg(fact_items, "placement_ok"),
             "banner_ok": avg(fact_items, "banner_ok"),
+            "banner_s2t_equiv": avg(ocr_fact, "ocr_s2t_equiv") if ocr_fact else None,
+            "banner_s2t_only": int(sum(1 for x in ocr_fact if x.get("ocr_status") == "s2t_equiv")),
+            "banner_corrupt": int(sum(1 for x in ocr_fact if x.get("ocr_status") == "corrupt")),
             "bg_ok": avg(fact_items, "bg_ok"),
             "zh_strict": avg(zh_fact, "strict"),
             "en_strict": avg(en_fact, "strict"),
@@ -345,7 +434,10 @@ def _summarize_and_analyze(
             "wild_n": len(wild_items),
             "wild_strict": avg(wild_items, "strict"),
             "wild_soft": avg(wild_items, "soft_score"),
-            "foil_hits": int(sum(x["foil_hit"] for x in fact_items + wild_items)),
+            "hard_wild_n": len(hard_wild_items),
+            "hard_wild_strict": avg(hard_wild_items, "strict"),
+            "hard_wild_soft": avg(hard_wild_items, "soft_score"),
+            "foil_hits": int(sum(x["foil_hit"] for x in fact_items + wild_items + hard_wild_items)),
         }
 
         # Average across seeds per row_id for Walsh-Fourier decomposition
@@ -387,11 +479,13 @@ def _summarize_and_analyze(
     print("\n================ SEFT-COMB EVALUATION SUMMARY ================", flush=True)
     for arm in arms:
         t = arm_table[arm]
+        hw_str = f" hwild={t['hard_wild_strict']:.2f}({t['hard_wild_soft']:.2f})" if t["hard_wild_n"] else ""
+        s2t_str = f" s2t={t['banner_s2t_only']}/cor={t['banner_corrupt']}" if t["banner_s2t_equiv"] is not None else ""
         print(
-            f"{arm:24s} | strict={t['factorial_strict']:.3f} bind={t['factorial_binding_strict']:.3f} "
-            f"soft={t['factorial_soft']:.3f} | ZH/EN={t['zh_strict']:.2f}/{t['en_strict']:.2f} "
-            f"| rows/named={t['rows_placement']:.2f}/{t['named_placement']:.2f} "
-            f"| wild={t['wild_strict']:.2f} foil={t['foil_hits']}",
+            f"{arm:28s} | strict={t['factorial_strict']:.3f} bind={t['factorial_binding_strict']:.3f} "
+            f"soft={t['factorial_soft']:.3f} | ZH/EN={t['zh_soft']:.3f}/{t['en_soft']:.3f} "
+            f"| plc={t['placement_ok']:.2f} rows/named={t['rows_placement']:.2f}/{t['named_placement']:.2f} "
+            f"| wild={t['wild_strict']:.2f}{hw_str}{s2t_str} foil={t['foil_hits']}",
             flush=True,
         )
     print("\n--- SEFT 12-13 Walsh-Fourier Spectrum (Continuous Soft Score, Family 0) ---", flush=True)
@@ -434,12 +528,22 @@ def _archive_results(src_dir: Path, zip_name: str, drive_dir: Path | None) -> Pa
 
 def cmd_phase1_baseline(args) -> None:
     """Phase 1: Fast 4x-7x batched Qwen-9B SEFT 12-13 baseline + parity/speed verification."""
-    rows = _build_eval_rows(args.families, include_wild=not args.no_wild, full_256=args.full_256)
+    rows = _build_eval_rows(
+        args.families,
+        include_wild=not args.no_wild,
+        include_hard_wild=args.hard_wild,
+        full_256=args.full_256,
+    )
+    eff_dit, eff_vae, eff_judge = _resolve_eval_batches(args.dit_batch, args.vae_batch, args.judge_batch)
     work_dir = Path(args.work_dir) / "phase1_baseline"
     work_dir.mkdir(parents=True, exist_ok=True)
     write_json(work_dir / "rows.json", rows)
 
-    print(f"PHASE1_START: {len(rows)} prompts, seeds={args.seeds}, dit_batch={args.dit_batch}", flush=True)
+    print(
+        f"PHASE1_START: {len(rows)} prompts, seeds={args.seeds}, "
+        f"dit_batch={eff_dit}, vae_batch={eff_vae}, judge_batch={eff_judge}",
+        flush=True,
+    )
     qwen_conds, neg_cond = _encode_teacher_for_rows(rows, work_dir / "cond_cache")
     conditions = {r["id"]: {"Qwen": qwen_conds[r["id"]]} for r in rows}
 
@@ -450,8 +554,8 @@ def cmd_phase1_baseline(args) -> None:
         args.seeds,
         conditions,
         neg_cond,
-        dit_batch=args.dit_batch,
-        vae_batch=args.vae_batch,
+        dit_batch=eff_dit,
+        vae_batch=eff_vae,
         run_id="phase1-qwen",
         verify_parity=True,
         compile_dit=args.compile,
@@ -460,7 +564,7 @@ def cmd_phase1_baseline(args) -> None:
     print("RENDER_STATS:", render_stats, flush=True)
 
     ratings, _ = evaluate_render_dir(
-        work_dir, rows, ["Qwen"], args.seeds, judge_batch=args.judge_batch
+        work_dir, rows, ["Qwen"], args.seeds, judge_batch=eff_judge
     )
     _summarize_and_analyze(work_dir, rows, ["Qwen"], args.seeds, ratings)
     _archive_results(work_dir, "seft-comb-phase1-baseline.zip", Path(args.drive_root) / "seft-comb")
@@ -550,11 +654,14 @@ def cmd_train(args) -> None:
             dit_probe_layers=resolved_probes,
             sample_probes_per_step=sample_probes,
             length_bucketed=not args.no_length_bucket,
+            balance_lang=bool(args.balance_lang and not args.no_balance_lang),
             qat_steps=args.qat_steps,
             qat_lr_scale=args.qat_lr_scale,
+            qat_mode=args.qat_mode,
             qat_mixed_precision=args.qat_mixed,
             qat_eval_every=args.qat_eval_every,
             qat_warm_seft_gn=not args.no_qat_warm_seft_gn,
+            qat_tag_suffix=args.qat_tag_suffix,
         )
         summaries[arm_tag] = train_arm(
             bank, out_dir, tcfg, dit_readout=dit_readout, device="cuda", arm_tag=arm_tag
@@ -562,8 +669,9 @@ def cmd_train(args) -> None:
         # Mirror compact delta checkpoint + summary (and optional QAT sibling) to Drive immediately!
         if drive_ckpt.parent.parent.is_dir():
             tags_to_sync = [arm_tag]
-            if args.qat_steps > 0 and (out_dir / f"{arm_tag}_qat").is_dir():
-                tags_to_sync.append(f"{arm_tag}_qat")
+            qat_sibling = f"{arm_tag}{args.qat_tag_suffix}"
+            if args.qat_steps > 0 and (out_dir / qat_sibling).is_dir():
+                tags_to_sync.append(qat_sibling)
             for sync_tag in tags_to_sync:
                 dst_arm = drive_ckpt / sync_tag
                 dst_arm.mkdir(parents=True, exist_ok=True)
@@ -576,6 +684,221 @@ def cmd_train(args) -> None:
 
     write_json(out_dir / "all_train_summaries.json", summaries)
     _archive_results(out_dir, "seft-comb-train-logs.zip", Path(args.drive_root) / "seft-comb")
+
+
+def cmd_qat(args) -> None:
+    """Run standalone STE QAT (e.g. `lora_ste` at `gdn_attn_head_int8` or `attn_head_int8`) on
+    ANY already-trained checkpoint without re-running Stage 1!
+    """
+    cache_dir = Path(args.cache_dir)
+    if not (cache_dir / "cache_meta.json").is_file():
+        raise FileNotFoundError(f"QAT requires teacher cache at {cache_dir}")
+
+    raw_dirs = args.trained_dir if isinstance(args.trained_dir, list) else [args.trained_dir]
+    trained_dirs = [Path(d) for d in raw_dirs]
+    arm_dir = _resolve_arm_dir(args.arm, trained_dirs, Path(args.drive_root))
+
+    cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
+    enc_dict = dict(cfg_raw["encoder"])
+    if "pyramid_taps" in enc_dict and isinstance(enc_dict["pyramid_taps"], list):
+        enc_dict["pyramid_taps"] = tuple(enc_dict["pyramid_taps"])
+    ecfg = EncoderConfig(**enc_dict)
+    tr_raw = dict(cfg_raw.get("train", {}))
+
+    cache_dev = _resolve_cache_device(args.cache_device)
+    print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
+    bank = TeacherFeatureBank(cache_dir, device=cache_dev)
+
+    if args.dit_probes == 42 or (args.dit_probes == 0 and ecfg.arm.startswith("v4_")):
+        probe_layers: tuple[int, ...] = (-1,)
+        sample_probes = args.sample_probes if args.sample_probes > 0 else 5
+    elif args.dit_probes == 5 or (args.dit_probes == 0 and ecfg.arm.startswith("v3_")):
+        probe_layers = (0, 10, 21, 31, 41)
+        sample_probes = args.sample_probes
+    else:
+        probe_layers = (0, 14, 28)
+        sample_probes = args.sample_probes
+
+    dit_readout = (
+        None
+        if args.no_dit_readout
+        else build_multidepth_readout(
+            "cuda", probe_layers=probe_layers, sample_probes_per_step=sample_probes
+        )
+    )
+    resolved_probes = dit_readout.probe_layers if dit_readout is not None else probe_layers
+
+    backbone = load_qwen_text_backbone(
+        backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
+    )
+    model = MossCombEncoder(ecfg, backbone).to("cuda")
+    model.load_trainable_state_dict(load_file(str(arm_dir / "best_delta.safetensors"), device="cuda"))
+
+    body_raw_end = (
+        args.body_raw_end
+        if args.body_raw_end >= 0.0
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith("v4_") else 1.0))
+    )
+    tcfg = TrainConfig(
+        arm=ecfg.arm,
+        backbone=ecfg.backbone,
+        steps=int(tr_raw.get("steps", 8000)),
+        batch_size=args.batch_size,
+        quad_batch=args.quad_batch,
+        quad_every=args.quad_every,
+        head_lr=args.head_lr if args.head_lr > 0 else float(tr_raw.get("head_lr", 3e-4)),
+        backbone_lr=args.backbone_lr if args.backbone_lr > 0 else float(tr_raw.get("backbone_lr", 8e-5)),
+        seed=args.seed,
+        backbone_mode=ecfg.backbone_mode,
+        lora_rank=ecfg.lora_rank,
+        lora_alpha=ecfg.lora_alpha,
+        unfreeze_from_layer=ecfg.unfreeze_from_layer,
+        enable_seft_loss=bool(tr_raw.get("enable_seft_loss", True)),
+        w_seft_pair=float(tr_raw.get("w_seft_pair", 0.35)),
+        w_seft_contrast=float(tr_raw.get("w_seft_contrast", 0.10)),
+        w_seft_null=float(tr_raw.get("w_seft_null", 0.20)),
+        body_raw_end_weight=body_raw_end,
+        dit_probe_layers=resolved_probes,
+        sample_probes_per_step=sample_probes,
+        length_bucketed=not args.no_length_bucket,
+        balance_lang=not args.no_balance_lang,
+        qat_steps=args.qat_steps,
+        qat_lr_scale=args.qat_lr_scale,
+        qat_mode=args.qat_mode,
+        qat_mixed_precision=args.qat_mixed,
+        qat_eval_every=args.qat_eval_every,
+        qat_warm_seft_gn=not args.no_qat_warm_seft_gn,
+        qat_tag_suffix=args.qat_tag_suffix,
+    )
+
+    out_dir = Path(args.work_dir) / "trained_arms"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    qat_summary = run_ste_qat_phase(
+        model,
+        bank,
+        out_dir,
+        tcfg,
+        dit_readout=dit_readout,
+        device="cuda",
+        arm_tag=args.arm,
+        qat_tag_suffix=args.qat_tag_suffix,
+        qat_mode=args.qat_mode,
+    )
+    drive_ckpt = Path(args.drive_root) / "seft-comb" / "trained_arms"
+    qat_tag = f"{args.arm}{args.qat_tag_suffix}"
+    if drive_ckpt.parent.parent.is_dir() and (out_dir / qat_tag).is_dir():
+        dst_arm = drive_ckpt / qat_tag
+        dst_arm.mkdir(parents=True, exist_ok=True)
+        for fname in ("best_delta.safetensors", "config.json", "summary.json", "history.json"):
+            src_f = out_dir / qat_tag / fname
+            if src_f.is_file():
+                atomic_write(dst_arm / fname, lambda p, _s=src_f: p.write_bytes(_s.read_bytes()))
+        print(f"BACKUP_TO_DRIVE: {dst_arm}", flush=True)
+    _cleanup_gpu()
+    _archive_results(out_dir, "seft-comb-train-logs.zip", Path(args.drive_root) / "seft-comb")
+    print("STANDALONE_QAT_SUMMARY:", qat_summary, flush=True)
+
+
+def cmd_distill_vel(args) -> None:
+    """Run Frozen-DiT 1-step flow-matching velocity distillation on an existing Stage-1 checkpoint.
+
+    Loads the pinned 42-layer MOSS-Image-Base DiT ONCE (shared with MultiDepthDiTReadout -> zero
+    duplicate DiT VRAM) and backprops the exact spatial cross-attention Jacobian into LoRA + 4L
+    Head + Readout while keeping 100% of pretrained backbone weights frozen (zero rare-CJK drift!).
+    """
+    cache_dir = Path(args.cache_dir)
+    if not (cache_dir / "cache_meta.json").is_file():
+        raise FileNotFoundError(f"distill-vel requires teacher cache at {cache_dir}")
+
+    raw_dirs = args.trained_dir if isinstance(args.trained_dir, list) else [args.trained_dir]
+    trained_dirs = [Path(d) for d in raw_dirs]
+    arm_dir = _resolve_arm_dir(args.arm, trained_dirs, Path(args.drive_root))
+
+    cfg_raw = json.loads((arm_dir / "config.json").read_text(encoding="utf-8"))
+    enc_dict = dict(cfg_raw["encoder"])
+    if "pyramid_taps" in enc_dict and isinstance(enc_dict["pyramid_taps"], list):
+        enc_dict["pyramid_taps"] = tuple(enc_dict["pyramid_taps"])
+    ecfg = EncoderConfig(**enc_dict)
+    tr_raw = dict(cfg_raw.get("train", {}))
+
+    cache_dev = _resolve_cache_device(args.cache_device)
+    print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
+    bank = TeacherFeatureBank(cache_dir, device=cache_dev)
+
+    # Load frozen MOSS DiT ONCE and share its text_embedder/probes with MultiDepthDiTReadout!
+    api = load_pinned_pipeline_module()
+    dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
+    dit_readout = MultiDepthDiTReadout(dit, probe_layers=(0, 10, 21, 31, 41)).to("cuda").eval()
+
+    backbone = load_qwen_text_backbone(
+        backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
+    )
+    model = MossCombEncoder(ecfg, backbone).to("cuda")
+    model.load_trainable_state_dict(load_file(str(arm_dir / "best_delta.safetensors"), device="cuda"))
+
+    body_raw_end = (
+        args.body_raw_end
+        if args.body_raw_end >= 0.0
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith("v4_") else 1.0))
+    )
+    tcfg = TrainConfig(
+        arm=ecfg.arm,
+        backbone=ecfg.backbone,
+        steps=int(tr_raw.get("steps", 8000)),
+        batch_size=args.vel_batch_size,
+        quad_batch=max(1, args.vel_batch_size // 4),
+        quad_every=args.quad_every,
+        head_lr=args.head_lr if args.head_lr > 0 else float(tr_raw.get("head_lr", 3e-4)),
+        backbone_lr=args.backbone_lr if args.backbone_lr > 0 else float(tr_raw.get("backbone_lr", 8e-5)),
+        seed=args.seed,
+        backbone_mode=ecfg.backbone_mode,
+        lora_rank=ecfg.lora_rank,
+        lora_alpha=ecfg.lora_alpha,
+        unfreeze_from_layer=ecfg.unfreeze_from_layer,
+        body_raw_end_weight=body_raw_end,
+        dit_probe_layers=dit_readout.probe_layers,
+        length_bucketed=True,
+        balance_lang=False,
+    )
+
+    out_dir = Path(args.work_dir) / "trained_arms"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vel_summary = run_dit_velocity_distillation(
+        model,
+        dit,
+        bank,
+        out_dir,
+        tcfg,
+        dit_readout=dit_readout,
+        device="cuda",
+        arm_tag=args.arm,
+        vel_steps=args.vel_steps,
+        vel_batch_size=args.vel_batch_size,
+        vel_grad_accum=args.vel_grad_accum,
+        vel_resolution=args.vel_resolution,
+        vel_lr_scale=args.vel_lr_scale,
+        w_vel=args.w_vel,
+        w_anchor_raw=args.w_anchor_raw,
+        w_anchor_ref=args.w_anchor_ref,
+        vel_eval_every=args.vel_eval_every,
+        vel_tag_suffix=args.vel_tag_suffix,
+    )
+
+    drive_ckpt = Path(args.drive_root) / "seft-comb" / "trained_arms"
+    vel_tag = f"{args.arm}{args.vel_tag_suffix}"
+    if drive_ckpt.parent.parent.is_dir() and (out_dir / vel_tag).is_dir():
+        dst_arm = drive_ckpt / vel_tag
+        dst_arm.mkdir(parents=True, exist_ok=True)
+        for fname in ("best_delta.safetensors", "config.json", "summary.json", "history.json"):
+            src_f = out_dir / vel_tag / fname
+            if src_f.is_file():
+                atomic_write(dst_arm / fname, lambda p, _s=src_f: p.write_bytes(_s.read_bytes()))
+        print(f"BACKUP_TO_DRIVE: {dst_arm}", flush=True)
+
+    del dit, dit_readout, model, backbone, bank
+    _cleanup_gpu()
+    _archive_results(out_dir, "seft-comb-train-logs.zip", Path(args.drive_root) / "seft-comb")
+    print("VEL_DISTILL_SUMMARY:", vel_summary, flush=True)
 
 
 def _resolve_arm_dir(arm: str, trained_dirs: list[Path], drive_root: Path) -> Path:
@@ -594,8 +917,19 @@ def _resolve_arm_dir(arm: str, trained_dirs: list[Path], drive_root: Path) -> Pa
 
 
 def cmd_eval_arms(args) -> None:
-    """Evaluate Qwen + trained arms (mixing 0.8B/2B seamlessly + Liquid_H6 + T-sweep + do(slot=0) + INT4)."""
-    rows = _build_eval_rows(args.families, include_wild=not args.no_wild, full_256=args.full_256)
+    """Evaluate Qwen + trained arms (mixing 0.8B/2B seamlessly + Liquid_H6 + T-sweep + do(slot=0) + INT4/AWQ)."""
+    rows = _build_eval_rows(
+        args.families,
+        include_wild=not args.no_wild,
+        include_hard_wild=args.hard_wild,
+        full_256=args.full_256,
+    )
+    eff_dit, eff_vae, eff_judge = _resolve_eval_batches(args.dit_batch, args.vae_batch, args.judge_batch)
+    print(
+        f"EVAL_START {args.eval_name}: {len(rows)} prompts, arms={args.arms}, "
+        f"dit_batch={eff_dit}, vae_batch={eff_vae}, judge_batch={eff_judge}",
+        flush=True,
+    )
     eval_dir = Path(args.work_dir) / args.eval_name
     eval_dir.mkdir(parents=True, exist_ok=True)
     write_json(eval_dir / "rows.json", rows)
@@ -608,13 +942,20 @@ def cmd_eval_arms(args) -> None:
     arm_names: list[str] = []
     arm_meta: dict[str, Any] = {}
 
-    # Optional calibration bank & DiT readout for SEFT-17/18 INT4 calibration
+    # Optional calibration bank & DiT readout for AWQ / SEFT-17/18 quantization
     calib_bank = None
     dit_readout = None
-    if args.quantize_arms and any(m in ("seft_jacobian", "seft_gn") for m in args.quant_methods):
+    needs_calib = bool(args.quantize_arms) and any(
+        m in ("seft_jacobian", "seft_gn", "awq_rtn", "awq_seft_gn") for m in args.quant_methods
+    )
+    needs_dit_ro = bool(args.quantize_arms) and any(
+        m in ("seft_jacobian", "seft_gn", "awq_seft_gn") for m in args.quant_methods
+    )
+    if needs_calib:
         cache_dir = Path(args.cache_dir)
         if not (cache_dir / "cache_meta.json").is_file():
             for alt_cache in (
+                Path("/content/seft-comb-cache-v5"),
                 Path("/content/seft-comb-cache-v4"),
                 Path("/content/seft-comb-cache-full31k"),
                 Path("/content/seft-comb-cache-full"),
@@ -625,10 +966,11 @@ def cmd_eval_arms(args) -> None:
                     break
             else:
                 raise FileNotFoundError(
-                    f"INT4 calibration requires teacher cache with cache_meta.json; not found at {cache_dir}"
+                    f"Quantization calibration requires teacher cache with cache_meta.json; not found at {cache_dir}"
                 )
         calib_bank = TeacherFeatureBank(cache_dir, device="cpu")
-        dit_readout = build_multidepth_readout("cuda")
+        if needs_dit_ro:
+            dit_readout = build_multidepth_readout("cuda")
 
     for arm in args.arms:
         if arm == "Qwen":
@@ -681,14 +1023,26 @@ def cmd_eval_arms(args) -> None:
             for r in rows:
                 conditions[r["id"]][tag] = c_ab[r["id"]]
 
-        # Optional SEFT 17-18 INT4 / mixed INT4+INT8 quantization comparison
+        # Optional AWQ / SEFT 17-18 INT4 / mixed INT4+INT8 quantization comparison
         if arm in args.quantize_arms:
-            q_prefix = "mixed" if args.mixed_precision != "none" else "int4"
+            prefix_map = {
+                "none": "int4",
+                "attn_head_int8": "mixed",
+                "gdn_attn_head_int8": "gdn8",
+                "gdn_attn_head_emb_int8": "gdn8emb8",
+                "all_int8": "all8",
+            }
+            q_prefix = prefix_map.get(args.mixed_precision, "mixed")
             for qm in args.quant_methods:
                 tag = f"{arm}_{q_prefix}_{qm}"
                 sens_out = (
                     arm_dir / f"sensitivities_{qm}.safetensors"
-                    if (args.save_sensitivities and qm in ("seft_jacobian", "seft_gn"))
+                    if (args.save_sensitivities and qm in ("seft_jacobian", "seft_gn", "awq_seft_gn"))
+                    else None
+                )
+                awq_out = (
+                    arm_dir / "awq_scales.safetensors"
+                    if (args.save_sensitivities and qm.startswith("awq_"))
                     else None
                 )
                 c_q, m_q = _encode_student_for_rows(
@@ -699,17 +1053,19 @@ def cmd_eval_arms(args) -> None:
                     calib_bank=calib_bank,
                     dit_readout=dit_readout,
                     save_sensitivities_path=sens_out,
+                    save_awq_scales_path=awq_out,
                     keep_readout_fp16=not args.quantize_readout,
                     mixed_precision=args.mixed_precision,
                 )
-                # Mirror saved sensitivities to Drive alongside arm checkpoint for local MLX export
-                if sens_out is not None and sens_out.is_file():
-                    drive_arm = Path(args.drive_root) / "seft-comb" / "trained_arms" / arm
-                    if drive_arm.parent.parent.parent.is_dir():
-                        drive_arm.mkdir(parents=True, exist_ok=True)
-                        dst_s = drive_arm / sens_out.name
-                        atomic_write(dst_s, lambda p, _s=sens_out: p.write_bytes(_s.read_bytes()))
-                        print(f"BACKUP_SENS_TO_DRIVE: {dst_s}", flush=True)
+                # Mirror saved sensitivities / AWQ scales to Drive alongside arm checkpoint for local MLX export
+                drive_arm = Path(args.drive_root) / "seft-comb" / "trained_arms" / arm
+                if drive_arm.parent.parent.parent.is_dir():
+                    for extra_f in (sens_out, awq_out):
+                        if extra_f is not None and extra_f.is_file():
+                            drive_arm.mkdir(parents=True, exist_ok=True)
+                            dst_f = drive_arm / extra_f.name
+                            atomic_write(dst_f, lambda p, _s=extra_f: p.write_bytes(_s.read_bytes()))
+                            print(f"BACKUP_QUANT_ASSET_TO_DRIVE: {dst_f}", flush=True)
                 arm_names.append(tag)
                 arm_meta[tag] = m_q
                 for r in rows:
@@ -726,8 +1082,8 @@ def cmd_eval_arms(args) -> None:
         args.seeds,
         conditions,
         neg_cond,
-        dit_batch=args.dit_batch,
-        vae_batch=args.vae_batch,
+        dit_batch=eff_dit,
+        vae_batch=eff_vae,
         run_id=args.eval_name,
         verify_parity=True,
         compile_dit=args.compile,
@@ -735,7 +1091,7 @@ def cmd_eval_arms(args) -> None:
     write_json(eval_dir / "render_stats.json", render_stats)
 
     ratings, _ = evaluate_render_dir(
-        eval_dir, rows, arm_names, args.seeds, judge_batch=args.judge_batch
+        eval_dir, rows, arm_names, args.seeds, judge_batch=eff_judge
     )
     _summarize_and_analyze(eval_dir, rows, arm_names, args.seeds, ratings)
     _archive_results(eval_dir, f"seft-comb-{args.eval_name}.zip", Path(args.drive_root) / "seft-comb")
@@ -757,10 +1113,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p1)
     p1.add_argument("--families", type=int, nargs="+", default=[0])
     p1.add_argument("--seeds", type=int, nargs="+", default=[13711])
-    p1.add_argument("--dit-batch", type=int, default=8)
-    p1.add_argument("--vae-batch", type=int, default=4)
-    p1.add_argument("--judge-batch", type=int, default=24)
+    p1.add_argument("--dit-batch", type=int, default=0, help="0=auto (16 on 96G Blackwell, 8 otherwise)")
+    p1.add_argument("--vae-batch", type=int, default=0, help="0=auto (8 on 96G Blackwell, 4 otherwise)")
+    p1.add_argument("--judge-batch", type=int, default=0, help="0=auto (48 on 96G Blackwell, 24 otherwise)")
     p1.add_argument("--no-wild", action="store_true")
+    p1.add_argument("--hard-wild", action="store_true", help="Include 8 hard bilingual wild prompts (h00..h07)")
     p1.add_argument("--full-256", action="store_true")
     p1.set_defaults(func=cmd_phase1_baseline)
 
@@ -807,15 +1164,23 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--body-raw-end", type=float, default=-1.0, help="<0=auto (0.25 for v4_*, 0.02 for v3_*, 1.0 otherwise)")
     p3.add_argument("--grad-checkpoint", action="store_true", help="Enable backbone gradient checkpointing")
     p3.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
+    p3.add_argument(
+        "--balance-lang",
+        action="store_true",
+        help="Opt-in in-batch mixed ZH/EN bucketing (1.25x upsample cap; default OFF = natural corpus)",
+    )
+    p3.add_argument("--no-balance-lang", action="store_true", help="Deprecated no-op alias (balance-lang is OFF by default)")
     p3.add_argument("--seft-loss", action="store_true", help="Enable SEFT-28 cross-scene loss on quad batches for all arms")
     p3.add_argument("--w-seft-pair", type=float, default=0.35)
     p3.add_argument("--w-seft-contrast", type=float, default=0.10)
     p3.add_argument("--w-seft-null", type=float, default=0.20)
-    p3.add_argument("--qat-steps", type=int, default=0, help="Optional post-training STE QAT steps (saves sibling `<arm>_qat`)")
-    p3.add_argument("--qat-lr-scale", type=float, default=0.20, help="LR multiplier for STE QAT phase")
-    p3.add_argument("--qat-mixed", choices=list(VALID_MIXED_PROFILES), default="attn_head_int8")
+    p3.add_argument("--qat-steps", type=int, default=0, help="Optional post-training STE QAT steps (saves sibling `<arm><suffix>`)")
+    p3.add_argument("--qat-lr-scale", type=float, default=0.25, help="LR multiplier for STE QAT phase")
+    p3.add_argument("--qat-mode", choices=list(VALID_QAT_MODES), default="auto", help="auto (-> lora_ste for LoRA arms), lora_ste, or full_ste")
+    p3.add_argument("--qat-mixed", choices=list(VALID_MIXED_PROFILES), default="gdn_attn_head_int8")
     p3.add_argument("--qat-eval-every", type=int, default=200)
-    p3.add_argument("--no-qat-warm-seft-gn", action="store_true", help="Skip Theorem-5 SEFT-GN warm-start before QAT")
+    p3.add_argument("--qat-tag-suffix", default="_qat", help="Sibling directory suffix for saved QAT checkpoint")
+    p3.add_argument("--no-qat-warm-seft-gn", action="store_true", help="Skip Theorem-5 SEFT-GN warm-start before full_ste QAT")
     p3.add_argument("--cache-device", choices=["auto", "cpu", "cuda"], default="auto")
     # cache defaults if cache not built yet
     p3.add_argument("--max-nat-train", type=int, default=12000)
@@ -828,8 +1193,62 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--extract-batch", type=int, default=16)
     p3.set_defaults(func=cmd_train)
 
+    # 3b. standalone qat (run extra QAT profiles on an existing Stage-1 checkpoint in ~7 min!)
+    p3q = sub.add_parser("qat", help="Run standalone STE QAT on an existing trained arm checkpoint")
+    add_common(p3q)
+    p3q.add_argument("--trained-dir", nargs="+", default=["/content/seft-comb-work/trained_arms"])
+    p3q.add_argument("--arm", required=True, help="Existing trained arm dir name (e.g. v41_v4_pyramid_bidir4)")
+    p3q.add_argument("--qat-steps", type=int, default=1200)
+    p3q.add_argument("--qat-lr-scale", type=float, default=0.30)
+    p3q.add_argument("--qat-mode", choices=list(VALID_QAT_MODES), default="auto")
+    p3q.add_argument("--qat-mixed", choices=list(VALID_MIXED_PROFILES), default="attn_head_int8")
+    p3q.add_argument("--qat-eval-every", type=int, default=200)
+    p3q.add_argument("--qat-tag-suffix", default="_qat48")
+    p3q.add_argument("--no-qat-warm-seft-gn", action="store_true")
+    p3q.add_argument("--batch-size", type=int, default=16)
+    p3q.add_argument("--quad-batch", type=int, default=4)
+    p3q.add_argument("--quad-every", type=int, default=4)
+    p3q.add_argument("--head-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
+    p3q.add_argument("--backbone-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
+    p3q.add_argument("--seed", type=int, default=2026)
+    p3q.add_argument("--no-dit-readout", action="store_true")
+    p3q.add_argument("--dit-probes", type=int, choices=[0, 3, 5, 42], default=0)
+    p3q.add_argument("--sample-probes", type=int, default=0)
+    p3q.add_argument("--body-raw-end", type=float, default=-1.0)
+    p3q.add_argument("--no-length-bucket", action="store_true")
+    p3q.add_argument("--balance-lang", action="store_true")
+    p3q.add_argument("--no-balance-lang", action="store_true")
+    p3q.add_argument("--cache-device", choices=["auto", "cpu", "cuda"], default="auto")
+    p3q.set_defaults(func=cmd_qat)
+
+    # 3c. standalone distill-vel (Frozen-DiT 1-step velocity distillation on existing Stage-1 checkpoint)
+    p3v = sub.add_parser(
+        "distill-vel",
+        help="Run Frozen-DiT 1-step flow-matching velocity distillation on an existing Stage-1 checkpoint",
+    )
+    add_common(p3v)
+    p3v.add_argument("--trained-dir", nargs="+", default=["/content/seft-comb-work/trained_arms"])
+    p3v.add_argument("--arm", required=True, help="Existing trained arm dir name (e.g. v4l_v4_pyramid_bidir4)")
+    p3v.add_argument("--vel-steps", type=int, default=1200)
+    p3v.add_argument("--vel-batch-size", type=int, default=4, help="Micro-batch size (4 on A100, 4-8 on PRO 6000 96G)")
+    p3v.add_argument("--vel-grad-accum", type=int, default=2)
+    p3v.add_argument("--vel-resolution", type=int, default=384, help="Spatial resolution for velocity matching (multiple of 16)")
+    p3v.add_argument("--vel-lr-scale", type=float, default=0.25)
+    p3v.add_argument("--w-vel", type=float, default=1.5)
+    p3v.add_argument("--w-anchor-raw", type=float, default=0.25)
+    p3v.add_argument("--w-anchor-ref", type=float, default=0.50)
+    p3v.add_argument("--vel-eval-every", type=int, default=200)
+    p3v.add_argument("--vel-tag-suffix", default="_vel")
+    p3v.add_argument("--quad-every", type=int, default=4)
+    p3v.add_argument("--head-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
+    p3v.add_argument("--backbone-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
+    p3v.add_argument("--body-raw-end", type=float, default=-1.0)
+    p3v.add_argument("--seed", type=int, default=2026)
+    p3v.add_argument("--cache-device", choices=["auto", "cpu", "cuda"], default="auto")
+    p3v.set_defaults(func=cmd_distill_vel)
+
     # 4. eval-arms
-    p4 = sub.add_parser("eval-arms", help="Batched SEFT 12-13 eval + T-scaling + INT4/mixed comparison")
+    p4 = sub.add_parser("eval-arms", help="Batched SEFT 12-13 eval + T-scaling + INT4/AWQ/mixed comparison")
     add_common(p4)
     p4.add_argument("--eval-name", default="eval_main")
     p4.add_argument("--trained-dir", nargs="+", default=["/content/seft-comb-work/trained_arms"], help="One or more trained_arms directories (with Drive fallback)")
@@ -842,14 +1261,20 @@ def build_parser() -> argparse.ArgumentParser:
     p4.add_argument("--sweep-arms", nargs="*", default=["arm4_loop_comb_seft"])
     p4.add_argument("--do-slot-ablation", action="store_true")
     p4.add_argument("--quantize-arms", nargs="*", default=[])
-    p4.add_argument("--quant-methods", nargs="*", default=["rtn", "seft_jacobian"])
-    p4.add_argument("--mixed-precision", choices=list(VALID_MIXED_PROFILES), default="none", help="Optional mixed INT4+INT8 profile (`attn_head_int8`) for --quantize-arms")
+    p4.add_argument(
+        "--quant-methods",
+        nargs="*",
+        default=["rtn", "seft_jacobian"],
+        choices=["rtn", "seft_jacobian", "seft_gn", "awq_rtn", "awq_seft_gn"],
+    )
+    p4.add_argument("--mixed-precision", choices=list(VALID_MIXED_PROFILES), default="none", help="Mixed INT4+INT8 profile (`gdn_attn_head_int8`, `gdn_attn_head_emb_int8`, `all_int8`, etc.)")
     p4.add_argument("--quantize-readout", action="store_true", help="Quantize readout.* to INT4 too (default keeps tiny readout in FP16)")
-    p4.add_argument("--save-sensitivities", action="store_true", help="Save calibrated FP16 sensitivities alongside arm checkpoint for MLX export")
-    p4.add_argument("--dit-batch", type=int, default=8)
-    p4.add_argument("--vae-batch", type=int, default=4)
-    p4.add_argument("--judge-batch", type=int, default=24)
+    p4.add_argument("--save-sensitivities", action="store_true", help="Save calibrated sensitivities / AWQ scales alongside arm checkpoint for MLX export")
+    p4.add_argument("--dit-batch", type=int, default=0, help="0=auto (16 on 96G Blackwell, 8 otherwise)")
+    p4.add_argument("--vae-batch", type=int, default=0, help="0=auto (8 on 96G Blackwell, 4 otherwise)")
+    p4.add_argument("--judge-batch", type=int, default=0, help="0=auto (48 on 96G Blackwell, 24 otherwise)")
     p4.add_argument("--no-wild", action="store_true")
+    p4.add_argument("--hard-wild", action="store_true", help="Include 8 hard bilingual wild prompts (h00..h07)")
     p4.add_argument("--full-256", action="store_true")
     p4.set_defaults(func=cmd_eval_arms)
 

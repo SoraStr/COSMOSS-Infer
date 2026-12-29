@@ -500,6 +500,10 @@ std::vector<std::shared_ptr<const Conditioning>> Session::encode_texts(std::span
   State::CallScope scope(m, r);
   const Pipeline::Impl::CallModels models = s.models_for(s.request, r);
   const TeSource& tes = *models.tes;
+  if (tes.disabled) {
+    throw std::invalid_argument(
+        "mi_encode_text is unavailable when text_encoder_file is \"none\"; import external conditionings with mi_conditioning_import.");
+  }
   std::vector<std::shared_ptr<Conditioning>> out(prompts.size());
   std::vector<EmbeddingKey> keys(prompts.size());
   std::vector<std::size_t> missing;

@@ -427,7 +427,6 @@ def compute_walsh_gap_spectra(
     """
     if reference_arm not in merged["ratings_by_arm"]:
         return {}
-    rows_by_id = merged["rows_by_id"]
     ref_map = merged["ratings_by_arm"][reference_arm]
 
     # Group factorial rows by family

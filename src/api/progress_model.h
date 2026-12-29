@@ -114,7 +114,7 @@ struct LoadEstimates {
 // The weight-file bytes of an engine's text encoder and VAE: each component file, else the *.safetensors in the bundle
 // `model`'s folder (0 when unreadable).
 ModelBytes model_bytes(const std::filesystem::path& model, const std::filesystem::path& text_encoder_file,
-                       const std::filesystem::path& vae_file);
+                       const std::filesystem::path& vae_file, bool skip_text_encoder = false);
 // The rates a new engine's first plan uses for its estimates: the hardware profile stored under `cache_dir` (read only,
 // for this machine's hardware key), else the planner's defaults.
 planner::HardwareProfile stored_rates(const std::filesystem::path& cache_dir);

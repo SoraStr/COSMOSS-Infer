@@ -253,9 +253,10 @@ std::vector<std::string> numbered(const std::string& prefix, std::int64_t n) {
   return v;
 }
 
-// `weights` false: the config is read and checked, no weight file is opened (BuildOptions::skip).
+// `weights` false: the config is read and checked when present, no weight file is opened (BuildOptions::skip).
 void index_text_encoder(ModelIndex& index, bool weights) {
   const fs::path cfg_path = index.bundle_dir / "text_encoder" / "config.json";
+  if (!weights && !util::file_info(cfg_path).regular()) return;
   json::Value cfg = parse_json_file(cfg_path, kMaxConfigBytes, kMaxConfigValues);
   const json::Value* tc = cfg.find("text_config");
   const json::Value* lt = tc ? tc->find("layer_types") : nullptr;

@@ -327,9 +327,14 @@ class TestSEFTFactorialMath(unittest.TestCase):
         # layout_form=1 (named), order_flip=1 -> top STILL = A (whistles)!
         self.assertEqual(by_state[(1 << 4) | (1 << 5)]["top_object"], "whistles")
 
-        # Verify ZERO overlap between train quads and ALL 1,024 factorial + 12 wild eval prompts
+        # Verify ZERO overlap between train quads and ALL 1,024 factorial + 12 wild + 8 hard_wild eval prompts
+        from seft_comb.factorial_eval import build_hard_wild_roster
+
         bad = forbidden_eval_fingerprints()
-        self.assertEqual(len(bad), 4 * 256 + len(build_wild_sanity_roster()))
+        self.assertEqual(
+            len(bad),
+            4 * 256 + len(build_wild_sanity_roster()) + len(build_hard_wild_roster()),
+        )
         tq, dq = generate_seft_quads(num_train_quads=56, num_dev_quads=14, seed=123)
         self.assertEqual(len(tq), 56)
         self.assertEqual(len(dq), 14)
@@ -433,7 +438,7 @@ class TestCombEncoderAndTraining(unittest.TestCase):
         out_ab, _ = bank(s_ab)
         out_ba, _ = bank(s_ba)
         # Compare slot 2 (which is identical in both inputs but sees swapped slots 0 & 1)
-        diff = (out_ab[:, 2] - out_ba[:, 2]).abs().max().item()
+        _ = (out_ab[:, 2] - out_ba[:, 2]).abs().max().item()
         # Even after checking permutation invariance vs order sensitivity on Q_a != Q_b:
         self.assertTrue(torch.isfinite(out_ab).all())
         # Directly check W_a/W_b asymmetry by verifying Q_a != Q_b routes differently
@@ -1331,23 +1336,524 @@ class TestV4ZeroEightB(unittest.TestCase):
             self.assertNotIn(tf[8], eval_nouns)
             self.assertNotIn(tf[9], eval_nouns)
 
-        htr, hdv = generate_hard_compositional_prompts(num_train_hard=80, num_dev_hard=20)
-        self.assertEqual(len(htr), 80)
-        self.assertEqual(len(hdv), 20)
+        htr, hdv = generate_hard_compositional_prompts(num_train_hard=120, num_dev_hard=24)
+        self.assertEqual(len(htr), 120)
+        self.assertEqual(len(hdv), 24)
         bad = forbidden_eval_fingerprints()
         fps = set()
         json_count = 0
+        open_en_count = 0
+        open_zh_count = 0
+        rare_eval_chars = ("岚", "鸢", "澜", "鹤", "曦")
         for row in htr + hdv:
             fp = fingerprint(row["prompt"])
             self.assertNotIn(fp, bad)
             self.assertNotIn(fp, fps)
             fps.add(fp)
+            for ch in rare_eval_chars:
+                self.assertNotIn(ch, row["prompt"])
             if row["source"] == "hard_json_poster":
                 parsed = json.loads(row["prompt"])
                 self.assertIn("items", parsed)
                 self.assertGreaterEqual(len(parsed["items"]), 3)
                 json_count += 1
-        self.assertEqual(json_count, 25)
+            elif row["source"] == "hard_open_en_bind":
+                open_en_count += 1
+            elif row["source"] == "hard_open_zh_glyph":
+                open_zh_count += 1
+        self.assertEqual(json_count, 24)
+        self.assertEqual(open_en_count, 24)
+        self.assertEqual(open_zh_count, 24)
+
+
+class TestV41LoRASTEAndBalance(unittest.TestCase):
+    def test_v41_mixed_precision_profiles_gdn_and_all_int8(self):
+        from seft_comb.quantize_seft import (
+            resolve_embedding_quant_bits,
+            resolve_module_quant_bits,
+        )
+
+        # gdn_attn_head_int8 protects ALL 18 GDN linear_attn.* (including in_proj_a/b!),
+        # all 6 self_attn.*, pyramid_tap.*, head_blocks.* in INT8; MLPs + embed in INT4; readout FP16
+        self.assertEqual(resolve_module_quant_bits("readout.out", mixed_precision="gdn_attn_head_int8"), 16)
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.0.linear_attn.in_proj_a", mixed_precision="gdn_attn_head_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.0.linear_attn.in_proj_qkv", mixed_precision="gdn_attn_head_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.3.self_attn.q_proj", mixed_precision="gdn_attn_head_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("head_blocks.0.qkv", mixed_precision="gdn_attn_head_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.0.mlp.gate_proj", mixed_precision="gdn_attn_head_int8"), 4)
+        self.assertEqual(resolve_embedding_quant_bits("gdn_attn_head_int8"), 4)
+
+        # all_int8 protects every Linear + embed in INT8, readout in FP16
+        self.assertEqual(resolve_module_quant_bits("backbone.layers.0.mlp.gate_proj", mixed_precision="all_int8"), 8)
+        self.assertEqual(resolve_module_quant_bits("readout.out", mixed_precision="all_int8"), 16)
+        self.assertEqual(resolve_embedding_quant_bits("all_int8"), 8)
+
+    def test_lora_ste_qat_zero_base_drift_and_bit_exact_reload(self):
+        import copy
+        from seft_comb.quantize_seft import (
+            LoRASTEQuantLinear,
+            apply_fake_int4_quantization,
+            unwrap_ste_qat_inplace,
+            wrap_model_for_ste_qat,
+        )
+        from seft_comb.train_comb import _snapped_qat_state_dict
+
+        torch.manual_seed(410)
+        bb = ToyBackbone(128, 64, 2).to(dtype=torch.bfloat16)
+        bb_orig_sd = copy.deepcopy(bb.state_dict())
+        cfg = default_config_for_arm(
+            "v4_pyramid_bidir4",
+            dim=64,
+            out_dim=64,
+            heads=4,
+            mlp_dim=128,
+            readout_hidden=64,
+            pyramid_taps=(0,),
+            backbone_mode="lora",
+            lora_rank=8,
+            lora_alpha=16.0,
+        )
+        m = MossCombEncoder(cfg, bb)
+        # Non-zero LoRA_B so merged W_base + scaling * B @ A != W_base
+        for mod in m.modules():
+            if hasattr(mod, "lora_b"):
+                nn.init.normal_(mod.lora_b, std=0.05)
+
+        wrap_stats = wrap_model_for_ste_qat(
+            m,
+            group_size=64,
+            keep_readout_fp16=True,
+            mixed_precision="gdn_attn_head_int8",
+            quantize_embeddings=False,
+            qat_mode="lora_ste",
+        )
+        self.assertEqual(wrap_stats["qat_mode"], "lora_ste")
+        self.assertGreater(wrap_stats["lora_ste_int4"], 0)
+        self.assertGreater(wrap_stats["lora_ste_int8"], 0)
+        self.assertGreater(wrap_stats["ste_head_int8"], 0)
+        self.assertEqual(wrap_stats["fp16_readout"], 2)
+
+        # Verify ZERO full-rank backbone parameters have requires_grad=True!
+        for pname, p in m.named_parameters():
+            if pname.startswith("backbone."):
+                self.assertEqual(
+                    p.requires_grad,
+                    ("lora_" in pname) or pname.startswith("backbone.norm."),
+                    f"Unexpected backbone requires_grad on {pname}: {p.requires_grad}",
+                )
+
+        # Train 12 STE QAT steps under BF16 autocast (matching Colab CUDA):
+        # loss must drop while frozen base_weight stays 100% bit-identical!
+        ids = torch.randint(1, 128, (2, 16))
+        mask = torch.ones(2, 16, dtype=torch.bool)
+        roles = build_role_ids(torch.tensor([16, 16]), 16)
+        target = torch.randn(2, 16, 64)
+        opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], lr=3e-3)
+        loss0 = None
+        for _ in range(12):
+            opt.zero_grad()
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                pred = m(ids, mask, roles)["pred"]
+            loss = (pred.float() - target).square().mean()
+            if loss0 is None:
+                loss0 = float(loss.item())
+            loss.backward()
+            opt.step()
+        self.assertLess(float(loss.item()), 0.7 * loss0)
+
+        # Confirm base_weight buffers never moved a single bit!
+        for name, mod in m.named_modules():
+            if isinstance(mod, LoRASTEQuantLinear):
+                orig_k = name[len("backbone.") :] + ".weight"
+                self.assertEqual(float((mod.base_weight - bb_orig_sd[orig_k]).abs().max()), 0.0)
+
+        # Save snapped compact LoRA checkpoint (must NOT contain full-rank backbone weights!)
+        m.eval()
+        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+            pred_qat = m(ids, mask, roles)["pred"].clone()
+        sd = _snapped_qat_state_dict(m)
+        self.assertTrue(any("lora_a" in k for k in sd))
+        self.assertFalse(any(k.startswith("backbone.layers.") and k.endswith(".weight") for k in sd))
+
+        # Reload into fresh MossCombEncoder(backbone_mode='lora') with untouched base weights,
+        # merge + apply RTN gdn_attn_head_int8 -> MUST match in-memory QAT output bit-for-bit!
+        bb_fresh = ToyBackbone(128, 64, 2).to(dtype=torch.bfloat16)
+        bb_fresh.load_state_dict(bb_orig_sd)
+        m_reload = MossCombEncoder(cfg, bb_fresh).eval()
+        m_reload.load_trainable_state_dict(sd)
+        apply_fake_int4_quantization(
+            m_reload,
+            method="rtn",
+            group_size=64,
+            quantize_embeddings=False,
+            keep_readout_fp16=True,
+            mixed_precision="gdn_attn_head_int8",
+        )
+        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+            pred_reload = m_reload(ids, mask, roles)["pred"]
+        self.assertLess(float((pred_reload - pred_qat).abs().max()), 1e-4)
+
+        # Clean unwrap restores LoRALinear
+        unwrap_ste_qat_inplace(m, snap_weights=True)
+        self.assertFalse(any(isinstance(mod, LoRASTEQuantLinear) for mod in m.modules()))
+
+    def test_balanced_bilingual_batches_and_quads(self):
+        import random
+        from seft_comb.seft_data import generate_seft_quads, infer_record_lang
+        from seft_comb.train_comb import build_balanced_length_bucketed_batches, sample_balanced_quads
+
+        # 1. Language inference fallback on natural prompts
+        self.assertEqual(infer_record_lang({"lang": "unknown", "prompt": "两只红色茶杯"}), "zh")
+        self.assertEqual(infer_record_lang({"lang": "unknown", "prompt": "Two red teacups"}), "en")
+        self.assertEqual(infer_record_lang({"lang": "zh", "prompt": "JSON text"}), "zh")
+
+        # 2. Skewed 80/20 ZH/EN pool -> capped 1.25x in-batch mixed bucketing (no pure-lang oscillation!)
+        rng = random.Random(123)
+        zh_ids = list(range(0, 160))
+        en_ids = list(range(160, 200))
+        lens = {i: 20 + (i * 13) % 120 for i in range(200)}
+        batches = build_balanced_length_bucketed_batches(zh_ids, en_ids, lens, batch_size=16, rng=rng)
+        zh_set = set(zh_ids)
+        n_zh = sum(1 for b in batches for idx in b if idx in zh_set)
+        n_en = sum(1 for b in batches for idx in b if idx not in zh_set)
+        self.assertEqual(n_zh, 160)
+        self.assertEqual(n_en, 50)  # capped at 1.25x * 40 = 50 (never oversampled 4x!)
+        mixed_batches = sum(1 for b in batches if any(i in zh_set for i in b) and any(i not in zh_set for i in b))
+        self.assertGreaterEqual(mixed_batches, len(batches) // 2)
+
+        # Even with higher max_upsample=2.0, minority is sampled without-replacement at most 2x (80),
+        # and batches remain mixed ZH+EN in-batch (never segregated pure-ZH / pure-EN!)
+        batches_eq = build_balanced_length_bucketed_batches(
+            zh_ids, en_ids, lens, batch_size=16, rng=rng, max_upsample=2.0
+        )
+        n_zh_eq = sum(1 for b in batches_eq for idx in b if idx in zh_set)
+        n_en_eq = sum(1 for b in batches_eq for idx in b if idx not in zh_set)
+        self.assertEqual((n_zh_eq, n_en_eq), (160, 80))
+        mixed_eq = sum(1 for b in batches_eq if any(i in zh_set for i in b) and any(i not in zh_set for i in b))
+        self.assertGreaterEqual(mixed_eq, len(batches_eq) - 2)
+
+        # 3. Fresh generated SEFT quads are strictly 50/50 ZH/EN even including directive_with_title!
+        tq, dq = generate_seft_quads(num_train_quads=56, num_dev_quads=28)
+        self.assertEqual(sum(1 for q in tq if q["lang"] == "zh"), 28)
+        self.assertEqual(sum(1 for q in tq if q["lang"] == "en"), 28)
+        self.assertEqual(sum(1 for q in dq if q["lang"] == "zh"), 14)
+        self.assertEqual(sum(1 for q in dq if q["lang"] == "en"), 14)
+
+        # 4. Balanced quad sampler produces exact 2 ZH + 2 EN even on a skewed quad pool!
+        skewed_quads = [q for q in tq if q["lang"] == "zh"] + [q for q in tq if q["lang"] == "en"][:8]
+        zq = [q for q in skewed_quads if q["lang"] == "zh"]
+        eq = [q for q in skewed_quads if q["lang"] == "en"]
+        for _ in range(10):
+            picked = sample_balanced_quads(skewed_quads, zq, eq, quad_batch=4, rng=rng, balance_lang=True)
+            self.assertEqual(len(picked), 4)
+            self.assertEqual(sum(1 for q in picked if q["lang"] == "zh"), 2)
+            self.assertEqual(sum(1 for q in picked if q["lang"] == "en"), 2)
+
+
+class TestV5BlackwellVelAndAWQ(unittest.TestCase):
+    def test_frozen_dit_velocity_distiller_oracle_parity_and_gradient_flow(self):
+        from seft_comb.train_comb import FrozenDiTVelocityDistiller
+
+        torch.manual_seed(501)
+        mini_dit = _MiniMOSSDiT(dim=64, ffn_dim=128, heads=4, layers=4, text_dim=48, freq_dim=16).eval()
+        mini_dit.requires_grad_(False)
+        dit_ro = MultiDepthDiTReadout(mini_dit, probe_layers=(0, 2, 3)).eval()
+        distiller = FrozenDiTVelocityDistiller(
+            mini_dit, dit_ro, resolution=32, checkpoint_layers=True
+        )
+
+        # Mixed-length padded batch: lengths 16 and 10
+        lens = torch.tensor([16, 10], dtype=torch.long)
+        vmask = torch.zeros(2, 16, dtype=torch.bool)
+        vmask[0, :16] = True
+        vmask[1, :10] = True
+        y_tea = torch.randn(2, 16, 48) * vmask.unsqueeze(-1).float()
+        # Oracle student matches y_tea on valid tokens, HUGE garbage on pad tokens 10..15!
+        s_oracle = torch.randn(2, 16, 48) * 10.0
+        s_oracle[0, :16] = y_tea[0, :16]
+        s_oracle[1, :10] = y_tea[1, :10]
+        noise = torch.randn(2, 16, 2, 2)
+
+        with torch.no_grad():
+            loss_oracle, met_oracle = distiller.compute_velocity_loss(
+                s_oracle, y_tea, vmask, lens, t_val=740.0, noise=noise
+            )
+        self.assertLess(float(loss_oracle.item()), 1e-5)
+        self.assertLess(met_oracle["vel_rmse"], 1e-3)
+        self.assertGreater(met_oracle["vel_cos"], 0.99999)
+
+        # Gradient flow through checkpointed DiT -> LoRA + 4L head + readout, with ALL DiT & base weights frozen!
+        bb = ToyBackbone(64, 64, 2)
+        cfg = default_config_for_arm(
+            "v4_pyramid_bidir4",
+            dim=64,
+            out_dim=48,
+            heads=4,
+            mlp_dim=128,
+            readout_hidden=64,
+            pyramid_taps=(0,),
+            backbone_mode="lora",
+            lora_rank=4,
+            lora_alpha=8.0,
+        )
+        student = MossCombEncoder(cfg, bb).train()
+        # Non-zero lora_b and head out_proj (simulating a trained Stage-1 checkpoint beyond Step-0 zero-init!)
+        for mod in student.modules():
+            if hasattr(mod, "lora_b"):
+                nn.init.normal_(mod.lora_b, std=0.05)
+        for blk in student.head_blocks:
+            with torch.no_grad():
+                blk.attn_gate.fill_(0.1)
+                blk.ffn_gate.fill_(0.1)
+
+        ids = torch.randint(1, 64, (2, 16))
+        roles = build_role_ids(lens, 16)
+        out = student(ids, vmask, roles)
+        vel_loss, vmet = distiller.compute_velocity_loss(
+            out["pred"], y_tea, vmask, lens, t_val=820.0, noise=noise
+        )
+        vel_loss.backward()
+        self.assertTrue(torch.isfinite(vel_loss).item())
+        self.assertGreater(vmet["vel_rmse"], 0.0)
+        # All DiT params remain strictly frozen (grad is None)
+        for p in mini_dit.parameters():
+            self.assertIsNone(p.grad)
+        # Readout, head, and LoRA adapters receive finite non-zero gradients
+        self.assertIsNotNone(student.readout.out.weight.grad)
+        self.assertGreater(float(student.readout.out.weight.grad.norm()), 0.0)
+        self.assertIsNotNone(student.head_blocks[0].qkv.weight.grad)
+        self.assertGreater(float(student.head_blocks[0].qkv.weight.grad.norm()), 0.0)
+        lora_grads = [
+            float(p.grad.norm())
+            for n, p in student.named_parameters()
+            if "lora_" in n and p.grad is not None
+        ]
+        self.assertGreater(len(lora_grads), 0)
+        self.assertGreater(max(lora_grads), 0.0)
+
+    def test_awq_offset_rmsnorm_exact_identity_mse_reduction_and_mlx_parity(self):
+        import copy
+        from seft_comb.quantize_seft import (
+            apply_fake_int4_quantization,
+            calibrate_and_apply_awq_mlp_smoothing,
+        )
+
+        class _OffsetRMSNorm(nn.Module):
+            def __init__(self, dim: int):
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(dim))
+                self.eps = 1e-6
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                inv = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
+                return ((x.float() * inv) * (1.0 + self.weight.float())).to(x.dtype)
+
+        class _OutlierSwiGLULayer(nn.Module):
+            def __init__(self, dim: int):
+                super().__init__()
+                self.post_attention_layernorm = _OffsetRMSNorm(dim)
+                self.mlp = nn.Module()
+                self.mlp.gate_proj = nn.Linear(dim, dim * 2, bias=False)
+                self.mlp.up_proj = nn.Linear(dim, dim * 2, bias=False)
+                self.mlp.down_proj = nn.Linear(dim * 2, dim, bias=False)
+
+            def forward(self, h: torch.Tensor) -> torch.Tensor:
+                x = self.post_attention_layernorm(h)
+                g = F.silu(self.mlp.gate_proj(x))
+                u = self.mlp.up_proj(x)
+                return h + self.mlp.down_proj(g * u)
+
+        class _OutlierBackbone(nn.Module):
+            def __init__(self, vocab: int = 64, dim: int = 64):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab, dim)
+                self.layers = nn.ModuleList([_OutlierSwiGLULayer(dim) for _ in range(2)])
+                self.norm = _OffsetRMSNorm(dim)
+
+            def forward(self, input_ids, attention_mask=None, output_hidden_states=False, **kwargs):
+                h = self.embed_tokens(input_ids)
+                # Inject strong per-channel outlier on channels 0..3 -> stresses INT4 group quantization!
+                h = h.clone()
+                h[..., :4] = h[..., :4] * 18.0
+                hs = [h]
+                for lyr in self.layers:
+                    h = lyr(h)
+                    hs.append(h)
+                h = self.norm(h)
+                return SimpleNamespace(
+                    last_hidden_state=h,
+                    hidden_states=tuple(hs) if output_hidden_states else None,
+                )
+
+        torch.manual_seed(502)
+        bb = _OutlierBackbone(64, 64)
+        # Also inject strong intermediate outlier in up_proj rows 0..3 to stress down_proj INT4!
+        with torch.no_grad():
+            for lyr in bb.layers:
+                lyr.post_attention_layernorm.weight[:4].fill_(3.0)
+                lyr.mlp.up_proj.weight[:4].mul_(14.0)
+                lyr.mlp.down_proj.weight[:, :4].div_(8.0)
+
+        cfg = default_config_for_arm(
+            "v4_pyramid_bidir4",
+            dim=64,
+            out_dim=48,
+            heads=4,
+            mlp_dim=128,
+            readout_hidden=64,
+            pyramid_taps=(0,),
+            backbone_mode="frozen",
+        )
+        m_ref = MossCombEncoder(cfg, copy.deepcopy(bb)).eval()
+        m_awq = MossCombEncoder(cfg, copy.deepcopy(bb)).eval()
+        m_awq.load_state_dict(m_ref.state_dict())
+        m_rtn = MossCombEncoder(cfg, copy.deepcopy(bb)).eval()
+        m_rtn.load_state_dict(m_ref.state_dict())
+
+        ids = torch.randint(1, 64, (8, 16))
+        mask = torch.ones(8, 16, dtype=torch.bool)
+        roles = build_role_ids(torch.full((8,), 16), 16)
+        batch = {"input_ids": ids, "attention_mask": mask, "role_ids": roles}
+
+        with torch.no_grad():
+            y_fp = m_ref(ids, mask, roles)["pred"].float()
+
+        # Snapshot NumPy weights BEFORE folding to verify export_mlx.apply_awq_scales_np parity
+        pre_np = {
+            k: v.detach().cpu().float().numpy().copy()
+            for k, v in m_awq.state_dict().items()
+            if k.startswith("backbone.layers.")
+        }
+
+        awq_scales, awq_stats = calibrate_and_apply_awq_mlp_smoothing(
+            m_awq, [batch], group_size=64, bits=4
+        )
+        self.assertEqual(awq_stats["layers_smoothed"], 2)
+        self.assertEqual(awq_stats["in_folded"], 2)
+        self.assertEqual(awq_stats["mid_folded"], 2)
+        self.assertLess(awq_stats["mean_in_mse_ratio"], 0.85)
+        self.assertLess(awq_stats["mean_mid_mse_ratio"], 0.85)
+
+        # 1. Exact pre-quantization mathematical identity (< 1e-4) despite OffsetRMSNorm!
+        with torch.no_grad():
+            y_awq_fp = m_awq(ids, mask, roles)["pred"].float()
+        self.assertLess(float((y_awq_fp - y_fp).abs().max()), 1e-4)
+
+        # 2. Verify exact closed-form AWQ scale folding matches PyTorch in-place fold!
+        for idx in range(2):
+            s_in = awq_scales[f"backbone.layers.{idx}.s_in"].numpy()
+            s_mid = awq_scales[f"backbone.layers.{idx}.s_mid"].numpy()
+            pre_np[f"backbone.layers.{idx}.post_attention_layernorm.weight"] = (
+                (1.0 + pre_np[f"backbone.layers.{idx}.post_attention_layernorm.weight"]) / s_in - 1.0
+            )
+            pre_np[f"backbone.layers.{idx}.mlp.gate_proj.weight"] *= s_in[None, :]
+            pre_np[f"backbone.layers.{idx}.mlp.up_proj.weight"] = (
+                pre_np[f"backbone.layers.{idx}.mlp.up_proj.weight"] * s_in[None, :] / s_mid[:, None]
+            )
+            pre_np[f"backbone.layers.{idx}.mlp.down_proj.weight"] *= s_mid[None, :]
+        for k, arr in pre_np.items():
+            pt_arr = m_awq.state_dict()[k].detach().cpu().float().numpy()
+            self.assertLess(float(np.abs(arr - pt_arr).max()), 1e-5, f"AWQ closed-form mismatch on {k}")
+
+        # 3. Post-INT4 quantization MSE is strictly lower with AWQ smoothing than plain RTN!
+        apply_fake_int4_quantization(
+            m_rtn, method="rtn", group_size=64, quantize_embeddings=False, mixed_precision="gdn_attn_head_int8"
+        )
+        apply_fake_int4_quantization(
+            m_awq, method="rtn", group_size=64, quantize_embeddings=False, mixed_precision="gdn_attn_head_int8"
+        )
+        with torch.no_grad():
+            mse_rtn = float((m_rtn(ids, mask, roles)["pred"].float() - y_fp).square().mean())
+            mse_awq = float((m_awq(ids, mask, roles)["pred"].float() - y_fp).square().mean())
+        self.assertLess(mse_awq, 0.70 * mse_rtn, f"Expected AWQ MSE ({mse_awq}) << RTN MSE ({mse_rtn})")
+
+    def test_v5_gdn8emb8_vlm_s2t_hard_wild_and_cli(self):
+        from seft_comb.colab_cli import build_parser
+        from seft_comb.factorial_eval import build_hard_wild_roster, fingerprint
+        from seft_comb.quantize_seft import resolve_embedding_quant_bits, resolve_module_quant_bits
+        from seft_comb.seft_data import forbidden_eval_fingerprints
+        from seft_comb.vlm_judge import normalize_cjk_s2t, score_row_answers
+
+        # 1. gdn_attn_head_emb_int8 bit routing in PyTorch quantize_seft!
+        for name, expected in [
+            ("readout.out", 16),
+            ("backbone.layers.0.linear_attn.in_proj_qkv", 8),
+            ("backbone.layers.3.self_attn.q_proj", 8),
+            ("head_blocks.0.qkv", 8),
+            ("backbone.layers.0.mlp.gate_proj", 4),
+        ]:
+            self.assertEqual(resolve_module_quant_bits(name, mixed_precision="gdn_attn_head_emb_int8"), expected)
+        self.assertEqual(resolve_embedding_quant_bits("gdn_attn_head_emb_int8"), 8)
+
+        # 2. VLM Judge Traditional/Simplified OCR diagnostic (keeps strict banner_ok untouched!)
+        self.assertEqual(normalize_cjk_s2t("清嵐"), "清岚")
+        self.assertEqual(normalize_cjk_s2t("紙鳶"), "纸鸢")
+        dummy_row = {
+            "id": "f0_00",
+            "kind": "factorial",
+            "lang": "zh",
+            "text": "清岚",
+            "checks": [
+                ("count_a", "q"),
+                ("color_a", "q"),
+                ("count_b", "q"),
+                ("color_b", "q"),
+                ("placement", "q"),
+                ("banner", "q"),
+                ("bg", "q"),
+            ],
+            "foil": "q",
+        }
+        yes = {"margin": 4.0, "mass": 0.99}
+        no = {"margin": -4.0, "mass": 0.99}
+        base_ans = {
+            "count_a": yes,
+            "color_a": yes,
+            "count_b": yes,
+            "color_b": yes,
+            "placement": yes,
+            "bg": yes,
+            "quality": yes,
+            "foil": no,
+        }
+        r_exact = score_row_answers(dummy_row, {**base_ans, "ocr": "清岚"})
+        r_s2t = score_row_answers(dummy_row, {**base_ans, "ocr": "清嵐"})
+        r_corrupt = score_row_answers(dummy_row, {**base_ans, "ocr": "清崗"})
+        self.assertEqual((r_exact["banner_ok"], r_exact["ocr_s2t_equiv"], r_exact["ocr_status"]), (1, 1, "exact"))
+        self.assertEqual((r_s2t["banner_ok"], r_s2t["ocr_s2t_equiv"], r_s2t["ocr_status"]), (0, 1, "s2t_equiv"))
+        self.assertEqual((r_corrupt["banner_ok"], r_corrupt["ocr_s2t_equiv"], r_corrupt["ocr_status"]), (0, 0, "corrupt"))
+
+        # 3. Hard-wild roster disjointness & firewall coverage
+        hw = build_hard_wild_roster()
+        self.assertEqual(len(hw), 8)
+        self.assertEqual(sum(1 for r in hw if r["lang"] == "zh"), 3)
+        self.assertEqual(sum(1 for r in hw if r["lang"] == "en"), 5)
+        bad = forbidden_eval_fingerprints()
+        for r in hw:
+            self.assertEqual(r["kind"], "hard_wild")
+            self.assertIn(fingerprint(r["prompt"]), bad)
+
+        # 4. CLI parser v5 flags & defaults
+        p = build_parser()
+        a_tr = p.parse_args(["train", "--arms", "v4_pyramid_bidir4"])
+        self.assertFalse(a_tr.balance_lang)
+        a_tr_bal = p.parse_args(["train", "--arms", "v4_pyramid_bidir4", "--balance-lang"])
+        self.assertTrue(a_tr_bal.balance_lang)
+        a_vel = p.parse_args([
+            "distill-vel", "--arm", "v4l_v4_pyramid_bidir4", "--vel-steps", "800", "--vel-batch-size", "8"
+        ])
+        self.assertEqual((a_vel.arm, a_vel.vel_steps, a_vel.vel_batch_size), ("v4l_v4_pyramid_bidir4", 800, 8))
+        a_ev = p.parse_args([
+            "eval-arms", "--arms", "Qwen", "v4l_v4_pyramid_bidir4",
+            "--quantize-arms", "v4l_v4_pyramid_bidir4",
+            "--mixed-precision", "gdn_attn_head_emb_int8",
+            "--quant-methods", "awq_rtn", "awq_seft_gn",
+            "--hard-wild",
+        ])
+        self.assertTrue(a_ev.hard_wild)
+        self.assertEqual(a_ev.dit_batch, 0)
+        self.assertEqual(a_ev.mixed_precision, "gdn_attn_head_emb_int8")
+        self.assertEqual(a_ev.quant_methods, ["awq_rtn", "awq_seft_gn"])
 
 
 if __name__ == "__main__":

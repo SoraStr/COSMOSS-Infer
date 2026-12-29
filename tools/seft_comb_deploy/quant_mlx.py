@@ -20,7 +20,22 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-VALID_MIXED_PROFILES = ("none", "attn_head_int8")
+VALID_MIXED_PROFILES = (
+    "none",
+    "attn_head_int8",
+    "gdn_attn_head_int8",
+    "gdn_attn_head_emb_int8",
+    "all_int8",
+)
+
+
+def resolve_embedding_quant_bits(mixed_precision: str = "none") -> int:
+    """Exact mirror of `quantize_seft.resolve_embedding_quant_bits` (4 or 8 bits)."""
+    if mixed_precision not in VALID_MIXED_PROFILES:
+        raise ValueError(
+            f"Unknown mixed_precision={mixed_precision!r}; expected one of {VALID_MIXED_PROFILES}"
+        )
+    return 8 if mixed_precision in ("all_int8", "gdn_attn_head_emb_int8") else 4
 
 
 def resolve_module_quant_bits(
@@ -37,6 +52,15 @@ def resolve_module_quant_bits(
     clean = mod_name.replace("._orig_mod.", ".")
     if keep_readout_fp16 and clean.startswith("readout."):
         return 16
+    if mixed_precision == "all_int8":
+        return 8
+    if mixed_precision in ("gdn_attn_head_int8", "gdn_attn_head_emb_int8"):
+        if (
+            clean.startswith(("head_blocks.", "pyramid_tap."))
+            or ".self_attn." in clean
+            or ".linear_attn." in clean
+        ):
+            return 8
     if mixed_precision == "attn_head_int8":
         if clean.startswith(("head_blocks.", "pyramid_tap.")) or ".self_attn." in clean:
             return 8

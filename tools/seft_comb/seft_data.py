@@ -33,6 +33,7 @@ from .comb_encoder import MOSS_PREFIX_IDS, MOSS_SUFFIX_IDS, moss_format_prompt
 from .factorial_eval import (
     EVAL_FAMILIES,
     build_factorial_roster,
+    build_hard_wild_roster,
     build_wild_sanity_roster,
     fingerprint,
 )
@@ -91,12 +92,14 @@ EDIT_OPS: tuple[str, ...] = (
 
 
 def forbidden_eval_fingerprints() -> set[str]:
-    """Build strict firewall of ALL evaluation prompts (4 families x 256 states + wild)."""
+    """Build strict firewall of ALL evaluation prompts (4 families x 256 states + wild + hard_wild)."""
     bad = set()
     for fam in range(len(EVAL_FAMILIES)):
         for r in build_factorial_roster(families=(fam,), full_256=True):
             bad.add(fingerprint(r["prompt"]))
     for r in build_wild_sanity_roster():
+        bad.add(fingerprint(r["prompt"]))
+    for r in build_hard_wild_roster():
         bad.add(fingerprint(r["prompt"]))
     return bad
 
@@ -292,7 +295,8 @@ def generate_seft_quads(
         while quad_idx < target_quads and attempts < target_quads * 20:
             attempts += 1
             op = EDIT_OPS[quad_idx % len(EDIT_OPS)]
-            lang = "zh" if (op == "zh_directive_with_title" or rng.random() < 0.52) else "en"
+            # Strictly 50/50 balanced ZH/EN across EVERY edit operator (fixes v4's 59/41 ZH skew!)
+            lang = "zh" if ((quad_idx // len(EDIT_OPS)) % 2 == 0) else "en"
             f1, f2 = rng.sample(fam_pool, 2)
 
             def make_pair(fam_i: int) -> tuple[str, str]:
@@ -325,8 +329,8 @@ def generate_seft_quads(
                     p1, _ = _render_scene_prompt(fam, lang, n_a, n_b, swap, lay, True, ban, bg, st)
                 elif op == "zh_directive_with_title":
                     ban_edit = "poster_json" if rng.random() < 0.35 else "directive_title"
-                    p0, _ = _render_scene_prompt(fam, "zh", n_a, n_b, swap, lay, flip, "none", bg, st)
-                    p1, _ = _render_scene_prompt(fam, "zh", n_a, n_b, swap, lay, flip, ban_edit, bg, st)
+                    p0, _ = _render_scene_prompt(fam, lang, n_a, n_b, swap, lay, flip, "none", bg, st)
+                    p1, _ = _render_scene_prompt(fam, lang, n_a, n_b, swap, lay, flip, ban_edit, bg, st)
                 elif op == "null_bg_edit":
                     bg2 = (bg + rng.choice([1, 2, 3])) % 4
                     p0, _ = _render_scene_prompt(fam, lang, n_a, n_b, swap, lay, flip, ban, bg, st)
@@ -577,6 +581,40 @@ def generate_hard_compositional_prompts(
         ("薰衣草紫", "lavender"),
         ("象牙白", "ivory white"),
         ("炭黑", "charcoal black"),
+        ("天蓝", "sky blue"),
+        ("赭红", "terracotta"),
+        ("薄荷绿", "mint green"),
+        ("金黄", "golden yellow"),
+    )
+    # Large open-vocabulary pool (disjoint from EVAL_FAMILIES & hard_wild!) so hard compositional
+    # prompts directly cure EN color_a / order_flip / counting WITHOUT narrowing CJK/EN vocab!
+    open_objects_en = (
+        "wooden spoons", "ceramic bowls", "glass jars", "tin cans", "cork stoppers",
+        "chalk sticks", "binder clips", "rubber erasers", "paper lanterns", "brass bells",
+        "clay whistles", "bamboo combs", "felt coasters", "porcelain cups", "leather wallets",
+        "metal funnels", "plastic funnels", "paint rollers", "sewing spools", "knitting needles",
+        "wooden clothespins", "pocket mirrors", "ceramic coasters", "enamel mugs", "stone pebbles",
+        "linen napkins", "wooden dice", "plastic cones", "toy sailboats", "glass bottles",
+        "copper ladles", "bamboo chopsticks", "woven baskets", "metal ladles", "ceramic pitchers",
+        "felt slippers", "canvas pouches", "paper fans", "wooden spatulas", "steel whisks",
+        "rubber bands", "wooden rulers", "brass compasses", "clay teapots", "tin whistles",
+        "sponge cubes", "ceramic tiles", "glass prisms", "wooden tops", "paper cranes",
+    )
+    # Remove any noun accidentally colliding with EVAL_FAMILIES (e.g. 'whistles', 'staplers')
+    eval_words = {w.lower() for f in EVAL_FAMILIES for w in (f[1], f[3])}
+    open_objects_en = tuple(o for o in open_objects_en if not any(ew in o.lower() for ew in eval_words))
+    open_titles_zh = (
+        "清风", "明月", "苍松", "翠柏", "寒梅", "初雪", "落霞", "孤鹜", "秋水", "长天",
+        "烟雨", "江南", "素心", "墨韵", "山峦", "溪桥", "幽兰", "竹影", "疏林", "晚照",
+        "晨露", "晓风", "星河", "云海", "沧浪", "碧波", "晴空", "清漪", "古渡", "青石",
+        "白鹭", "归雁", "轻舟", "渔火", "霜叶", "枫桥", "石径", "寒泉", "松涛", "桂影",
+        "芳菲", "清欢", "闲云", "白鸥", "锦瑟", "玉笛", "兰亭", "杏花", "梨白", "桃夭",
+    )
+    open_titles_en = (
+        "VERDANT", "SOLARIS", "LINDEN", "QUARTZ", "COBALT", "TIMBER", "VALLEY", "SUMMIT",
+        "BREEZE", "MEADOW", "CANYON", "PEBBLE", "GARNET", "WILLOW", "CEDAR", "DRIFT",
+        "LANTERN", "MARBLE", "SAFFRON", "INDIGO", "VELVET", "COPPER", "ORCHARD", "ZENITH",
+        "RIPPLE", "BEACON", "CLOVER", "SPARROW", "THISTLE", "HORIZON", "VESPER", "CITRUS",
     )
 
     def _make_hard_prompt(cat: int, fam: tuple[str, ...], lang: str) -> tuple[str, str]:
@@ -739,6 +777,54 @@ def generate_hard_compositional_prompts(
                     )
             return p, "hard_count_directive"
 
+        if cat == 4:
+            # Category 4: Open-vocabulary English color-binding + counting + order_flip booster
+            # Directly attacks v4l's #1 Walsh gap (EN color_a + lang + order_flip) without fixed families!
+            obj_a, obj_b = rng.sample(open_objects_en, 2)
+            (_, c1_en), (_, c2_en) = rng.sample(extra_colors, 2)
+            n_a = rng.choice([2, 3, 4])
+            n_b = rng.choice([2, 3, 4])
+            flip = rng.random() < 0.65
+            named = rng.random() < 0.45
+            with_ban = rng.random() < 0.50
+            bg_s = rng.choice(bgs_en)
+            pa = f"{num_en[n_a]} {c1_en} {obj_a}"
+            pb = f"{num_en[n_b]} {c2_en} {obj_b}"
+            pair = f"{pb} and {pa}" if flip else f"{pa} and {pb}"
+            if named:
+                lay = f"Place all {obj_a} neatly in the top row and all {obj_b} neatly in the bottom row."
+            elif rng.random() < 0.5:
+                lay = "Arrange them cleanly into two horizontal rows with the first mentioned group on top and the second mentioned group on the bottom."
+            else:
+                lay = "Arrange them cleanly into two horizontal rows with the second mentioned group in the upper row and the first mentioned group in the lower row."
+            if with_ban:
+                t_en = rng.choice(open_titles_en)
+                ban = f' Place a clean white horizontal sign along the top edge reading "{t_en}" in bold black uppercase letters on one line.'
+            else:
+                ban = " Keep the scene completely free of any text, signs, or labels."
+            return f"{bg_s} Show only {pair}. {lay}{ban} Every item is clearly separated and none overlap.", "hard_open_en_bind"
+
+        if cat == 5:
+            # Category 5: Diverse rare-radical CJK typography + spatial scene (prevents 30-title memorization!)
+            t_zh = rng.choice(open_titles_zh)
+            (_, c1_en), (_, c2_en) = rng.sample(extra_colors, 2)
+            c1_zh = next(cz for cz, ce in extra_colors if ce == c1_en)
+            c2_zh = next(cz for cz, ce in extra_colors if ce == c2_en)
+            n_a = rng.choice([2, 3, 4])
+            n_b = rng.choice([2, 3])
+            flip = rng.random() < 0.60
+            bg_s = rng.choice(bgs_zh)
+            pa = f"{num_zh[n_a]}{zh_a_cl}{c1_zh}{zh_a_noun}"
+            pb = f"{num_zh[n_b]}{zh_b_cl}{c2_zh}{zh_b_noun}"
+            pair = f"{pb}、{pa}" if flip else f"{pa}、{pb}"
+            ptr = (
+                "整齐分成上下两排，先提到的那一组在上排，后提到的那一组在下排。"
+                if rng.random() < 0.6
+                else f"整齐分成上下两排，{zh_a_noun}在上排，{zh_b_noun}在下排。"
+            )
+            ban = f"画面正上方白底小标牌单行黑色粗体大字写着「{t_zh}」，画面中不要出现其他文字或排版说明。"
+            return f"{bg_s}，桌面仅有{pair}。{ptr}{ban}所有物品清晰分开互不遮挡。", "hard_open_zh_glyph"
+
         # Category 3: Explicit reversed-order & former/latter anaphoric pointer resolution
         n_a = rng.choices([2, 3, 4], weights=[3, 5, 2])[0]
         n_b = rng.choices([2, 3, 4], weights=[3, 5, 2])[0]
@@ -791,8 +877,13 @@ def generate_hard_compositional_prompts(
         attempts = 0
         while count < target_n and attempts < target_n * 15:
             attempts += 1
-            cat = count % 4
-            lang = "zh" if (count % 2 == 0) else "en"
+            cat = count % 6
+            if cat == 4:
+                lang = "en"
+            elif cat == 5:
+                lang = "zh"
+            else:
+                lang = "zh" if (count % 2 == 0) else "en"
             fam = TRAIN_FAMILIES[rng.choice(fam_pool)]
             prompt, src = _make_hard_prompt(cat, fam, lang)
             fp = fingerprint(prompt)
@@ -1055,6 +1146,20 @@ def build_or_load_teacher_cache(
     return cache_dir
 
 
+def infer_record_lang(rec: dict[str, Any]) -> str:
+    """Classify a cached prompt record cleanly as 'zh' or 'en' (handles 'unknown'/'mixed' natural rows)."""
+    raw = str(rec.get("lang", "")).strip().lower()
+    if raw.startswith("zh") or raw in ("cn", "chinese"):
+        return "zh"
+    if raw.startswith("en") or raw == "english":
+        return "en"
+    prompt = str(rec.get("prompt", ""))
+    for ch in prompt:
+        if "\u4e00" <= ch <= "\u9fff":
+            return "zh"
+    return "en"
+
+
 class TeacherFeatureBank:
     """In-memory GPU/CPU bank for fast batched training over cached teacher hidden states."""
 
@@ -1073,6 +1178,27 @@ class TeacherFeatureBank:
 
         self.train_indices = [r["idx"] for r in self.records if r["split"] == "train"]
         self.dev_indices = [r["idx"] for r in self.records if r["split"] == "dev"]
+        self.record_langs = [infer_record_lang(r) for r in self.records]
+        self.train_zh_indices = [i for i in self.train_indices if self.record_langs[i] == "zh"]
+        self.train_en_indices = [i for i in self.train_indices if self.record_langs[i] == "en"]
+        self.dev_zh_indices = [i for i in self.dev_indices if self.record_langs[i] == "zh"]
+        self.dev_en_indices = [i for i in self.dev_indices if self.record_langs[i] == "en"]
+
+    def lang_stats(self) -> dict[str, Any]:
+        tq = self.quads.get("train", [])
+        dq = self.quads.get("dev", [])
+        return {
+            "train_total": len(self.train_indices),
+            "train_zh": len(self.train_zh_indices),
+            "train_en": len(self.train_en_indices),
+            "dev_total": len(self.dev_indices),
+            "dev_zh": len(self.dev_zh_indices),
+            "dev_en": len(self.dev_en_indices),
+            "train_quads_zh": sum(1 for q in tq if q.get("lang") == "zh"),
+            "train_quads_en": sum(1 for q in tq if q.get("lang") == "en"),
+            "dev_quads_zh": sum(1 for q in dq if q.get("lang") == "zh"),
+            "dev_quads_en": sum(1 for q in dq if q.get("lang") == "en"),
+        }
 
     def collate(self, indices: list[int], target_device: torch.device) -> dict[str, torch.Tensor]:
         lens = [int(self.lengths[i]) for i in indices]

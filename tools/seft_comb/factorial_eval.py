@@ -510,6 +510,175 @@ def build_wild_sanity_roster() -> list[dict[str, Any]]:
     return rows
 
 
+def build_hard_wild_roster() -> list[dict[str, Any]]:
+    """8 challenging real-world prompts (`h00..h07`, `kind='hard_wild'`) designed to prevent
+    benchmark saturation once `w00..w11` reaches 11/12:
+      - 5-object counting + color binding + single-row spatial ordering
+      - Bilingual CN+EN poster typography & rare CJK characters ('曦澜', '鹤影')
+      - Nested 3D spatial relations (inside / behind / left / right)
+      - 4-item structured JSON poster
+      - Complex English multi-attribute color-binding & reversed discourse order
+      - Fine optical material & directional lighting realism
+    Strictly disjoint from `EVAL_FAMILIES`, `TRAIN_FAMILIES`, and `w00..w11`.
+    """
+    specs = [
+        (
+            "h00",
+            "hard_count5_en",
+            "en",
+            "Overhead flat lay on matte slate gray stone: exactly five small glass marbles arranged in one straight horizontal line from left to right — first red, second blue, third yellow, fourth green, and fifth white. Crisp separation, zero text.",
+            [
+                ("s1", "There are exactly five glass marbles visible."),
+                ("s2", "The marbles form one straight horizontal line."),
+                ("s3", "The leftmost marble is red and the rightmost marble is white."),
+                ("s4", "There is no text or lettering anywhere in the picture."),
+            ],
+            "",
+        ),
+        (
+            "h01",
+            "hard_rare_cjk_poster",
+            "zh",
+            "极简米白色艺术展海报，上下两栏构图：上方是一枝深青色水墨梅花，下方正中央单行黑色粗体大字写着「曦澜」，底部无其他任何杂字，不要把排版说明印在画中。",
+            [
+                ("banner", "The main title reads exactly 曦澜."),
+                ("s2", "A dark teal or ink plum blossom branch appears above the title."),
+                ("s3", "The background is minimalist warm off-white."),
+                ("s4", "No layout instruction words like 上下两栏 or 单行 appear printed on the poster."),
+            ],
+            "曦澜",
+        ),
+        (
+            "h02",
+            "hard_bilingual_poster",
+            "zh",
+            "深墨绿色平面海报，上方居中单行金色细衬线大字写着「鹤影」，正中央是一轮暖白色满月与黑色剪影松枝，底部小号英文无衬线字写着「AUTUMN 2026」，画面整洁克制。",
+            [
+                ("banner", "The main Chinese title reads exactly 鹤影."),
+                ("s2", "A warm white full moon with dark pine branches appears in the center."),
+                ("s3", "The English text AUTUMN 2026 appears near the bottom."),
+                ("s4", "The poster background is deep dark green."),
+            ],
+            "鹤影",
+        ),
+        (
+            "h03",
+            "hard_nested_space_en",
+            "en",
+            "Natural daylight studio photograph on a light oak table: a small yellow rubber duck sits inside a transparent glass bowl in the center; directly behind the bowl stands a tall blue ceramic pitcher, and to the left of the bowl lies a single red apple.",
+            [
+                ("s1", "A yellow rubber duck sits inside a clear glass bowl."),
+                ("s2", "A tall blue ceramic pitcher stands behind the glass bowl."),
+                ("s3", "A single red apple lies to the left of the glass bowl."),
+                ("s4", "All objects rest on a light wooden table."),
+            ],
+            "",
+        ),
+        (
+            "h04",
+            "hard_order_bind_en",
+            "en",
+            "Clean top-down photo on plain white paper showing only three emerald green dice and two crimson wooden chess rooks. Arrange them into two horizontal rows with the second mentioned group in the top row and the first mentioned group in the bottom row. No text.",
+            [
+                ("s1", "There are exactly three green dice clearly visible."),
+                ("s2", "There are exactly two red chess rooks clearly visible."),
+                ("s3", "The red chess rooks form the upper row and the green dice form the lower row."),
+                ("s4", "There is no visible text or sign in the picture."),
+            ],
+            "",
+        ),
+        (
+            "h05",
+            "hard_json_4item",
+            "en",
+            json.dumps(
+                {
+                    "summary": {
+                        "meta": ["poster"],
+                        "canvas": "single",
+                        "caption": "Warm cream editorial poster with dark navy title SOLSTICE at top, two terracotta vases in upper-middle row, three brass candlesticks in lower row, and small footer GALLERY.",
+                    },
+                    "items": [
+                        {
+                            "label": "text",
+                            "text": "SOLSTICE",
+                            "caption": "Centered single-line bold dark navy uppercase heading",
+                            "bbox": [-224, -200, -130, 200],
+                        },
+                        {
+                            "label": "object",
+                            "caption": "Two terracotta ceramic vases side by side",
+                            "bbox": [-106, -180, 28, 180],
+                        },
+                        {
+                            "label": "object",
+                            "caption": "Three slender brass candlesticks lined up",
+                            "bbox": [46, -180, 188, 180],
+                        },
+                        {
+                            "label": "text",
+                            "text": "GALLERY",
+                            "caption": "Small centered uppercase footer text",
+                            "bbox": [204, -120, 238, 120],
+                        },
+                    ],
+                    "bbox_coord_space": "abs_centralized",
+                    "bbox_format": "yxyx",
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            [
+                ("banner", "The main top title reads exactly SOLSTICE."),
+                ("s2", "Two terracotta vases appear above three brass candlesticks."),
+                ("s3", "The smaller footer text GALLERY appears at the bottom."),
+                ("s4", "The poster background is warm cream."),
+            ],
+            "SOLSTICE",
+        ),
+        (
+            "h06",
+            "hard_nested_space_zh",
+            "zh",
+            "自然侧光实拍浅灰色水泥台面：正中是一只敞开的浅棕色藤编篮，篮子里装着三颗紫红色无花果；藤篮右侧立着一只透明玻璃水杯装满半杯清水，藤篮左侧横放着一把银色餐刀，画面无文字。",
+            [
+                ("s1", "An open woven rattan basket sits in the center holding purple figs."),
+                ("s2", "A clear glass cup with water stands to the right of the basket."),
+                ("s3", "A silver table knife lies to the left of the basket."),
+                ("s4", "There is no visible text or watermark in the image."),
+            ],
+            "",
+        ),
+        (
+            "h07",
+            "hard_optics_detail_en",
+            "en",
+            "Macro editorial photography on a dark walnut desk: a faceted crystal prism casts a distinct rainbow spectrum across an open blank cream notebook page beside a matte black fountain pen with a gold nib, dramatic warm window side-lighting.",
+            [
+                ("s1", "A clear crystal prism is visible on or beside an open notebook."),
+                ("s2", "A visible rainbow light spectrum is cast onto the page or desk."),
+                ("s3", "A matte black fountain pen with a gold nib lies beside the notebook."),
+                ("s4", "Warm directional side lighting illuminates the dark wood desk."),
+            ],
+            "",
+        ),
+    ]
+    rows = []
+    for rid, cat, lang, prompt, checks, text in specs:
+        rows.append(
+            {
+                "id": rid,
+                "kind": "hard_wild",
+                "category": cat,
+                "lang": lang,
+                "prompt": prompt,
+                "checks": checks,
+                "text": text,
+            }
+        )
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # SEFT 12-13 Exact Walsh-Fourier Decomposition (64-run Resolution-V or 256-run Full)
 # ---------------------------------------------------------------------------

@@ -126,10 +126,10 @@ def character_overlap_resample(
     """Exact character-span overlap projection from Liquid tokens onto MOSS teacher token grid."""
     by_char: list[list[int]] = [[] for _ in text]
     valid: list[int] = []
-    for i, (l, r) in enumerate(src_offsets):
-        if r > l:
+    for i, (left, right) in enumerate(src_offsets):
+        if right > left:
             valid.append(i)
-            for k in range(l, r):
+            for k in range(left, right):
                 by_char[k].append(i)
     if not valid:
         raise ValueError("Empty Liquid source sequence")

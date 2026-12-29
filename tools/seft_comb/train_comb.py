@@ -33,18 +33,24 @@ from .batched_render import (
     _rotate,
     _situ,
     atomic_write,
+    build_batched_rope,
+    compute_timestep_modulation,
+    dit_velocity_batch,
+    dit_velocity_batch_differentiable,
     load_moss_component,
     load_pinned_pipeline_module,
     write_json,
 )
 from .comb_encoder import (
     EncoderConfig,
+    LoRALinear,
     MossCombEncoder,
     default_config_for_arm,
     load_qwen_text_backbone,
 )
 from .quantize_seft import (
     VALID_MIXED_PROFILES,
+    VALID_QAT_MODES,
     collect_output_edit_gn_sensitivities,
     quantize_tensor_rtn,
     select_balanced_calib_quads,
@@ -97,13 +103,16 @@ class TrainConfig:
     compile_head: bool = False
     grad_checkpoint: bool = False
     length_bucketed: bool = True
-    # Optional end-to-end STE QAT post-training phase (saves clean sibling dir `<arm_tag>_qat`)
+    balance_lang: bool = False  # default OFF (mixed natural bucketing); opt-in uses IN-BATCH mixing (never pure-lang steps!)
+    # Optional end-to-end STE QAT post-training phase (saves clean sibling dir `<arm_tag><suffix>`)
     qat_steps: int = 0
-    qat_lr_scale: float = 0.20
-    qat_mixed_precision: str = "attn_head_int8"
+    qat_lr_scale: float = 0.25
+    qat_mode: str = "auto"  # 'auto' (-> 'lora_ste' for LoRA arms, 'full_ste' for full), 'lora_ste', 'full_ste'
+    qat_mixed_precision: str = "gdn_attn_head_int8"
     qat_group_size: int = 64
     qat_eval_every: int = 200
     qat_warm_seft_gn: bool = True
+    qat_tag_suffix: str = "_qat"
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +597,86 @@ def build_length_bucketed_batches(
     return batches
 
 
+def build_balanced_length_bucketed_batches(
+    zh_indices: list[int],
+    en_indices: list[int],
+    lengths,
+    batch_size: int,
+    rng: random.Random,
+    *,
+    jitter: float = 4.0,
+    max_upsample: float = 1.25,
+) -> list[list[int]]:
+    """Build IN-BATCH mixed bilingual length-bucketed batches with gentle capped balancing.
+
+    Fixes v4.1's segregated pure-ZH / pure-EN batch oscillation bug:
+      1. Caps minority-language upsampling at `max_upsample` (default 1.25x) so narrow synthetic
+         pools are never duplicated 3x-4x per epoch.
+      2. Pools both languages into ONE length-sorted stream so EVERY batch contains mixed ZH+EN
+         prompts of matched length (smooth bilingual AdamW momentum + minimal padding).
+    """
+    if not zh_indices or not en_indices:
+        return build_length_bucketed_batches(zh_indices or en_indices, lengths, batch_size, rng, jitter=jitter)
+
+    def _cap_upsample(pool: list[int], other_len: int) -> list[int]:
+        if len(pool) >= other_len:
+            return list(pool)
+        target = min(other_len, int(round(len(pool) * max_upsample)))
+        out = list(pool)
+        extra = target - len(out)
+        if extra > 0:
+            out.extend(rng.sample(pool, min(extra, len(pool))))
+        return out
+
+    merged = _cap_upsample(zh_indices, len(en_indices)) + _cap_upsample(en_indices, len(zh_indices))
+    return build_length_bucketed_batches(merged, lengths, batch_size, rng, jitter=jitter)
+
+
+def sample_balanced_quads(
+    train_quads: list[dict[str, Any]],
+    zh_quads: list[dict[str, Any]],
+    en_quads: list[dict[str, Any]],
+    quad_batch: int,
+    rng: random.Random,
+    *,
+    balance_lang: bool = True,
+) -> list[dict[str, Any]]:
+    """Sample `quad_batch` SEFT-28 edit quads with strict 50/50 ZH/EN balance & diverse op_ids."""
+    if not balance_lang or not zh_quads or not en_quads or quad_batch < 2:
+        return rng.sample(train_quads, min(quad_batch, len(train_quads)))
+
+    n_zh = quad_batch // 2
+    n_en = quad_batch - n_zh
+
+    def _pick_diverse(pool: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
+        if k >= len(pool):
+            return list(pool)
+        # Prefer distinct op_ids inside each mini-batch for stronger SEFT-28 cross-op InfoNCE!
+        by_op: dict[int, list[dict[str, Any]]] = {}
+        for q in pool:
+            by_op.setdefault(int(q["op_id"]), []).append(q)
+        ops = list(by_op.keys())
+        rng.shuffle(ops)
+        picked: list[dict[str, Any]] = []
+        used_ids: set[str] = set()
+        for op in ops:
+            if len(picked) >= k:
+                break
+            cand = rng.choice(by_op[op])
+            picked.append(cand)
+            used_ids.add(cand["quad_id"])
+        while len(picked) < k:
+            cand = rng.choice(pool)
+            if cand["quad_id"] not in used_ids:
+                picked.append(cand)
+                used_ids.add(cand["quad_id"])
+        return picked
+
+    chosen = _pick_diverse(zh_quads, n_zh) + _pick_diverse(en_quads, n_en)
+    rng.shuffle(chosen)
+    return chosen
+
+
 def cosine_lr(step: int, total_steps: int, peak_lr: float, warmup_ratio: float = 0.06) -> float:
     warmup = max(1, int(total_steps * warmup_ratio))
     if step < warmup:
@@ -613,10 +702,18 @@ def evaluate_dev(
     dev_ids = sorted(bank.dev_indices, key=lambda i: int(bank.lengths[i]))
     for t_loops in (loop_counts if model.cfg.is_looped else (1,)):
         body_se = body_n = suf_se = suf_n = ref_se = ref_n = 0.0
+        zh_body_se = zh_body_n = en_body_se = en_body_n = 0.0
+        zh_ref_se = zh_ref_n = en_ref_se = en_ref_n = 0.0
         cos_sum = 0.0
         for start in range(0, len(dev_ids), cfg.batch_size):
             sub = dev_ids[start : start + cfg.batch_size]
             batch = bank.collate(sub, device)
+            is_zh = torch.tensor(
+                [1.0 if bank.record_langs[i] == "zh" else 0.0 for i in sub],
+                device=device,
+                dtype=torch.float32,
+            )[:, None]
+            is_en = 1.0 - is_zh
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 out = model(
                     batch["input_ids"],
@@ -632,24 +729,38 @@ def evaluate_dev(
             body = valid & (batch["role_ids"] == 0)
             suf = valid & (batch["role_ids"] >= 4)
 
-            body_se += float((rel * body.float()).sum())
-            body_n += float(body.float().sum())
+            body_f = body.float()
+            body_se += float((rel * body_f).sum())
+            body_n += float(body_f.sum())
+            zh_body_se += float((rel * body_f * is_zh).sum())
+            zh_body_n += float((body_f * is_zh).sum())
+            en_body_se += float((rel * body_f * is_en).sum())
+            en_body_n += float((body_f * is_en).sum())
             suf_se += float((rel * suf.float()).sum())
             suf_n += float(suf.float().sum())
-            cos_sum += float((cos * body.float()).sum())
+            cos_sum += float((cos * body_f).sum())
 
             if dit_readout is not None:
                 sr = dit_readout.refine(p, valid_mask=valid).float()
                 tr = dit_readout.refine(y, valid_mask=valid).float()
                 r_rel = (sr - tr).square().mean(dim=-1) / tr.square().mean(dim=-1).clamp_min(1e-6)
-                ref_se += float((r_rel * valid.float()).sum())
-                ref_n += float(valid.float().sum())
+                val_f = valid.float()
+                ref_se += float((r_rel * val_f).sum())
+                ref_n += float(val_f.sum())
+                zh_ref_se += float((r_rel * val_f * is_zh).sum())
+                zh_ref_n += float((val_f * is_zh).sum())
+                en_ref_se += float((r_rel * val_f * is_en).sum())
+                en_ref_n += float((val_f * is_en).sum())
 
         results[f"T{t_loops}"] = {
             "body_rmse": math.sqrt(body_se / max(body_n, 1.0)),
             "suffix_rmse": math.sqrt(suf_se / max(suf_n, 1.0)),
             "body_cos": cos_sum / max(body_n, 1.0),
             "refiner_rmse": math.sqrt(ref_se / max(ref_n, 1.0)) if ref_n > 0 else None,
+            "zh_body_rmse": math.sqrt(zh_body_se / max(zh_body_n, 1.0)) if zh_body_n > 0 else None,
+            "en_body_rmse": math.sqrt(en_body_se / max(en_body_n, 1.0)) if en_body_n > 0 else None,
+            "zh_refiner_rmse": math.sqrt(zh_ref_se / max(zh_ref_n, 1.0)) if zh_ref_n > 0 else None,
+            "en_refiner_rmse": math.sqrt(en_ref_se / max(en_ref_n, 1.0)) if en_ref_n > 0 else None,
         }
     return results
 
@@ -734,19 +845,41 @@ def run_ste_qat_phase(
     dit_readout: MultiDepthDiTReadout | None = None,
     device: str = "cuda",
     arm_tag: str | None = None,
+    qat_tag_suffix: str | None = None,
+    qat_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Run end-to-end STE QAT on a trained model, saving a clean sibling dir `<arm_tag>_qat`."""
+    """Run end-to-end STE QAT on a trained model, saving a clean sibling dir `<arm_tag><suffix>`.
+
+    Supports two modes:
+      - `lora_ste` (default for LoRA arms): Zero-full-rank-forgetting QAT! Pretrained base
+        weights stay 100% frozen; only `(lora_a, lora_b) + backbone.norm + head + readout`
+        adapt through exact bit-accurate STE (`LoRASTEQuantLinear`), saving a compact LoRA
+        delta checkpoint that merges & quantizes bit-for-bit identically at eval/MLX export.
+      - `full_ste`: Merges LoRA and trains FP32 shadow weights via `STEQuantLinear`.
+    """
     if tcfg.qat_mixed_precision not in VALID_MIXED_PROFILES:
         raise ValueError(f"Unknown qat_mixed_precision: {tcfg.qat_mixed_precision}")
+    req_mode = qat_mode or tcfg.qat_mode
+    if req_mode not in VALID_QAT_MODES:
+        raise ValueError(f"Unknown qat_mode: {req_mode}")
     dev = torch.device(device)
     rng = random.Random(tcfg.seed + 7777)
     base_tag = arm_tag or tcfg.arm
-    qat_tag = f"{base_tag}_qat"
+    suffix = qat_tag_suffix if qat_tag_suffix is not None else tcfg.qat_tag_suffix
+    qat_tag = f"{base_tag}{suffix}"
     _unwrap_compiled_submodules(model)
 
-    # Optional Theorem-5 SEFT-GN warm-start before wrapping STEQuantLinear
+    has_lora = any(isinstance(m, LoRALinear) for m in model.modules())
+    if req_mode == "auto":
+        eff_qat_mode = "lora_ste" if (model.cfg.backbone_mode == "lora" and has_lora) else "full_ste"
+    else:
+        eff_qat_mode = req_mode
+        if eff_qat_mode == "lora_ste" and not has_lora:
+            raise ValueError("qat_mode='lora_ste' requires a model with active LoRALinear adapters")
+
+    # Optional Theorem-5 SEFT-GN warm-start (only for full_ste; lora_ste keeps base weights strictly frozen!)
     warm_sens = None
-    if tcfg.qat_warm_seft_gn and bank.quads.get("dev"):
+    if eff_qat_mode == "full_ste" and tcfg.qat_warm_seft_gn and bank.quads.get("dev"):
         dev_quads = select_balanced_calib_quads(bank.quads.get("dev", []), target_quads=28)
         if dev_quads:
             calib_batches = []
@@ -766,11 +899,15 @@ def run_ste_qat_phase(
         mixed_precision=tcfg.qat_mixed_precision,
         quantize_embeddings=True,
         seft_warm_sensitivities=warm_sens,
+        qat_mode=eff_qat_mode,
     )
     del warm_sens
-    # After merge + QAT, checkpoint holds all 24L + head weights -> record backbone_mode='full'
-    qat_ecfg = EncoderConfig(**{**model.cfg.to_dict(), "pyramid_taps": model.cfg.pyramid_taps, "backbone_mode": "full"})
-    print(f"QAT_INIT {qat_tag}: {wrap_stats}", flush=True)
+    # lora_ste preserves backbone_mode='lora' (compact LoRA delta); full_ste records backbone_mode='full'
+    saved_bb_mode = model.cfg.backbone_mode if eff_qat_mode == "lora_ste" else "full"
+    qat_ecfg = EncoderConfig(
+        **{**model.cfg.to_dict(), "pyramid_taps": model.cfg.pyramid_taps, "backbone_mode": saved_bb_mode}
+    )
+    print(f"QAT_INIT {qat_tag} (mode={eff_qat_mode}, mixed={tcfg.qat_mixed_precision}): {wrap_stats}", flush=True)
 
     qat_head_lr = tcfg.head_lr * tcfg.qat_lr_scale
     qat_bb_lr = tcfg.backbone_lr * tcfg.qat_lr_scale
@@ -789,6 +926,7 @@ def run_ste_qat_phase(
             "dit_probe_layers": tcfg.dit_probe_layers,
             "w_raw": tcfg.w_raw,
             "body_raw_end_weight": tcfg.body_raw_end_weight,
+            "qat_mode": eff_qat_mode,
         }
     )
 
@@ -796,6 +934,7 @@ def run_ste_qat_phase(
     qat_dir.mkdir(parents=True, exist_ok=True)
     best_path = qat_dir / "best_delta.safetensors"
     qat_meta = {
+        "qat_mode": eff_qat_mode,
         "mixed_precision": tcfg.qat_mixed_precision,
         "group_size": tcfg.qat_group_size,
         "keep_readout_fp16": True,
@@ -830,13 +969,20 @@ def run_ste_qat_phase(
     best_step = 0
     atomic_write(best_path, lambda p: save_file(_snapped_qat_state_dict(model), str(p)))
     history: list[dict[str, Any]] = [{"step": 0, "score": best_score, "dev": dev0}]
+    z_en0 = (
+        f" [ZH={cur0['zh_refiner_rmse']:.4f} EN={cur0['en_refiner_rmse']:.4f}]"
+        if cur0.get("zh_refiner_rmse") is not None and cur0.get("en_refiner_rmse") is not None
+        else ""
+    )
     print(
         f"  QAT_DEV [{qat_tag}] step 0: body={cur0['body_rmse']:.4f} "
-        f"suffix={cur0['suffix_rmse']:.4f} ref={cur0['refiner_rmse']} cos={cur0['body_cos']:.4f}",
+        f"suffix={cur0['suffix_rmse']:.4f} ref={cur0['refiner_rmse']}{z_en0} cos={cur0['body_cos']:.4f}",
         flush=True,
     )
 
     train_quads = bank.quads.get("train", [])
+    zh_quads = [q for q in train_quads if q.get("lang") == "zh"]
+    en_quads = [q for q in train_quads if q.get("lang") == "en"]
     bucket_queue: list[list[int]] = []
     t_start = time.perf_counter()
 
@@ -847,14 +993,21 @@ def run_ste_qat_phase(
 
         use_quad = bool(train_quads) and (step % tcfg.quad_every == 0)
         if use_quad:
-            chosen = rng.sample(train_quads, min(tcfg.quad_batch, len(train_quads)))
+            chosen = sample_balanced_quads(
+                train_quads, zh_quads, en_quads, tcfg.quad_batch, rng, balance_lang=tcfg.balance_lang
+            )
             indices = [idx for q in chosen for idx in q["indices"]]
             quad_ops = [int(q["op_id"]) for q in chosen]
         elif tcfg.length_bucketed:
             if not bucket_queue:
-                bucket_queue = build_length_bucketed_batches(
-                    bank.train_indices, bank.lengths, tcfg.batch_size, rng
-                )
+                if tcfg.balance_lang and bank.train_zh_indices and bank.train_en_indices:
+                    bucket_queue = build_balanced_length_bucketed_batches(
+                        bank.train_zh_indices, bank.train_en_indices, bank.lengths, tcfg.batch_size, rng
+                    )
+                else:
+                    bucket_queue = build_length_bucketed_batches(
+                        bank.train_indices, bank.lengths, tcfg.batch_size, rng
+                    )
             indices = bucket_queue.pop()
             quad_ops = None
         else:
@@ -890,9 +1043,14 @@ def run_ste_qat_phase(
                 best_score = score
                 best_step = step
                 atomic_write(best_path, lambda p: save_file(_snapped_qat_state_dict(model), str(p)))
+            z_en = (
+                f" [ZH={cur['zh_refiner_rmse']:.4f} EN={cur['en_refiner_rmse']:.4f}]"
+                if cur.get("zh_refiner_rmse") is not None and cur.get("en_refiner_rmse") is not None
+                else ""
+            )
             print(
                 f"  QAT_DEV [{qat_tag}] step {step}: body={cur['body_rmse']:.4f} "
-                f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']} "
+                f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']}{z_en} "
                 f"cos={cur['body_cos']:.4f} (best={best_score:.4f}@{best_step})",
                 flush=True,
             )
@@ -965,6 +1123,7 @@ def train_arm(
 
     psummary = model.parameter_summary()
     print(f"TRAIN_INIT {tag} ({ecfg.backbone}/{ecfg.arm}): {psummary}", flush=True)
+    print(f"CORPUS_LANG_STATS (balance_lang={tcfg.balance_lang}): {bank.lang_stats()}", flush=True)
 
     if tcfg.compile_head and dev.type == "cuda":
         try:
@@ -1019,6 +1178,8 @@ def train_arm(
     )
 
     train_quads = bank.quads.get("train", [])
+    zh_quads = [q for q in train_quads if q.get("lang") == "zh"]
+    en_quads = [q for q in train_quads if q.get("lang") == "en"]
     bucket_queue: list[list[int]] = []
     best_score = float("inf")
     best_step = 0
@@ -1032,15 +1193,22 @@ def train_arm(
 
         use_quad = bool(train_quads) and (step % tcfg.quad_every == 0)
         if use_quad:
-            # Sample quad_batch quads covering distinct op types for strong SEFT-28 contrast!
-            chosen = rng.sample(train_quads, min(tcfg.quad_batch, len(train_quads)))
+            # Strictly 50/50 ZH/EN balanced quads across distinct op_ids for strong SEFT-28 contrast!
+            chosen = sample_balanced_quads(
+                train_quads, zh_quads, en_quads, tcfg.quad_batch, rng, balance_lang=tcfg.balance_lang
+            )
             indices = [idx for q in chosen for idx in q["indices"]]
             quad_ops = [int(q["op_id"]) for q in chosen]
         elif tcfg.length_bucketed:
             if not bucket_queue:
-                bucket_queue = build_length_bucketed_batches(
-                    bank.train_indices, bank.lengths, tcfg.batch_size, rng
-                )
+                if tcfg.balance_lang and bank.train_zh_indices and bank.train_en_indices:
+                    bucket_queue = build_balanced_length_bucketed_batches(
+                        bank.train_zh_indices, bank.train_en_indices, bank.lengths, tcfg.batch_size, rng
+                    )
+                else:
+                    bucket_queue = build_length_bucketed_batches(
+                        bank.train_indices, bank.lengths, tcfg.batch_size, rng
+                    )
             indices = bucket_queue.pop()
             quad_ops = None
         else:
@@ -1098,9 +1266,14 @@ def train_arm(
                 best_score = score
                 best_step = step
                 atomic_write(best_path, lambda p: save_file(model.trainable_state_dict(), str(p)))
+            z_en = (
+                f" [ZH={cur['zh_refiner_rmse']:.4f} EN={cur['en_refiner_rmse']:.4f}]"
+                if cur.get("zh_refiner_rmse") is not None and cur.get("en_refiner_rmse") is not None
+                else ""
+            )
             print(
                 f"  DEV [{tag}] step {step}: body={cur['body_rmse']:.4f} "
-                f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']} "
+                f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']}{z_en} "
                 f"cos={cur['body_cos']:.4f} (best={best_score:.4f}@{best_step})",
                 flush=True,
             )
@@ -1147,3 +1320,370 @@ def train_arm(
         )
         write_json(arm_dir / "summary.json", summary)
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Frozen-DiT 1-Step Flow-Matching Velocity Distillation (Blackwell sm120 Ready)
+# ---------------------------------------------------------------------------
+
+
+class FrozenDiTVelocityDistiller(nn.Module):
+    """Differentiable 1-Step Frozen-DiT Velocity Matcher for MOSS-Image text encoders.
+
+    Directly backpropagates the EXACT 42-layer MOSS DiT spatial cross-attention Jacobian
+    into the student text encoder (`LoRA + 4L Head + Readout`) while keeping all 42 DiT
+    blocks frozen and gradient-checkpointed:
+      1. Draws a layout/composition timestep `t in (960, 900, 820, 740, 640, 520)`.
+      2. Anchors `x_t` on the exact teacher flow-matching manifold via 1 `no_grad` teacher
+         Euler step from `t=1000` -> `sigma(t)` (for `t < 950`, or `x_t = eps` for `t >= 950`).
+      3. Matches student vs teacher DiT velocity `v_DiT(x_t, t, R(c))` with scale-invariant
+         relative-L2 + cosine loss, eliminating the proxy mismatch of isotropic static K/V L2!
+    """
+
+    def __init__(
+        self,
+        dit,
+        dit_readout: MultiDepthDiTReadout,
+        *,
+        resolution: int = 384,
+        timesteps: tuple[float, ...] = (960.0, 900.0, 820.0, 740.0, 640.0, 520.0),
+        shift: float = 5.0,
+        checkpoint_layers: bool = True,
+    ):
+        super().__init__()
+        if resolution % 16 != 0:
+            raise ValueError(f"resolution must be divisible by 16, got {resolution}")
+        self.dit = dit.eval().requires_grad_(False)
+        self.dit_readout = dit_readout.eval().requires_grad_(False)
+        self.resolution = int(resolution)
+        self.latent_h = self.resolution // 16
+        self.latent_w = self.resolution // 16
+        self.latent_c = int(dit.config.latent_channels)
+        self.timesteps = tuple(float(t) for t in timesteps)
+        self.shift = float(shift)
+        self.checkpoint_layers = bool(checkpoint_layers)
+
+    def _shifted_sigma(self, t_val: float) -> float:
+        s_raw = max(min(t_val / 1000.0, 1.0), 1e-4)
+        return (self.shift * s_raw) / (1.0 + (self.shift - 1.0) * s_raw)
+
+    def compute_velocity_loss(
+        self,
+        pred_4096: torch.Tensor,
+        y_4096: torch.Tensor,
+        valid_mask: torch.Tensor,
+        lengths: torch.Tensor,
+        *,
+        t_val: float,
+        noise: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        dev = pred_4096.device
+        v_dtype = self.dit.video_embedder.weight.dtype
+        b = pred_4096.shape[0]
+        text_lens = [int(x) for x in lengths.tolist()]
+
+        if noise is None:
+            noise = torch.randn(
+                (b, self.latent_c, self.latent_h, self.latent_w),
+                device=dev,
+                dtype=torch.float32,
+            )
+        else:
+            noise = noise.to(device=dev, dtype=torch.float32)
+
+        with torch.no_grad():
+            rope, sdpa_mask = build_batched_rope(
+                self.dit, self.latent_h, self.latent_w, text_lens, dev, v_dtype
+            )
+            t_ref = self.dit_readout.refine(y_4096, valid_mask=valid_mask).to(v_dtype)
+            if t_val >= 950.0:
+                x_t = noise
+            else:
+                mod_1000, head_1000 = compute_timestep_modulation(self.dit, 1000.0, dev)
+                v_init = dit_velocity_batch(
+                    self.dit, noise, t_ref, rope, sdpa_mask, mod_1000, head_1000
+                )
+                sigma_t = self._shifted_sigma(t_val)
+                x_t = noise + (sigma_t - 1.0) * v_init
+
+            mod_t, head_t = compute_timestep_modulation(self.dit, t_val, dev)
+            v_tea = dit_velocity_batch(self.dit, x_t, t_ref, rope, sdpa_mask, mod_t, head_t)
+
+        # Differentiable student refiner + gradient-checkpointed 42-layer DiT velocity forward!
+        s_ref = self.dit_readout.refine(pred_4096, valid_mask=valid_mask)
+        v_stu = dit_velocity_batch_differentiable(
+            self.dit,
+            x_t,
+            s_ref,
+            rope,
+            sdpa_mask,
+            mod_t,
+            head_t,
+            checkpoint_layers=self.checkpoint_layers,
+        )
+
+        rel_l2 = (v_stu - v_tea).square().mean(dim=(1, 2, 3)) / v_tea.square().mean(
+            dim=(1, 2, 3)
+        ).clamp_min(1e-4)
+        cos_sim = F.cosine_similarity(v_stu.flatten(1), v_tea.flatten(1), dim=-1, eps=1e-6)
+        vel_loss = (rel_l2 + 0.25 * (1.0 - cos_sim)).mean()
+        return vel_loss, {
+            "vel_rmse": float(rel_l2.detach().mean().clamp_min(0.0).sqrt().item()),
+            "vel_cos": float(cos_sim.detach().mean().item()),
+            "t_val": float(t_val),
+        }
+
+
+@torch.no_grad()
+def evaluate_dev_velocity(
+    model: MossCombEncoder,
+    distiller: FrozenDiTVelocityDistiller,
+    bank: TeacherFeatureBank,
+    device: torch.device,
+    *,
+    max_samples: int = 32,
+    batch_size: int = 4,
+    num_loops: int = 4,
+) -> dict[str, float]:
+    """Deterministic dev velocity RMSE/cosine on a balanced ZH/EN dev subset at t=740."""
+    model.eval()
+    dev_zh = bank.dev_zh_indices[: max_samples // 2]
+    dev_en = bank.dev_en_indices[: max_samples - len(dev_zh)]
+    ids = sorted(dev_zh + dev_en, key=lambda i: int(bank.lengths[i]))
+    if not ids:
+        ids = sorted(bank.dev_indices[:max_samples], key=lambda i: int(bank.lengths[i]))
+    gen = torch.Generator(device="cpu").manual_seed(20261229)
+
+    mse_sum = cos_sum = 0.0
+    n_tot = 0
+    for start in range(0, len(ids), batch_size):
+        sub = ids[start : start + batch_size]
+        batch = bank.collate(sub, device)
+        noise = torch.randn(
+            (len(sub), distiller.latent_c, distiller.latent_h, distiller.latent_w),
+            generator=gen,
+            dtype=torch.float32,
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            out = model(
+                batch["input_ids"],
+                batch["attention_mask"],
+                batch["role_ids"],
+                num_loops=num_loops if model.cfg.is_looped else None,
+            )
+            _, met = distiller.compute_velocity_loss(
+                out["pred"],
+                batch["y"],
+                batch["attention_mask"].bool(),
+                batch["lengths"],
+                t_val=740.0,
+                noise=noise,
+            )
+        w = len(sub)
+        mse_sum += (met["vel_rmse"] ** 2) * w
+        cos_sum += met["vel_cos"] * w
+        n_tot += w
+    return {
+        "vel_rmse": math.sqrt(mse_sum / max(n_tot, 1)),
+        "vel_cos": cos_sum / max(n_tot, 1),
+        "n_dev_vel": n_tot,
+    }
+
+
+def run_dit_velocity_distillation(
+    model: MossCombEncoder,
+    dit,
+    bank: TeacherFeatureBank,
+    out_dir: Path,
+    tcfg: TrainConfig,
+    *,
+    dit_readout: MultiDepthDiTReadout,
+    device: str = "cuda",
+    arm_tag: str | None = None,
+    vel_steps: int = 1200,
+    vel_batch_size: int = 4,
+    vel_grad_accum: int = 2,
+    vel_resolution: int = 384,
+    vel_lr_scale: float = 0.25,
+    w_vel: float = 1.5,
+    w_anchor_raw: float = 0.25,
+    w_anchor_ref: float = 0.50,
+    vel_eval_every: int = 200,
+    vel_tag_suffix: str = "_vel",
+) -> dict[str, Any]:
+    """Post-Stage-1 Frozen-DiT 1-Step Velocity Distillation saving sibling `<arm_tag><vel_tag_suffix>`.
+
+    Preserves exact Stage-1 LoRA/frozen-base parameter mask (0 full-rank updates -> zero rare-CJK
+    forgetting) while directly aligning the 42-layer MOSS DiT spatial cross-attention Jacobian!
+    """
+    dev = torch.device(device)
+    rng = random.Random(tcfg.seed + 5555)
+    base_tag = arm_tag or tcfg.arm
+    vel_tag = f"{base_tag}{vel_tag_suffix}"
+    _unwrap_compiled_submodules(model)
+
+    distiller = FrozenDiTVelocityDistiller(
+        dit,
+        dit_readout,
+        resolution=vel_resolution,
+        checkpoint_layers=True,
+    )
+
+    vel_head_lr = tcfg.head_lr * vel_lr_scale
+    vel_bb_lr = tcfg.backbone_lr * vel_lr_scale
+    param_groups = _build_adamw_param_groups(
+        model, head_lr=vel_head_lr, backbone_lr=vel_bb_lr, weight_decay=tcfg.weight_decay
+    )
+    optim = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), fused=(dev.type == "cuda"))
+
+    vel_dir = out_dir / vel_tag
+    vel_dir.mkdir(parents=True, exist_ok=True)
+    best_path = vel_dir / "best_delta.safetensors"
+    vel_meta = {
+        "vel_steps": vel_steps,
+        "vel_batch_size": vel_batch_size,
+        "vel_grad_accum": vel_grad_accum,
+        "vel_resolution": vel_resolution,
+        "vel_lr_scale": vel_lr_scale,
+        "w_vel": w_vel,
+        "w_anchor_raw": w_anchor_raw,
+        "w_anchor_ref": w_anchor_ref,
+        "source_arm": base_tag,
+    }
+    write_json(
+        vel_dir / "config.json",
+        {
+            "arm_tag": vel_tag,
+            "encoder": model.cfg.to_dict(),
+            "train": asdict(tcfg),
+            "vel_distill": vel_meta,
+            "params": model.parameter_summary(),
+        },
+    )
+
+    def _eval_combined(step_i: int) -> tuple[float, dict[str, Any]]:
+        dev_feat = evaluate_dev(model, bank, dit_readout, tcfg, dev, loop_counts=(tcfg.eval_loops,))
+        dev_vel = evaluate_dev_velocity(
+            model, distiller, bank, dev, max_samples=32, batch_size=vel_batch_size, num_loops=tcfg.eval_loops
+        )
+        key_t = f"T{tcfg.eval_loops}" if model.cfg.is_looped else "T1"
+        cur = dev_feat[key_t]
+        ref_v = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"]
+        # Balanced velocity + refiner + suffix score (prevents velocity-only drift!)
+        sc = 0.50 * dev_vel["vel_rmse"] + 0.30 * ref_v + 0.20 * cur["suffix_rmse"]
+        z_en = (
+            f" [ZH={cur['zh_refiner_rmse']:.4f} EN={cur['en_refiner_rmse']:.4f}]"
+            if cur.get("zh_refiner_rmse") is not None and cur.get("en_refiner_rmse") is not None
+            else ""
+        )
+        print(
+            f"  VEL_DEV [{vel_tag}] step {step_i}: vel={dev_vel['vel_rmse']:.4f} (cos={dev_vel['vel_cos']:.4f}) "
+            f"| body={cur['body_rmse']:.4f} suf={cur['suffix_rmse']:.4f} ref={ref_v:.4f}{z_en}",
+            flush=True,
+        )
+        return sc, {"feat": dev_feat, "vel": dev_vel}
+
+    best_score, eval0 = _eval_combined(0)
+    best_step = 0
+    atomic_write(best_path, lambda p: save_file(model.trainable_state_dict(), str(p)))
+    history: list[dict[str, Any]] = [{"step": 0, "score": best_score, **eval0}]
+
+    train_quads = bank.quads.get("train", [])
+    zh_quads = [q for q in train_quads if q.get("lang") == "zh"]
+    en_quads = [q for q in train_quads if q.get("lang") == "en"]
+    bucket_queue: list[list[int]] = []
+    t_start = time.perf_counter()
+
+    for step in range(1, vel_steps + 1):
+        model.train()
+        for pg in optim.param_groups:
+            pg["lr"] = cosine_lr(step - 1, vel_steps, pg["base_lr"], warmup_ratio=0.06)
+
+        optim.zero_grad(set_to_none=True)
+        agg_vel = agg_raw = agg_ref = agg_vrmse = agg_vcos = 0.0
+
+        for micro in range(vel_grad_accum):
+            use_quad = bool(train_quads) and (micro == 0) and (step % tcfg.quad_every == 0)
+            if use_quad:
+                n_q = max(1, vel_batch_size // 4)
+                chosen = sample_balanced_quads(
+                    train_quads, zh_quads, en_quads, n_q, rng, balance_lang=True
+                )
+                indices = [idx for q in chosen for idx in q["indices"]][:vel_batch_size]
+            else:
+                if not bucket_queue:
+                    bucket_queue = build_length_bucketed_batches(
+                        bank.train_indices, bank.lengths, vel_batch_size, rng
+                    )
+                indices = bucket_queue.pop()
+
+            batch = bank.collate(indices, dev)
+            loops_t = rng.randint(tcfg.loop_min, tcfg.loop_max) if model.cfg.is_looped else None
+            t_val = rng.choice(distiller.timesteps)
+
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                out = model(
+                    batch["input_ids"],
+                    batch["attention_mask"],
+                    batch["role_ids"],
+                    num_loops=loops_t,
+                )
+                pred = out["pred"]
+                y = batch["y"]
+                vmask = batch["attention_mask"].bool()
+                roles = batch["role_ids"]
+
+                vel_loss, vmet = distiller.compute_velocity_loss(
+                    pred, y, vmask, batch["lengths"], t_val=t_val
+                )
+                # Anchor losses keep student tightly bound to 4096d & Refiner manifold
+                w_full = token_weights(roles, vmask, tcfg, body_scale=1.0)
+                w_raw = token_weights(roles, vmask, tcfg, body_scale=tcfg.body_raw_end_weight)
+                raw_loss = weighted_feature_loss(pred, y, w_raw, denom=w_full.sum())
+                s_ref = dit_readout.refine(pred, valid_mask=vmask)
+                with torch.no_grad():
+                    t_ref = dit_readout.refine(y, valid_mask=vmask)
+                ref_loss = weighted_feature_loss(s_ref, t_ref, w_full)
+
+                total = (w_vel * vel_loss + w_anchor_raw * raw_loss + w_anchor_ref * ref_loss) / vel_grad_accum
+
+            total.backward()
+            agg_vel += float(vel_loss.detach().item()) / vel_grad_accum
+            agg_raw += float(raw_loss.detach().item()) / vel_grad_accum
+            agg_ref += float(ref_loss.detach().item()) / vel_grad_accum
+            agg_vrmse += vmet["vel_rmse"] / vel_grad_accum
+            agg_vcos += vmet["vel_cos"] / vel_grad_accum
+
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip))
+        optim.step()
+
+        if step == 1 or step % 25 == 0 or step == vel_steps:
+            print(
+                f"[{vel_tag}] step {step}/{vel_steps} vel={agg_vel:.4f} (rmse={agg_vrmse:.4f} cos={agg_vcos:.4f}) "
+                f"raw={agg_raw:.4f} ref={agg_ref:.4f} gn={grad_norm:.2f} ({time.perf_counter() - t_start:.1f}s)",
+                flush=True,
+            )
+
+        if step % vel_eval_every == 0 or step == vel_steps:
+            sc, ev = _eval_combined(step)
+            history.append({"step": step, "score": sc, **ev})
+            if sc < best_score:
+                best_score = sc
+                best_step = step
+                atomic_write(best_path, lambda p: save_file(model.trainable_state_dict(), str(p)))
+            write_json(vel_dir / "history.json", history)
+
+    model.load_trainable_state_dict(load_file(str(best_path), device=str(dev)))
+    vel_summary = {
+        "arm_tag": vel_tag,
+        "arm": model.cfg.arm,
+        "backbone": model.cfg.backbone,
+        "vel_distill": vel_meta,
+        "best_step": best_step,
+        "best_score": best_score,
+        "elapsed_seconds": time.perf_counter() - t_start,
+        "checkpoint": str(best_path),
+    }
+    write_json(vel_dir / "summary.json", vel_summary)
+    print(f"VEL_DISTILL_DONE {vel_tag}: best={best_score:.4f}@{best_step}", flush=True)
+    return vel_summary

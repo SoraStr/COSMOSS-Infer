@@ -271,6 +271,52 @@ def refine_text_once(dit, cond_2d: torch.Tensor, height: int, width: int) -> tor
     return refined[0].contiguous()
 
 
+def _dit_velocity_impl(
+    dit,
+    latents: torch.Tensor,
+    refined_texts: torch.Tensor,
+    rope: torch.Tensor,
+    sdpa_mask: torch.Tensor | None,
+    mod: torch.Tensor,
+    head: torch.Tensor,
+    skip_layers: frozenset[int] = frozenset(),
+    *,
+    checkpoint_layers: bool = False,
+) -> torch.Tensor:
+    """Shared exact DiT velocity forward supporting both inference (`no_grad`) and
+    gradient-checkpointed Frozen-DiT velocity distillation backprop into `refined_texts`.
+    """
+    batch, _, height, width = latents.shape
+    hw = height * width
+    v_dtype = dit.video_embedder.weight.dtype
+    video = latents.flatten(2).transpose(1, 2).to(v_dtype).contiguous()
+    video = dit.video_embedder(video)
+    x = torch.cat((video, refined_texts.to(video.dtype)), dim=1)
+
+    mod_b = mod.expand(batch, -1, -1)
+    head_b = head.expand(batch, -1, -1)
+    for idx, layer in enumerate(dit.layers):
+        if idx in skip_layers:
+            continue
+        if checkpoint_layers and torch.is_grad_enabled() and x.requires_grad:
+            x = torch.utils.checkpoint.checkpoint(
+                _masked_block_forward,
+                layer,
+                x,
+                rope,
+                mod_b,
+                sdpa_mask,
+                use_reentrant=False,
+            )
+        else:
+            x = _masked_block_forward(layer, x, rope, mod_b, sdpa_mask)
+
+    x = dit.final_norm_video(x[:, :hw].to(dit.final_norm_video.weight.dtype))
+    x = x * (1.0 + head_b[:, 1, None]) + head_b[:, 0, None]
+    x = dit.final_linear_video(x.to(dit.final_linear_video.weight.dtype))
+    return x.transpose(1, 2).reshape(batch, -1, height, width).float()
+
+
 @torch.no_grad()
 def dit_velocity_batch(
     dit,
@@ -283,23 +329,45 @@ def dit_velocity_batch(
     skip_layers: frozenset[int] = frozenset(),
 ) -> torch.Tensor:
     """One batched velocity prediction on pre-refined text states. Returns FP32 [B, C, H, W]."""
-    batch, _, height, width = latents.shape
-    hw = height * width
-    v_dtype = dit.video_embedder.weight.dtype
-    video = latents.flatten(2).transpose(1, 2).to(v_dtype).contiguous()
-    video = dit.video_embedder(video)
-    x = torch.cat((video, refined_texts.to(video.dtype)), dim=1)
+    return _dit_velocity_impl(
+        dit,
+        latents,
+        refined_texts,
+        rope,
+        sdpa_mask,
+        mod,
+        head,
+        skip_layers=skip_layers,
+        checkpoint_layers=False,
+    )
 
-    mod_b = mod.expand(batch, -1, -1)
-    head_b = head.expand(batch, -1, -1)
-    for idx, layer in enumerate(dit.layers):
-        if idx not in skip_layers:
-            x = _masked_block_forward(layer, x, rope, mod_b, sdpa_mask)
 
-    x = dit.final_norm_video(x[:, :hw].to(dit.final_norm_video.weight.dtype))
-    x = x * (1.0 + head_b[:, 1, None]) + head_b[:, 0, None]
-    x = dit.final_linear_video(x.to(dit.final_linear_video.weight.dtype))
-    return x.transpose(1, 2).reshape(batch, -1, height, width).float()
+def dit_velocity_batch_differentiable(
+    dit,
+    latents: torch.Tensor,
+    refined_texts: torch.Tensor,
+    rope: torch.Tensor,
+    sdpa_mask: torch.Tensor | None,
+    mod: torch.Tensor,
+    head: torch.Tensor,
+    *,
+    checkpoint_layers: bool = True,
+) -> torch.Tensor:
+    """Differentiable batched MOSS DiT velocity forward (for Frozen-DiT 1-step velocity distillation).
+    Gradients flow strictly into `refined_texts` (and upstream student encoder) while all 42 DiT
+    layers remain frozen and gradient-checkpointed for low VRAM.
+    """
+    return _dit_velocity_impl(
+        dit,
+        latents,
+        refined_texts,
+        rope,
+        sdpa_mask,
+        mod,
+        head,
+        skip_layers=frozenset(),
+        checkpoint_layers=checkpoint_layers,
+    )
 
 
 @torch.no_grad()

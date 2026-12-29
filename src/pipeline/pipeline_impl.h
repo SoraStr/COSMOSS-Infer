@@ -311,11 +311,12 @@ inline std::unique_ptr<DitSource> open_dit_file(const std::filesystem::path& fil
 // volume and file id) and the encoder's numerics (precision and kernel versions), so embeddings of one encoder are never
 // served for another.
 struct TeSource {
-  std::filesystem::path path;  // the bundle's text_encoder directory or the file
+  std::filesystem::path path;  // the bundle's text_encoder directory, the file, or "none" when disabled
   util::FileInfo stamp;        // the file's when it was opened (file only: Impl::check_component_files)
   const weights::ModelIndex* index = nullptr;           // the bundle's (bf16)
   std::unique_ptr<qwen35_text::QuantTextModel> model;   // file only
   qwen35_text::Precision precision = qwen35_text::Precision::kBF16;
+  bool disabled = false;                                // true when PipelineOptions::skip_text_encoder is set
   std::uint64_t identity = 0;
   std::uint64_t numerics = 0;
   // A pinned host copy of this encoder failed to allocate: no more pinning (the plans hold no pinned copy) until
@@ -560,17 +561,18 @@ struct Pipeline::Impl {
   // component never serves a call that needs it.
   Bundle& bundle(const std::filesystem::path& dir, double& load_s) {
     weights::ComponentSet replaced;
-    if (!options.text_encoder_file.empty()) replaced.add(weights::Component::kTextEncoder);
+    if (options.skip_text_encoder || !options.text_encoder_file.empty()) replaced.add(weights::Component::kTextEncoder);
     if (!options.dit_file.empty()) replaced.add(weights::Component::kTransformer);
     if (!options.vae_file.empty()) replaced.add(weights::Component::kVae);
-    const std::string key = util::path_utf8(util::path_key(dir)) + "|" + std::to_string(replaced.bits);
+    const std::string key = util::path_utf8(util::path_key(dir)) + "|" + std::to_string(replaced.bits) +
+                            (options.skip_text_encoder ? "|no_te" : "");
     auto it = bundles.find(key);
     if (it == bundles.end()) {
       const auto t0 = Clock::now();
       if (!util::file_info(dir).directory()) throw std::invalid_argument("model bundle not found: " + util::path_utf8(dir));
-      weights::check_supported_bundle(dir);  // plain refusal of other models, before any weight file is read
+      weights::check_supported_bundle(dir, !options.skip_text_encoder);  // plain refusal of other models, before any weight file is read
       if (replaced.has(weights::Component::kTransformer)) dit_file_source(load_s);
-      if (replaced.has(weights::Component::kTextEncoder)) te_file_source(load_s);
+      if (replaced.has(weights::Component::kTextEncoder) && !options.skip_text_encoder) te_file_source(load_s);
       if (replaced.has(weights::Component::kVae)) vae_file_index();
       it = bundles.emplace(key, open_bundle(dir, replaced)).first;
       load_s = since(t0);
@@ -692,8 +694,16 @@ struct Pipeline::Impl {
     return *it->second;
   }
 
-  // The text encoder of this call: options.text_encoder_file, else the bundle's.
+  // The text encoder of this call: disabled ("none"), options.text_encoder_file, else the bundle's.
   TeSource& te_source(const Bundle& b, double& load_s) {
+    if (options.skip_text_encoder) {
+      return cached_te("disabled", load_s, [] {
+        auto t = std::make_unique<TeSource>();
+        t->path = "none";
+        t->disabled = true;
+        return t;
+      });
+    }
     if (!options.text_encoder_file.empty()) return te_file_source(load_s);
     return cached_te("bundle:" + util::path_utf8(util::path_key(b.dir)), load_s, [&] {
       auto t = std::make_unique<TeSource>();
@@ -882,10 +892,12 @@ struct Pipeline::Impl {
     return {};
   }
   std::size_t te_workspace(const TeSource& t, std::span<const std::int64_t> lengths, const qwen35_text::EncoderOptions& o) const {
+    if (t.disabled) return 0;
     return t.model ? qwen35_text::TextEncoder::workspace_bytes(*t.model, lengths, o)
                    : qwen35_text::TextEncoder::workspace_bytes(*t.index, lengths, o);
   }
   static std::size_t te_host(const TeSource& t, const qwen35_text::EncoderOptions& o) {
+    if (t.disabled) return 0;
     return t.model ? qwen35_text::TextEncoder::host_bytes(*t.model, o) : qwen35_text::TextEncoder::host_bytes(*t.index, o);
   }
 

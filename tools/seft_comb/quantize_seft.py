@@ -20,7 +20,23 @@ import torch.nn.functional as F
 
 from .comb_encoder import LoRALinear, MossCombEncoder
 
-VALID_MIXED_PROFILES = ("none", "attn_head_int8")
+VALID_MIXED_PROFILES = (
+    "none",
+    "attn_head_int8",
+    "gdn_attn_head_int8",
+    "gdn_attn_head_emb_int8",
+    "all_int8",
+)
+VALID_QAT_MODES = ("auto", "lora_ste", "full_ste")
+
+
+def resolve_embedding_quant_bits(mixed_precision: str = "none") -> int:
+    """Resolve target bit-width (4 or 8) for large token embeddings."""
+    if mixed_precision not in VALID_MIXED_PROFILES:
+        raise ValueError(
+            f"Unknown mixed_precision={mixed_precision!r}; expected one of {VALID_MIXED_PROFILES}"
+        )
+    return 8 if mixed_precision in ("all_int8", "gdn_attn_head_emb_int8") else 4
 
 
 def resolve_module_quant_bits(
@@ -32,10 +48,14 @@ def resolve_module_quant_bits(
     """Resolve target bit-width (16, 8, or 4) for a named Linear module.
 
     - `keep_readout_fp16=True` holds `readout.*` in FP16/BF16 (16-bit).
-    - `mixed_precision='attn_head_int8'` keeps critical global spatial-routing projections
-      (the 6 Full-Attention `.self_attn.*` layers + `pyramid_tap.*` + top `head_blocks.*`)
-      in per-group symmetric INT8 while quantizing all 18 GDN layers, MLPs, and `embed_tokens`
-      to INT4.
+    - `mixed_precision='attn_head_int8'` keeps the 6 Full-Attention `.self_attn.*` layers,
+      `pyramid_tap.*`, and top `head_blocks.*` in INT8 (~0.476 GiB @ 0.8B).
+    - `mixed_precision='gdn_attn_head_int8'` additionally keeps all 18 GDN `.linear_attn.*`
+      layers (including recurrence decay/step gates `in_proj_a`/`in_proj_b`) in INT8, leaving
+      only the 24 SwiGLU MLPs and `embed_tokens` in INT4 (~0.565 GiB @ 0.8B).
+    - `mixed_precision='gdn_attn_head_emb_int8'` keeps GDN + Full-Attn + Head + `embed_tokens`
+      all in INT8, leaving ONLY the 24 SwiGLU MLPs in INT4 (~0.686 GiB @ 0.8B; ideal for AWQ!).
+    - `mixed_precision='all_int8'` keeps every Linear & Embedding in INT8 (~0.807 GiB @ 0.8B).
     """
     if mixed_precision not in VALID_MIXED_PROFILES:
         raise ValueError(
@@ -44,6 +64,15 @@ def resolve_module_quant_bits(
     clean = mod_name.replace("._orig_mod.", ".")
     if keep_readout_fp16 and clean.startswith("readout."):
         return 16
+    if mixed_precision == "all_int8":
+        return 8
+    if mixed_precision in ("gdn_attn_head_int8", "gdn_attn_head_emb_int8"):
+        if (
+            clean.startswith(("head_blocks.", "pyramid_tap."))
+            or ".self_attn." in clean
+            or ".linear_attn." in clean
+        ):
+            return 8
     if mixed_precision == "attn_head_int8":
         if (
             clean.startswith(("head_blocks.", "pyramid_tap."))
@@ -501,6 +530,227 @@ def collect_output_edit_gn_sensitivities(
 
 
 @torch.no_grad()
+def calibrate_and_apply_awq_mlp_smoothing(
+    model: MossCombEncoder,
+    calib_batches: list[dict[str, torch.Tensor]],
+    *,
+    group_size: int = 64,
+    bits: int = 4,
+    alpha_grid: tuple[float, ...] = (0.0, 0.25, 0.40, 0.55, 0.70, 0.85),
+    max_sample_tokens: int = 512,
+    num_loops: int = 4,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Zero-Training, Zero-Forgetting AWQ / SmoothQuant Activation-Aware Channel Smoothing
+    for all 24 Qwen3.5 SwiGLU MLP blocks (exact mathematical identity BEFORE quantization!).
+
+    Folds optimal per-channel scales `s_in` and `s_mid` directly into existing weights with
+    ZERO extra runtime ops, ZERO extra parameters, and ZERO rare-subspace gradient drift:
+      1. `post_attention_layernorm` (OffsetRMSNorm gain `1+w` -> `(1+w)/s_in - 1`) +
+         `gate_proj` & `up_proj` columns (`W * s_in[None, :]`).
+      2. `up_proj` rows (`W / s_mid[:, None]`, 100% invariant under per-row group quant!) +
+         `down_proj` columns (`W * s_mid[None, :]`).
+    Returns `(awq_scales_dict, stats)` so `export_mlx.py --awq-scales` reproduces bit-for-bit!
+    """
+    merge_all_lora_inplace(model)
+    model.eval()
+    layers = getattr(model.backbone, "layers", None)
+    if layers is None:
+        return {}, {"layers_smoothed": 0, "mean_in_mse_ratio": 1.0, "mean_mid_mse_ratio": 1.0}
+
+    dev = next(model.parameters()).device
+    dev_type = dev.type
+
+    # Collect per-channel mean-abs activations + small token reservoir for exact AWQ MSE search
+    in_sum: dict[int, torch.Tensor] = {}
+    in_cnt: dict[int, int] = {}
+    in_samples: dict[int, list[torch.Tensor]] = {}
+    mid_sum: dict[int, torch.Tensor] = {}
+    mid_cnt: dict[int, int] = {}
+    mid_samples: dict[int, list[torch.Tensor]] = {}
+    valid_mask_holder: list[torch.Tensor | None] = [None]
+
+    def _get_sub(mod, name: str):
+        if isinstance(mod, nn.ModuleDict):
+            return mod[name] if name in mod else None
+        return getattr(mod, name, None)
+
+    hooks = []
+    eligible_layers: list[int] = []
+    for idx, layer in enumerate(layers):
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        gp = _get_sub(mlp, "gate_proj")
+        up = _get_sub(mlp, "up_proj")
+        dp = _get_sub(mlp, "down_proj")
+        if not (isinstance(gp, nn.Linear) and isinstance(dp, nn.Linear)):
+            continue
+        eligible_layers.append(idx)
+
+        def _make_in_hook(li: int):
+            def _hook(_mod, inp):
+                x = inp[0].detach().float()
+                vm = valid_mask_holder[0]
+                flat = x[vm] if (vm is not None and vm.shape == x.shape[:2]) else x.reshape(-1, x.shape[-1])
+                if flat.numel() == 0:
+                    return
+                s = flat.abs().sum(dim=0).cpu()
+                in_sum[li] = s if li not in in_sum else (in_sum[li] + s)
+                in_cnt[li] = in_cnt.get(li, 0) + flat.shape[0]
+                cur_n = sum(t.shape[0] for t in in_samples.get(li, []))
+                if cur_n < max_sample_tokens:
+                    take = min(max_sample_tokens - cur_n, flat.shape[0])
+                    in_samples.setdefault(li, []).append(flat[:take].cpu())
+
+            return _hook
+
+        def _make_mid_hook(li: int):
+            def _hook(_mod, inp):
+                x = inp[0].detach().float()
+                vm = valid_mask_holder[0]
+                flat = x[vm] if (vm is not None and vm.shape == x.shape[:2]) else x.reshape(-1, x.shape[-1])
+                if flat.numel() == 0:
+                    return
+                s = flat.abs().sum(dim=0).cpu()
+                mid_sum[li] = s if li not in mid_sum else (mid_sum[li] + s)
+                mid_cnt[li] = mid_cnt.get(li, 0) + flat.shape[0]
+                cur_n = sum(t.shape[0] for t in mid_samples.get(li, []))
+                if cur_n < max_sample_tokens:
+                    take = min(max_sample_tokens - cur_n, flat.shape[0])
+                    mid_samples.setdefault(li, []).append(flat[:take].cpu())
+
+            return _hook
+
+        hooks.append(gp.register_forward_pre_hook(_make_in_hook(idx)))
+        if isinstance(up, nn.Linear):
+            hooks.append(dp.register_forward_pre_hook(_make_mid_hook(idx)))
+
+    try:
+        for batch in calib_batches:
+            valid_mask_holder[0] = batch["attention_mask"].bool()
+            with torch.autocast(dev_type, dtype=torch.bfloat16, enabled=(dev_type == "cuda")):
+                model(
+                    batch["input_ids"],
+                    batch["attention_mask"],
+                    batch["role_ids"],
+                    num_loops=num_loops if model.cfg.is_looped else None,
+                )
+    finally:
+        for hdl in hooks:
+            hdl.remove()
+
+    def _geom_norm(s: torch.Tensor) -> torch.Tensor:
+        s = s.clamp(0.15, 6.0)
+        return (s / s.log().mean().exp()).clamp(0.15, 6.0)
+
+    def _is_offset_rmsnorm(norm_mod: nn.Module) -> bool:
+        cls_name = type(norm_mod).__name__
+        if "Qwen3_5" in cls_name or "Offset" in cls_name:
+            return True
+        if hasattr(norm_mod, "weight"):
+            # Qwen3.5 zero-centered RMSNorm weights live around 0.0; standard RMSNorm around 1.0
+            return float(norm_mod.weight.detach().float().mean().item()) < 0.5
+        return False
+
+    awq_scales: dict[str, torch.Tensor] = {}
+    in_ratios: list[float] = []
+    mid_ratios: list[float] = []
+
+    for idx in eligible_layers:
+        layer = layers[idx]
+        mlp = layer.mlp
+        gp = _get_sub(mlp, "gate_proj")
+        up = _get_sub(mlp, "up_proj")
+        dp = _get_sub(mlp, "down_proj")
+        norm = getattr(layer, "post_attention_layernorm", None)
+
+        # 1. Input smoothing (post_attention_layernorm -> gate_proj & up_proj)
+        if norm is not None and hasattr(norm, "weight") and idx in in_sum and in_samples.get(idx):
+            act_in = (in_sum[idx] / max(in_cnt[idx], 1)).to(dev).clamp_min(1e-5)
+            x_s = torch.cat(in_samples[idx], dim=0).to(dev)
+            w_g = gp.weight.detach().float()
+            w_u = up.weight.detach().float() if isinstance(up, nn.Linear) else None
+            w_max = w_g.abs().amax(dim=0)
+            if w_u is not None:
+                w_max = torch.maximum(w_max, w_u.abs().amax(dim=0))
+            w_max = w_max.clamp_min(1e-5)
+
+            ref_g = x_s @ w_g.T
+            ref_u = (x_s @ w_u.T) if w_u is not None else None
+            base_err = float("inf")
+            best_err = float("inf")
+            best_s_in = torch.ones_like(act_in)
+
+            for alpha in alpha_grid:
+                if alpha == 0.0:
+                    s_cand = torch.ones_like(act_in)
+                else:
+                    s_cand = _geom_norm(act_in.pow(alpha) / w_max.pow(1.0 - alpha))
+                x_scaled = x_s / s_cand[None, :]
+                _, _, dq_g = quantize_tensor_rtn(w_g * s_cand[None, :], group_size=group_size, bits=bits)
+                err = float((x_scaled @ dq_g.T - ref_g).square().mean().item())
+                if w_u is not None and ref_u is not None:
+                    _, _, dq_u = quantize_tensor_rtn(w_u * s_cand[None, :], group_size=group_size, bits=bits)
+                    err += float((x_scaled @ dq_u.T - ref_u).square().mean().item())
+                if alpha == 0.0:
+                    base_err = max(err, 1e-12)
+                if err < best_err:
+                    best_err = err
+                    best_s_in = s_cand
+
+            # Fold exact mathematical identity: norm_gain' = norm_gain / s_in, W' = W * s_in
+            nw = norm.weight.detach().float()
+            if _is_offset_rmsnorm(norm):
+                norm.weight.copy_(((1.0 + nw) / best_s_in - 1.0).to(norm.weight.dtype))
+            else:
+                norm.weight.copy_((nw / best_s_in).to(norm.weight.dtype))
+            gp.weight.copy_((w_g * best_s_in[None, :]).to(gp.weight.dtype))
+            if w_u is not None:
+                up.weight.copy_((w_u * best_s_in[None, :]).to(up.weight.dtype))
+            awq_scales[f"backbone.layers.{idx}.s_in"] = best_s_in.detach().cpu().float().contiguous()
+            in_ratios.append(best_err / base_err)
+
+        # 2. Intermediate SwiGLU smoothing (up_proj rows -> down_proj cols; 100% invariant for up_proj!)
+        if isinstance(up, nn.Linear) and idx in mid_sum and mid_samples.get(idx):
+            act_mid = (mid_sum[idx] / max(mid_cnt[idx], 1)).to(dev).clamp_min(1e-5)
+            x_m = torch.cat(mid_samples[idx], dim=0).to(dev)
+            w_d = dp.weight.detach().float()
+            w_d_max = w_d.abs().amax(dim=0).clamp_min(1e-5)
+            ref_d = x_m @ w_d.T
+            base_err = float("inf")
+            best_err = float("inf")
+            best_s_mid = torch.ones_like(act_mid)
+
+            for alpha in alpha_grid:
+                if alpha == 0.0:
+                    s_cand = torch.ones_like(act_mid)
+                else:
+                    s_cand = _geom_norm(act_mid.pow(alpha) / w_d_max.pow(1.0 - alpha))
+                x_scaled = x_m / s_cand[None, :]
+                _, _, dq_d = quantize_tensor_rtn(w_d * s_cand[None, :], group_size=group_size, bits=bits)
+                err = float((x_scaled @ dq_d.T - ref_d).square().mean().item())
+                if alpha == 0.0:
+                    base_err = max(err, 1e-12)
+                if err < best_err:
+                    best_err = err
+                    best_s_mid = s_cand
+
+            up.weight.copy_((up.weight.detach().float() / best_s_mid[:, None]).to(up.weight.dtype))
+            dp.weight.copy_((w_d * best_s_mid[None, :]).to(dp.weight.dtype))
+            awq_scales[f"backbone.layers.{idx}.s_mid"] = best_s_mid.detach().cpu().float().contiguous()
+            mid_ratios.append(best_err / base_err)
+
+    stats = {
+        "layers_smoothed": len(eligible_layers),
+        "in_folded": len(in_ratios),
+        "mid_folded": len(mid_ratios),
+        "mean_in_mse_ratio": sum(in_ratios) / max(len(in_ratios), 1),
+        "mean_mid_mse_ratio": sum(mid_ratios) / max(len(mid_ratios), 1),
+    }
+    return awq_scales, stats
+
+
+@torch.no_grad()
 def apply_fake_int4_quantization(
     model: MossCombEncoder,
     *,
@@ -569,12 +819,17 @@ def apply_fake_int4_quantization(
             if mod.bias is not None:
                 total_fp_bytes += mod.bias.numel() * 2
         elif isinstance(mod, nn.Embedding) and quantize_embeddings and mod.weight.numel() > 100_000:
+            emb_bits = resolve_embedding_quant_bits(mixed_precision)
             w_orig = mod.weight.detach().float()
-            q, sc, deq = quantize_tensor_rtn(w_orig, group_size, bits=4)
+            q, sc, deq = quantize_tensor_rtn(w_orig, group_size, bits=emb_bits)
             mod.weight.copy_(deq.to(mod.weight.dtype))
-            total_q_bytes += (q.numel() + 1) // 2 + sc.numel() * 2
+            w_bytes = (q.numel() + 1) // 2 if emb_bits == 4 else q.numel()
+            total_q_bytes += w_bytes + sc.numel() * 2
             quantized_layers += 1
-            int4_layers += 1
+            if emb_bits == 8:
+                int8_layers += 1
+            else:
+                int4_layers += 1
         elif isinstance(mod, nn.Embedding):
             total_fp_bytes += mod.weight.numel() * 2
 
@@ -635,17 +890,20 @@ class STEQuantLinear(nn.Module):
             self.register_parameter("bias", None)
 
     def _quantize_ste(self) -> torch.Tensor:
-        w = self.weight.float()
-        rows, cols = w.shape
-        if cols % self.group_size != 0:
-            return w
-        ng = cols // self.group_size
-        wg = w.view(rows, ng, self.group_size)
-        with torch.no_grad():
-            scale = (wg.abs().amax(dim=-1, keepdim=True) / float(self.qmax)).clamp_min(1e-7).half().float()
-            q = (wg / scale).round().clamp(-self.qmax, self.qmax)
-            w_q = (q * scale).view(rows, cols)
-        return w + (w_q - w).detach()
+        with torch.amp.autocast(self.weight.device.type, enabled=False):
+            w = self.weight.float()
+            rows, cols = w.shape
+            if cols % self.group_size != 0:
+                return w
+            ng = cols // self.group_size
+            wg = w.view(rows, ng, self.group_size)
+            with torch.no_grad():
+                scale = (wg.abs().amax(dim=-1, keepdim=True) / float(self.qmax)).clamp_min(1e-7).half().float()
+                q = (wg / scale).round().clamp(-self.qmax, self.qmax)
+                w_q = (q * scale).view(rows, cols)
+            if not torch.is_grad_enabled():
+                return w_q
+            return w + (w_q - w).detach()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w_ste = self._quantize_ste().to(x.dtype)
@@ -671,18 +929,124 @@ class STEQuantLinear(nn.Module):
         return out
 
 
-class STEQuantEmbedding(nn.Module):
-    """Frozen INT4-dequantized Embedding wrapper so QAT adapts all 24L + head to INT4 vocab noise."""
+class LoRASTEQuantLinear(nn.Module):
+    """Zero-Full-Rank-Forgetting LoRA-only STE Quantized Linear for QAT.
 
-    def __init__(self, base: nn.Embedding, *, group_size: int = 64):
+    Keeps the pretrained base weight `base_weight` 100% FROZEN (`requires_grad=False`) so
+    orthogonal rare-character/unseen-object subspaces (e.g. rare CJK glyphs) receive EXACTLY
+    ZERO gradient updates during QAT, while low-rank `(lora_a, lora_b)` directly sees and
+    absorbs the exact per-group INT4/INT8 quantization error of `W_eff = W_base + scaling * B @ A`.
+
+    Inside the forward pass, `W_eff` is cast to `orig_dtype` (BF16) before computing per-group
+    scales & integer codes, matching `LoRALinear.merged_linear()` and `export_mlx.py` bit-for-bit!
+    """
+
+    def __init__(self, lora_mod: LoRALinear, *, bits: int = 4, group_size: int = 64):
+        super().__init__()
+        if bits not in (4, 8):
+            raise ValueError(f"Unsupported QAT bits={bits}")
+        base = lora_mod.base
+        self.in_features = base.in_features
+        self.out_features = base.out_features
+        self.rank = lora_mod.rank
+        self.scaling = float(lora_mod.scaling)
+        self.bits = bits
+        self.qmax = (1 << (bits - 1)) - 1
+        self.group_size = group_size
+        self.orig_dtype = base.weight.dtype
+        self.register_buffer("base_weight", base.weight.detach().clone())
+        if base.bias is not None:
+            self.register_buffer("base_bias", base.bias.detach().clone())
+        else:
+            self.register_buffer("base_bias", None)
+        # Keep exact LoRA parameter names (`lora_a`, `lora_b`) so trainable_state_dict() stays 100% compatible!
+        self.lora_a = nn.Parameter(lora_mod.lora_a.detach().float().clone())
+        self.lora_b = nn.Parameter(lora_mod.lora_b.detach().float().clone())
+
+    def _quantize_ste(self) -> torch.Tensor:
+        with torch.amp.autocast(self.base_weight.device.type, enabled=False):
+            w_eff = self.base_weight.float() + (self.lora_b.float() @ self.lora_a.float()) * self.scaling
+            rows, cols = w_eff.shape
+            if cols % self.group_size != 0:
+                return w_eff
+            ng = cols // self.group_size
+            with torch.no_grad():
+                # Exact BF16 merge rounding parity with LoRALinear.merged_linear() & export_mlx.py!
+                wg = w_eff.to(self.orig_dtype).float().view(rows, ng, self.group_size)
+                scale = (wg.abs().amax(dim=-1, keepdim=True) / float(self.qmax)).clamp_min(1e-7).half().float()
+                q = (wg / scale).round().clamp(-self.qmax, self.qmax)
+                w_q = (q * scale).view(rows, cols)
+            if not torch.is_grad_enabled():
+                return w_q
+            return w_eff + (w_q - w_eff).detach()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_ste = self._quantize_ste().to(x.dtype)
+        b = self.base_bias.to(x.dtype) if self.base_bias is not None else None
+        return F.linear(x, w_ste, b)
+
+    @torch.no_grad()
+    def to_lora_linear(self) -> LoRALinear:
+        base = nn.Linear(
+            self.in_features,
+            self.out_features,
+            bias=self.base_bias is not None,
+            device=self.base_weight.device,
+            dtype=self.orig_dtype,
+        )
+        base.weight.copy_(self.base_weight.to(self.orig_dtype))
+        if self.base_bias is not None and base.bias is not None:
+            base.bias.copy_(self.base_bias.to(self.orig_dtype))
+        alpha = self.scaling * self.rank
+        out = LoRALinear(base, rank=self.rank, alpha=alpha)
+        out.lora_a.copy_(self.lora_a)
+        out.lora_b.copy_(self.lora_b)
+        return out
+
+
+class FrozenQuantLinear(nn.Module):
+    """Frozen pre-quantized Linear wrapper for non-LoRA backbone projections during `lora_ste` QAT."""
+
+    def __init__(self, base: nn.Linear, *, bits: int = 4, group_size: int = 64):
+        super().__init__()
+        if bits not in (4, 8):
+            raise ValueError(f"Unsupported QAT bits={bits}")
+        self._orig_linear = base
+        for p in self._orig_linear.parameters():
+            p.requires_grad_(False)
+        self.bits = bits
+        self.group_size = group_size
+        with torch.no_grad():
+            _, _, deq = quantize_tensor_rtn(base.weight, group_size=group_size, bits=bits)
+        self.register_buffer("q_weight", deq.to(base.weight.dtype).contiguous())
+        if base.bias is not None:
+            self.register_buffer("q_bias", base.bias.detach().clone())
+        else:
+            self.register_buffer("q_bias", None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b = self.q_bias.to(x.dtype) if self.q_bias is not None else None
+        return F.linear(x, self.q_weight.to(x.dtype), b)
+
+    def to_plain_linear(self) -> nn.Linear:
+        return self._orig_linear
+
+
+class STEQuantEmbedding(nn.Module):
+    """Frozen INT4/INT8-dequantized Embedding wrapper so QAT adapts all 24L + head to vocab noise."""
+
+    def __init__(self, base: nn.Embedding, *, group_size: int = 64, bits: int = 4):
         super().__init__()
         self._orig_emb = base
+        for p in self._orig_emb.parameters():
+            p.requires_grad_(False)
         self.num_embeddings = base.num_embeddings
         self.embedding_dim = base.embedding_dim
         self.padding_idx = base.padding_idx
         self.group_size = group_size
+        self.bits = bits
         with torch.no_grad():
-            _, _, deq = quantize_tensor_rtn(base.weight, group_size=group_size, bits=4)
+            _, _, deq = quantize_tensor_rtn(base.weight, group_size=group_size, bits=bits)
         self.register_buffer("q_weight", deq.to(base.weight.dtype).contiguous())
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -704,6 +1068,18 @@ def _set_module_by_name(root: nn.Module, name: str, new_mod: nn.Module) -> None:
         setattr(parent, leaf, new_mod)
 
 
+def _collect_qat_targets(root: nn.Module, prefix: str = "") -> list[tuple[str, nn.Module]]:
+    """Top-down leaf collection stopping at LoRALinear so `LoRALinear.base` is never double-wrapped."""
+    out: list[tuple[str, nn.Module]] = []
+    for child_name, child in root.named_children():
+        full = f"{prefix}.{child_name}" if prefix else child_name
+        if isinstance(child, (LoRALinear, nn.Linear, nn.Embedding)):
+            out.append((full, child))
+        else:
+            out.extend(_collect_qat_targets(child, full))
+    return out
+
+
 @torch.no_grad()
 def wrap_model_for_ste_qat(
     model: MossCombEncoder,
@@ -713,22 +1089,107 @@ def wrap_model_for_ste_qat(
     mixed_precision: str = "attn_head_int8",
     quantize_embeddings: bool = True,
     seft_warm_sensitivities: dict[str, torch.Tensor] | None = None,
-) -> dict[str, int]:
-    """Merge any LoRA adapters and wrap all quantized Linear layers in `STEQuantLinear`
-    (plus frozen INT4 `STEQuantEmbedding`) for end-to-end STE QAT!
+    qat_mode: str = "full_ste",
+) -> dict[str, Any]:
+    """Wrap quantized layers for end-to-end STE QAT!
 
-    If `seft_warm_sensitivities` is provided, nudges initial shadow weights toward the
-    Theorem-5 SEFT-GN optimal group scales before QAT begins.
+    Two modes:
+      - `qat_mode='lora_ste'`: **Zero-Full-Rank-Forgetting QAT!** Keeps all pretrained Qwen3.5
+        base weights 100% FROZEN (`LoRASTEQuantLinear` for LoRA layers, `FrozenQuantLinear` for
+        non-LoRA backbone linears like `in_proj_a`/`in_proj_b`, `STEQuantEmbedding` for vocab)
+        and trains ONLY `(lora_a, lora_b)` + `backbone.norm` + `pyramid_tap` + `head_blocks` +
+        `readout` through exact bit-accurate STE! Prevents rare CJK glyph forgetting completely.
+      - `qat_mode='full_ste'`: Merges LoRA and wraps all Linear layers in FP32 `STEQuantLinear`.
     """
+    if qat_mode not in ("lora_ste", "full_ste"):
+        raise ValueError(f"Unknown qat_mode={qat_mode!r}; expected 'lora_ste' or 'full_ste'")
+    if mixed_precision not in VALID_MIXED_PROFILES:
+        raise ValueError(f"Unknown mixed_precision={mixed_precision!r}")
+
+    emb_bits = resolve_embedding_quant_bits(mixed_precision)
+
+    if qat_mode == "lora_ste":
+        targets = _collect_qat_targets(model)
+        n_lora_int4 = n_lora_int8 = n_frozen_bb = n_head_int4 = n_head_int8 = n_fp16 = n_emb = 0
+        for name, mod in targets:
+            if isinstance(mod, LoRALinear):
+                bits = resolve_module_quant_bits(
+                    name, keep_readout_fp16=keep_readout_fp16, mixed_precision=mixed_precision
+                )
+                if bits == 16:
+                    n_fp16 += 1
+                    continue
+                if mod.base.weight.shape[1] % group_size != 0:
+                    continue
+                _set_module_by_name(model, name, LoRASTEQuantLinear(mod, bits=bits, group_size=group_size))
+                if bits == 8:
+                    n_lora_int8 += 1
+                else:
+                    n_lora_int4 += 1
+            elif isinstance(mod, nn.Linear):
+                bits = resolve_module_quant_bits(
+                    name, keep_readout_fp16=keep_readout_fp16, mixed_precision=mixed_precision
+                )
+                if bits == 16:
+                    if mod.weight.dtype != torch.float32:
+                        mod.weight.data = mod.weight.data.float()
+                    if mod.bias is not None and mod.bias.dtype != torch.float32:
+                        mod.bias.data = mod.bias.data.float()
+                    mod.weight.requires_grad_(True)
+                    if mod.bias is not None:
+                        mod.bias.requires_grad_(True)
+                    n_fp16 += 1
+                    continue
+                if mod.weight.shape[1] % group_size != 0:
+                    continue
+                if name.startswith("backbone."):
+                    # Keep non-LoRA backbone projections (e.g. GDN in_proj_a/b) frozen & quantized
+                    _set_module_by_name(model, name, FrozenQuantLinear(mod, bits=bits, group_size=group_size))
+                    n_frozen_bb += 1
+                else:
+                    _set_module_by_name(model, name, STEQuantLinear(mod, bits=bits, group_size=group_size))
+                    if bits == 8:
+                        n_head_int8 += 1
+                    else:
+                        n_head_int4 += 1
+            elif isinstance(mod, nn.Embedding) and quantize_embeddings and mod.weight.numel() > 100_000:
+                _set_module_by_name(
+                    model, name, STEQuantEmbedding(mod, group_size=group_size, bits=emb_bits)
+                )
+                n_emb += 1
+
+        # Strictly enforce zero full-rank backbone updates: only LoRA + backbone.norm + head/readout train!
+        for name, p in model.named_parameters():
+            clean = name.replace("._orig_mod.", ".")
+            if clean.startswith("backbone."):
+                train_ok = ("lora_" in clean) or clean.startswith("backbone.norm.")
+                if train_ok and p.dtype != torch.float32:
+                    p.data = p.data.float()
+                p.requires_grad_(train_ok)
+            else:
+                if p.dtype != torch.float32:
+                    p.data = p.data.float()
+                p.requires_grad_(True)
+
+        return {
+            "qat_mode": "lora_ste",
+            "lora_ste_int4": n_lora_int4,
+            "lora_ste_int8": n_lora_int8,
+            "frozen_q_bb": n_frozen_bb,
+            "ste_head_int4": n_head_int4,
+            "ste_head_int8": n_head_int8,
+            "fp16_readout": n_fp16,
+            "frozen_q_emb": n_emb,
+            "emb_bits": emb_bits,
+        }
+
+    # Legacy `full_ste` mode: merge LoRA and wrap every Linear in FP32 STEQuantLinear
     merged = merge_all_lora_inplace(model)
     n_int4 = 0
     n_int8 = 0
     n_fp16 = 0
     n_emb = 0
-    targets: list[tuple[str, nn.Module]] = []
-    for name, mod in list(model.named_modules()):
-        if isinstance(mod, (nn.Linear, nn.Embedding)):
-            targets.append((name, mod))
+    targets = _collect_qat_targets(model)
 
     for name, mod in targets:
         if isinstance(mod, nn.Linear):
@@ -766,10 +1227,12 @@ def wrap_model_for_ste_qat(
             else:
                 n_int4 += 1
         elif isinstance(mod, nn.Embedding) and quantize_embeddings and mod.weight.numel() > 100_000:
-            _set_module_by_name(model, name, STEQuantEmbedding(mod, group_size=group_size))
+            _set_module_by_name(
+                model, name, STEQuantEmbedding(mod, group_size=group_size, bits=emb_bits)
+            )
             n_emb += 1
 
-    # Ensure non-embedding norms/gates/A_log/dt_bias remain trainable in FP32 during QAT
+    # Ensure non-embedding norms/gates/A_log/dt_bias remain trainable in FP32 during full_ste QAT
     for name, p in model.named_parameters():
         if name.startswith("backbone.embed_tokens"):
             p.requires_grad_(False)
@@ -779,22 +1242,30 @@ def wrap_model_for_ste_qat(
             p.requires_grad_(True)
 
     return {
+        "qat_mode": "full_ste",
         "merged_lora": merged,
         "ste_int4": n_int4,
         "ste_int8": n_int8,
         "fp16_readout": n_fp16,
         "frozen_int4_emb": n_emb,
+        "emb_bits": emb_bits,
     }
 
 
 @torch.no_grad()
 def unwrap_ste_qat_inplace(model: MossCombEncoder, *, snap_weights: bool = True) -> int:
-    """Restore `STEQuantLinear` -> `nn.Linear` (optionally snapped to exact INT4/INT8 grid)
-    and `STEQuantEmbedding` -> original `nn.Embedding`.
+    """Restore STE QAT wrappers cleanly (`LoRASTEQuantLinear` -> `LoRALinear`,
+    `STEQuantLinear` / `FrozenQuantLinear` -> `nn.Linear`, `STEQuantEmbedding` -> `nn.Embedding`).
     """
     unwrapped = 0
     for name, mod in list(model.named_modules()):
-        if isinstance(mod, STEQuantLinear):
+        if isinstance(mod, LoRASTEQuantLinear):
+            _set_module_by_name(model, name, mod.to_lora_linear())
+            unwrapped += 1
+        elif isinstance(mod, FrozenQuantLinear):
+            _set_module_by_name(model, name, mod.to_plain_linear())
+            unwrapped += 1
+        elif isinstance(mod, STEQuantLinear):
             _set_module_by_name(model, name, mod.to_plain_linear(snap_weights=snap_weights))
             unwrapped += 1
         elif isinstance(mod, STEQuantEmbedding):
