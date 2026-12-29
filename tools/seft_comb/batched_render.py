@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import sys
 import time
@@ -370,11 +371,15 @@ def dit_velocity_batch_differentiable(
     )
 
 
+def _cond_seq_len(cond: torch.Tensor | dict[str, torch.Tensor]) -> int:
+    return int(cond["high"].shape[0]) if isinstance(cond, dict) else int(cond.shape[0])
+
+
 @torch.no_grad()
 def sample_batch(
     dit,
     scheduler_cls,
-    refined_pos_list: list[torch.Tensor],
+    refined_pos_list: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
     refined_neg: torch.Tensor,
     noise_batch: torch.Tensor,
     settings: dict[str, Any] = DEFAULT_SETTINGS,
@@ -382,7 +387,8 @@ def sample_batch(
     """Run full Euler CFG sampling for a batch of B images simultaneously.
 
     Args:
-      refined_pos_list: list of B tensors, each [S_i, 3072] (pre-refined via `refine_text_once`).
+      refined_pos_list: list of B items, each either `[S_i, 3072]` (static) or
+        `(z_high[S_i, 3072], z_low[S_i, 3072])` (v7 timestep-aware dual-phase conditioning!).
       refined_neg: single [S_neg, 3072] tensor (pre-refined empty negative prompt).
       noise_batch: FP32 tensor [B, 128, H, W] on CPU or GPU.
     Returns:
@@ -393,11 +399,24 @@ def sample_batch(
     b, _, h, w = noise_batch.shape
     assert len(refined_pos_list) == b
 
-    lengths = [t.shape[0] for t in refined_pos_list]
+    has_dual = any(isinstance(t, tuple) for t in refined_pos_list)
+    first_t = refined_pos_list[0][0] if isinstance(refined_pos_list[0], tuple) else refined_pos_list[0]
+    d_dim = first_t.shape[-1]
+    lengths = [t[0].shape[0] if isinstance(t, tuple) else t.shape[0] for t in refined_pos_list]
     s_max = max(lengths)
-    pos_pad = torch.zeros(b, s_max, refined_pos_list[0].shape[-1], device=device, dtype=v_dtype)
-    for i, t in enumerate(refined_pos_list):
-        pos_pad[i, : t.shape[0]] = t.to(device=device, dtype=v_dtype)
+
+    pos_pad = torch.zeros(b, s_max, d_dim, device=device, dtype=v_dtype)
+    pos_pad_low = torch.zeros(b, s_max, d_dim, device=device, dtype=v_dtype) if has_dual else None
+    for i, item in enumerate(refined_pos_list):
+        if isinstance(item, tuple):
+            zh, zl = item
+            pos_pad[i, : zh.shape[0]] = zh.to(device=device, dtype=v_dtype)
+            assert pos_pad_low is not None
+            pos_pad_low[i, : zl.shape[0]] = zl.to(device=device, dtype=v_dtype)
+        else:
+            pos_pad[i, : item.shape[0]] = item.to(device=device, dtype=v_dtype)
+            if pos_pad_low is not None:
+                pos_pad_low[i, : item.shape[0]] = item.to(device=device, dtype=v_dtype)
     pos_rope, pos_mask = build_batched_rope(dit, h, w, lengths, device, v_dtype)
 
     neg_s = refined_neg.shape[0]
@@ -412,7 +431,13 @@ def sample_batch(
     x = noise_batch.to(device=device, dtype=torch.float32).clone()
     for t in sched.timesteps:
         mod, head = compute_timestep_modulation(dit, t, device)
-        v_pos = dit_velocity_batch(dit, x, pos_pad, pos_rope, pos_mask, mod, head)
+        if pos_pad_low is not None:
+            t_f = float(t.item()) if isinstance(t, torch.Tensor) else float(t)
+            alpha = 1.0 / (1.0 + math.exp(-(t_f - 500.0) / 80.0))
+            pos_cur = (alpha * pos_pad.float() + (1.0 - alpha) * pos_pad_low.float()).to(v_dtype)
+        else:
+            pos_cur = pos_pad
+        v_pos = dit_velocity_batch(dit, x, pos_cur, pos_rope, pos_mask, mod, head)
         v_neg = dit_velocity_batch(
             dit, x, neg_pad, neg_rope, None, mod, head, skip_layers=skip_neg
         )
@@ -671,7 +696,7 @@ def render_jobs_batched(
     noise_sha = {s: tensor_sha(t) for s, t in noise_bank.items()}
 
     all_jobs = [
-        (f"{r['id']}_{seed}_{arm}", r["id"], seed, arm, conditions[r["id"]][arm].shape[0])
+        (f"{r['id']}_{seed}_{arm}", r["id"], seed, arm, _cond_seq_len(conditions[r["id"]][arm]))
         for r in rows
         for seed in seeds
         for arm in arms
@@ -704,8 +729,10 @@ def render_jobs_batched(
     allow_mixed_len = True
     if verify_parity and len(pending) >= 2:
         # Pick shortest and longest pending condition to stress-test mixed-length masked SDPA
-        c_short = conditions[pending[0][1]][pending[0][3]]
-        c_long = conditions[pending[-1][1]][pending[-1][3]]
+        raw_s = conditions[pending[0][1]][pending[0][3]]
+        raw_l = conditions[pending[-1][1]][pending[-1][3]]
+        c_short = raw_s["high"] if isinstance(raw_s, dict) else raw_s
+        c_long = raw_l["high"] if isinstance(raw_l, dict) else raw_l
         parity = verify_batch_parity(dit, api.MOSSImageScheduler, [c_short, c_long], neg_cond, settings)
         stats["parity_check"] = parity
         allow_mixed_len = bool(parity["mixed_ok"])
@@ -726,9 +753,16 @@ def render_jobs_batched(
     # 1. Pre-refine all needed unique (row_id, arm) conditions ONCE
     t_ref = time.perf_counter()
     unique_pairs = sorted({(rid, arm) for _, rid, _, arm, _ in pending})
-    refined_cache: dict[tuple[str, str], torch.Tensor] = {}
+    refined_cache: dict[tuple[str, str], torch.Tensor | tuple[torch.Tensor, torch.Tensor]] = {}
     for rid, arm in unique_pairs:
-        refined_cache[(rid, arm)] = refine_text_once(dit, conditions[rid][arm], h, w).cpu()
+        c_obj = conditions[rid][arm]
+        if isinstance(c_obj, dict):
+            refined_cache[(rid, arm)] = (
+                refine_text_once(dit, c_obj["high"], h, w).cpu(),
+                refine_text_once(dit, c_obj["low"], h, w).cpu(),
+            )
+        else:
+            refined_cache[(rid, arm)] = refine_text_once(dit, c_obj, h, w).cpu()
     refined_neg = refine_text_once(dit, neg_cond, h, w).cpu()
     stats["refine_seconds"] = time.perf_counter() - t_ref
 

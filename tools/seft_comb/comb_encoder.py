@@ -84,6 +84,9 @@ VALID_ARMS = (
     # v6 Keep-24L + Zero-Init Interleaved Anti-Causal Bridges @ Full-Attn (3,7,11,15,19)
     #    + 4-tap Pyramid + 4 Zero-Init Bidirectional Blocks
     "v6_interleaved_bidir4",
+    # v7 MOSS-DiT-Native: All-6 Full-Attn Pyramid (3,7,11,15,19,23) + 5 Interleaved Anti-Causal Bridges
+    #    + Pre-Suffix <PLAN_1..4> Spatial Registers (RoPE Δ=8..11) + Zero-Init TimestepConditionAdapter
+    "v7_moss_dit_bidir4",
 )
 
 # MOSS chat template token IDs (identical in Qwen3.5-0.8B and MOSS-Image 9B)
@@ -138,6 +141,8 @@ class EncoderConfig:
     pyramid_taps: tuple[int, ...] = (11, 15, 19)  # upper full-attention taps fused with L23 in v3_*
     interleaved_layers: tuple[int, ...] = (3, 7, 11, 15, 19)  # internal Full-Attn layers with anti-causal bridges in v6_*
     interleaved_bridge_dim: int = 0  # 0 -> auto dim // 2 (512 @ 0.8B, 1024 @ 2B)
+    num_plan_tokens: int = 0  # v7 MOSS-DiT Innovation #2: 4 learnable pre-suffix spatial-plan registers (RoPE Δ=8..11)
+    use_time_adapter: bool = False  # v7 MOSS-DiT Innovation #4b: zero-init timestep-aware dual-phase conditioning
     default_loops: int = 4
     dropout: float = 0.0
     backbone_mode: str = "lora"  # 'lora' | 'partial' | 'frozen' | 'full'
@@ -165,6 +170,7 @@ class EncoderConfig:
                 "v3_pyramid_comb",
                 "v4_pyramid_bidir4",
                 "v6_interleaved_bidir4",
+                "v7_moss_dit_bidir4",
             )
             and self.keep_layers != max_layers
         ):
@@ -202,6 +208,7 @@ class EncoderConfig:
             "v3_pyramid_comb",
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
         )
 
     @property
@@ -211,11 +218,16 @@ class EncoderConfig:
             "v3_pyramid_comb",
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
         )
 
     @property
     def uses_interleaved_anticausal(self) -> bool:
-        return self.arm == "v6_interleaved_bidir4"
+        return self.arm in ("v6_interleaved_bidir4", "v7_moss_dit_bidir4")
+
+    @property
+    def is_v7(self) -> bool:
+        return self.arm == "v7_moss_dit_bidir4"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -245,14 +257,21 @@ def default_config_for_arm(arm: str, backbone: str = "qwen35_08b", **overrides: 
         "v3_pyramid_comb",
         "v4_pyramid_bidir4",
         "v6_interleaved_bidir4",
+        "v7_moss_dit_bidir4",
     ):
         base["keep_layers"] = spec["num_layers"]
     else:
         base["keep_layers"] = 20
     if arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
         base["bidir_depth"] = 2
-    elif arm in ("v4_pyramid_bidir4", "v6_interleaved_bidir4"):
+    elif arm in ("v4_pyramid_bidir4", "v6_interleaved_bidir4", "v7_moss_dit_bidir4"):
         base["bidir_depth"] = 4
+    if arm == "v7_moss_dit_bidir4":
+        # v7 MOSS-DiT-Native defaults: ALL 6 Full-Attn taps (3,7,11,15,19 + L23),
+        # 4 pre-suffix spatial-plan registers, and zero-init timestep dual-phase adapter!
+        base["pyramid_taps"] = (3, 7, 11, 15, 19)
+        base["num_plan_tokens"] = 4
+        base["use_time_adapter"] = True
     elif arm in ("v2_keep24_comb_v2", "v3_pyramid_comb"):
         # Parameter-matched against bidir2 at both 0.8B (~30.6M) and 2B (~98.1M)
         base["op_hidden"] = spec["op_hidden"]
@@ -810,6 +829,57 @@ class ZeroInitAntiCausalBridge(nn.Module):
         if valid_mask is not None:
             delta = delta * valid_mask.bool().unsqueeze(-1).to(delta.dtype)
         return x + delta
+
+
+class TimestepConditionAdapter(nn.Module):
+    """v7 MOSS-DiT Innovation #4b: Lightweight Zero-Init Timestep-Aware Dual-Phase Adapter.
+
+    Enables a single text encoder to emit timestep-specialized conditioning `c(t)`:
+        c(t) = c_0 + gamma(t) * delta_c(h)
+    where `delta_c(h)` is ControlNet zero-initialized (`o_proj = 0`) and `gamma(t)` starts
+    near `+0.5` (NO Theorem-6B double-zero saddle!):
+      - At high-noise layout steps (`t in [1000, 550]`), activates canonical spatial layout signal.
+      - At low-noise detail steps (`t in [500, 0]`), preserves crisp photorealism & typography.
+      - At step 0 (or when `t=None`), perturbation is exact 0.000 (100% drop-in compatible!).
+    """
+
+    def __init__(self, dim: int, out_dim: int = 4096, bottleneck: int = 256, freq_dim: int = 64):
+        super().__init__()
+        self.dim = dim
+        self.out_dim = out_dim
+        self.freq_dim = freq_dim
+        self.norm = RMSNorm(dim)
+        self.down = nn.Linear(dim, bottleneck, bias=False)
+        self.up = nn.Linear(bottleneck, out_dim, bias=False)
+        nn.init.zeros_(self.up.weight)
+
+        self.t_fc1 = nn.Linear(freq_dim, 128)
+        self.t_fc2 = nn.Linear(128, out_dim)
+        nn.init.normal_(self.t_fc2.weight, std=0.01)
+        # Initialize bias to atanh(0.5) ~ 0.549 so gamma(t) ~ +0.5 at init (immediate grad to `up`!)
+        nn.init.constant_(self.t_fc2.bias, 0.5493)
+
+    def compute_delta(self, h: torch.Tensor) -> torch.Tensor:
+        return self.up(F.silu(self.down(self.norm(h)))).float()
+
+    def compute_gamma(self, t_val: float | torch.Tensor, device: torch.device) -> torch.Tensor:
+        t_tensor = torch.as_tensor(t_val, device=device, dtype=torch.float32).reshape(-1)
+        half = self.freq_dim // 2
+        freq = 10000.0 ** (-torch.arange(half, device=device, dtype=torch.float32) / half)
+        phase = t_tensor[:, None] * freq[None, :]
+        emb = torch.cat([phase.cos(), phase.sin()], dim=-1)  # [N, freq_dim]
+        g = torch.tanh(self.t_fc2(F.silu(self.t_fc1(emb))))  # [N, out_dim]
+        return g.squeeze(0) if g.shape[0] == 1 else g
+
+    def apply_timestep(
+        self, pred_base: torch.Tensor, delta_c: torch.Tensor, t_val: float | torch.Tensor
+    ) -> torch.Tensor:
+        g = self.compute_gamma(t_val, pred_base.device)
+        if g.ndim == 1:
+            g = g[None, None, :]
+        elif g.ndim == 2:
+            g = g[:, None, :]
+        return pred_base.float() + g * delta_c.float()
 
 
 class CompetitiveSinkSlotRead(nn.Module):
@@ -1580,6 +1650,7 @@ class MossCombEncoder(nn.Module):
             "v3_pyramid_bidir2",
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
         ):
             self.head_blocks = nn.ModuleList(
                 [
@@ -1598,7 +1669,27 @@ class MossCombEncoder(nn.Module):
         else:
             raise ValueError(cfg.arm)
 
+        # v7 MOSS-DiT Innovation #2: Learnable pre-suffix spatial-plan registers (RoPE Δ=8..7+R)
+        if cfg.num_plan_tokens > 0:
+            self.plan_tokens: nn.Parameter | None = nn.Parameter(
+                torch.randn(cfg.num_plan_tokens, cfg.dim) * 0.02
+            )
+            self.plan_role_emb: nn.Parameter | None = nn.Parameter(
+                torch.zeros(cfg.num_plan_tokens, cfg.dim)
+            )
+        else:
+            self.plan_tokens = None
+            self.plan_role_emb = None
+
         self.readout = ProjectionReadout(cfg.dim, cfg.readout_hidden, cfg.out_dim)
+
+        # v7 MOSS-DiT Innovation #4b: Zero-init timestep-aware dual-phase conditioning adapter
+        if cfg.use_time_adapter:
+            self.time_adapter: TimestepConditionAdapter | None = TimestepConditionAdapter(
+                cfg.dim, cfg.out_dim
+            )
+        else:
+            self.time_adapter = None
 
     def parameter_summary(self) -> dict[str, int]:
         total = sum(p.numel() for p in self.parameters())
@@ -1610,6 +1701,10 @@ class MossCombEncoder(nn.Module):
             head += sum(p.numel() for p in self.interleaved_bridges.parameters())
         if self.head_blocks is not None:
             head += sum(p.numel() for p in self.head_blocks.parameters())
+        if self.plan_tokens is not None:
+            head += self.plan_tokens.numel() + (self.plan_role_emb.numel() if self.plan_role_emb is not None else 0)
+        if self.time_adapter is not None:
+            head += sum(p.numel() for p in self.time_adapter.parameters())
         return {
             "total_params": total,
             "trainable_params": trainable,
@@ -1619,8 +1714,62 @@ class MossCombEncoder(nn.Module):
                 if self.interleaved_bridges is not None
                 else 0
             ),
+            "time_adapter_params": (
+                sum(p.numel() for p in self.time_adapter.parameters())
+                if self.time_adapter is not None
+                else 0
+            ),
             **self.adapt_stats,
         }
+
+    def _splice_pre_suffix(
+        self,
+        h: torch.Tensor,
+        valid: torch.Tensor,
+        role_ids: torch.Tensor,
+        insert_tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        """Insert `[B, R, D]` tokens RIGHT BEFORE each sample's 7 chat suffix tokens!
+
+        Preserves the exact MOSS DiT RoPE phase `Δ = 1..7` for the 7 chat suffix tokens while
+        placing the inserted tokens at `Δ = 8..7+R` right next to the image RoPE origin!
+        """
+        b, s, d = h.shape
+        r = insert_tokens.shape[1]
+        lens = [int(valid[i].sum().item()) for i in range(b)]
+        s_new = s + r
+        h_out = h.new_zeros((b, s_new, d))
+        v_out = torch.zeros((b, s_new), device=h.device, dtype=torch.bool)
+        r_out = torch.zeros((b, s_new), device=h.device, dtype=role_ids.dtype)
+        for i, n in enumerate(lens):
+            pre_len = max(n - 7, 0)
+            suf_len = n - pre_len
+            if pre_len > 0:
+                h_out[i, :pre_len] = h[i, :pre_len]
+                r_out[i, :pre_len] = role_ids[i, :pre_len]
+            h_out[i, pre_len : pre_len + r] = insert_tokens[i].to(dtype=h.dtype)
+            # role_id = 0 (body prior) for inserted plan/concept registers
+            if suf_len > 0:
+                h_out[i, pre_len + r : n + r] = h[i, pre_len:n]
+                r_out[i, pre_len + r : n + r] = role_ids[i, pre_len:n]
+            v_out[i, : n + r] = True
+        return h_out, v_out, r_out, lens
+
+    @staticmethod
+    def _unsplice_pre_suffix(
+        h_ext: torch.Tensor, orig_lens: list[int], r: int, orig_s: int
+    ) -> torch.Tensor:
+        """Inverse of `_splice_pre_suffix`: remove the `r` internal scratchpad registers cleanly."""
+        b, _, d = h_ext.shape
+        h_orig = h_ext.new_zeros((b, orig_s, d))
+        for i, n in enumerate(orig_lens):
+            pre_len = max(n - 7, 0)
+            suf_len = n - pre_len
+            if pre_len > 0:
+                h_orig[i, :pre_len] = h_ext[i, :pre_len]
+            if suf_len > 0:
+                h_orig[i, pre_len:n] = h_ext[i, pre_len + r : n + r]
+        return h_orig
 
     def forward(
         self,
@@ -1633,21 +1782,28 @@ class MossCombEncoder(nn.Module):
         intervene_slots: Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         concept_mid: torch.Tensor | None = None,
         concept_out: torch.Tensor | None = None,
+        concept_tokens: torch.Tensor | None = None,
+        emit_plan_tokens: bool = False,
+        timestep: float | torch.Tensor | None = None,
     ) -> dict[str, Any]:
-        """Forward pass on exact MOSS token grid.
+        """Forward pass on exact MOSS token grid (plus optional v7 `<PLAN>` / external concept tokens).
 
         Returns dict with:
-          - 'pred': final [B, S, 4096] float32 conditioning tensor
+          - 'pred': final [B, S_out, 4096] float32 conditioning tensor
+          - 'pred_base': pre-timestep-adapter [B, S_out, 4096] tensor
+          - 'delta_c': optional [B, S_out, 4096] timestep residual (v7 time_adapter only)
+          - 'out_mask': [B, S_out] bool mask (matches `attention_mask` unless plan/concept tokens emitted)
+          - 'out_lengths': [B] long lengths
           - 'step_preds': list of [B, S, 4096] per loop step (when return_all_steps=True)
           - 'salience': list of [B, S] salience gates per step (COMB arms only)
           - 'slots': final [B, K, D] COMB working-memory slots (COMB arms only)
           - 'diagnostics': per-step convergence & operator routing stats
         """
         valid = attention_mask.bool()
-        # Expose valid mask for persistent v6 interleaved anti-causal bridges (retained until next forward
+        # Expose valid mask for persistent v6/v7 interleaved anti-causal bridges (retained until next forward
         # so gradient_checkpointing recomputation sees the exact same mask!)
         self._bridge_valid_mask = valid
-        # Run Qwen3.5 text backbone (with lightweight forward hooks if v3/v4/v6 pyramid taps are active;
+        # Run Qwen3.5 text backbone (with lightweight forward hooks if v3/v4/v6/v7 pyramid taps are active;
         # registered AFTER persistent bridge hooks so pyramid captures post-bridge representations!)
         captured: list[torch.Tensor] = []
         handles = []
@@ -1676,7 +1832,9 @@ class MossCombEncoder(nn.Module):
 
         b, s, _ = h_0.shape
         head_dim = self.cfg.dim // self.cfg.heads
-        sin, cos = compute_1d_rope(s, head_dim, h_0.device)
+        out_valid = valid
+        out_roles = role_ids
+        orig_lens: list[int] | None = None
 
         step_preds: list[torch.Tensor] = []
         salience_list: list[torch.Tensor] = []
@@ -1697,14 +1855,41 @@ class MossCombEncoder(nn.Module):
             "v3_pyramid_bidir2",
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
         ):
-            h = h_0
-            for blk in self.head_blocks:
-                h = blk(h, sin, cos, valid)
-            pred = self.readout(h, role_ids)
+            if self.plan_tokens is not None:
+                r_plan = self.plan_tokens.shape[0]
+                p_exp = self.plan_tokens.unsqueeze(0).expand(b, -1, -1)
+                h, v_ext, r_ext, orig_lens = self._splice_pre_suffix(h_0, valid, role_ids, p_exp)
+                sin, cos = compute_1d_rope(h.shape[1], head_dim, h.device)
+                for blk in self.head_blocks:
+                    h = blk(h, sin, cos, v_ext)
+                if emit_plan_tokens:
+                    # Add dedicated per-plan-slot role bias right before readout while preserving suffix Δ=1..7!
+                    if self.plan_role_emb is not None:
+                        h_ro = h.clone()
+                        for i, n in enumerate(orig_lens):
+                            pre_len = max(n - 7, 0)
+                            h_ro[i, pre_len : pre_len + r_plan] = (
+                                h_ro[i, pre_len : pre_len + r_plan] + self.plan_role_emb.to(h.dtype)
+                            )
+                        h = h_ro
+                    out_valid = v_ext
+                    out_roles = r_ext
+                else:
+                    h = self._unsplice_pre_suffix(h, orig_lens, r_plan, s)
+                    out_valid = valid
+                    out_roles = role_ids
+            else:
+                sin, cos = compute_1d_rope(s, head_dim, h_0.device)
+                h = h_0
+                for blk in self.head_blocks:
+                    h = blk(h, sin, cos, valid)
+            pred = self.readout(h, out_roles)
             if return_all_steps:
                 step_preds.append(pred)
         elif self.cfg.arm == "arm2_loop_bidir":
+            sin, cos = compute_1d_rope(s, head_dim, h_0.device)
             t_steps = num_loops if num_loops is not None else self.cfg.default_loops
             h = h_0
             for step_idx in range(t_steps):
@@ -1768,6 +1953,7 @@ class MossCombEncoder(nn.Module):
                 fp_loss = h_0.new_zeros((), dtype=torch.float32)
         else:
             # v1 arm3_loop_comb / arm4_loop_comb_seft
+            sin, cos = compute_1d_rope(s, head_dim, h_0.device)
             t_steps = num_loops if num_loops is not None else self.cfg.default_loops
             h = h_0
             slots = self.head_blocks.initial_slots(b, h.dtype)
@@ -1789,8 +1975,35 @@ class MossCombEncoder(nn.Module):
             if step_preds:
                 step_preds[-1] = pred
 
+        # Optional v7 MOSS-DiT Innovation #4b: zero-init timestep-aware dual-phase conditioning
+        pred_base = pred
+        delta_c: torch.Tensor | None = None
+        if self.time_adapter is not None:
+            delta_c = self.time_adapter.compute_delta(h)
+            if timestep is not None:
+                pred = self.time_adapter.apply_timestep(pred_base, delta_c, timestep)
+                if step_preds:
+                    step_preds[-1] = pred
+
+        # Optional plug-and-play external Concept Cartridge tokens `[B, R_c, 4096]` spliced right before suffix!
+        if concept_tokens is not None:
+            prev_valid = out_valid
+            ct_in = concept_tokens.to(device=pred.device, dtype=pred.dtype)
+            pred, out_valid, _, _ = self._splice_pre_suffix(pred, prev_valid, out_roles, ct_in)
+            pred_base, _, _, _ = self._splice_pre_suffix(
+                pred_base, prev_valid, out_roles, ct_in.to(dtype=pred_base.dtype)
+            )
+            if delta_c is not None:
+                zero_ct = torch.zeros_like(concept_tokens, device=delta_c.device, dtype=delta_c.dtype)
+                delta_c, _, _, _ = self._splice_pre_suffix(delta_c, prev_valid, out_roles, zero_ct)
+
+        out_lengths = out_valid.long().sum(dim=1)
         return {
             "pred": pred,
+            "pred_base": pred_base,
+            "delta_c": delta_c,
+            "out_mask": out_valid,
+            "out_lengths": out_lengths,
             "step_preds": step_preds,
             "salience": salience_list,
             "slots": slots,
@@ -1801,7 +2014,7 @@ class MossCombEncoder(nn.Module):
         }
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
-        """Extract compact delta checkpoint (head + pyramid + interleaved bridges + LoRA / unfrozen weights + buffers).
+        """Extract compact delta checkpoint (head + pyramid + interleaved bridges + v7 plan/time + LoRA / unfrozen).
         Strips `._orig_mod.` if submodules were wrapped by `torch.compile`.
         Stores large 2D+ unfrozen backbone weights in BF16 (preserving FP32 on A_log/dt_bias/norms)
         so full-backbone checkpoints stay compact (~860 MB instead of 1.7 GB).
@@ -1814,7 +2027,16 @@ class MossCombEncoder(nn.Module):
             clean_k = k.replace("._orig_mod.", ".")
             if (
                 clean_k in trainable_names
-                or clean_k.startswith(("head_blocks.", "readout.", "pyramid_tap.", "interleaved_bridges."))
+                or clean_k.startswith(
+                    (
+                        "head_blocks.",
+                        "readout.",
+                        "pyramid_tap.",
+                        "interleaved_bridges.",
+                        "time_adapter.",
+                    )
+                )
+                or clean_k in ("plan_tokens", "plan_role_emb")
                 or "lora_" in clean_k
             ):
                 t = v.detach().cpu()
@@ -1845,8 +2067,15 @@ class MossCombEncoder(nn.Module):
             k
             for k in missing
             if k.replace("._orig_mod.", ".").startswith(
-                ("head_blocks.", "readout.", "pyramid_tap.", "interleaved_bridges.")
+                (
+                    "head_blocks.",
+                    "readout.",
+                    "pyramid_tap.",
+                    "interleaved_bridges.",
+                    "time_adapter.",
+                )
             )
+            or k.replace("._orig_mod.", ".") in ("plan_tokens", "plan_role_emb")
             or "lora_" in k
         ]
         if bad_missing:

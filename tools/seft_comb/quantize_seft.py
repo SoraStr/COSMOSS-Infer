@@ -64,7 +64,7 @@ def resolve_module_quant_bits(
             f"Unknown mixed_precision={mixed_precision!r}; expected one of {VALID_MIXED_PROFILES}"
         )
     clean = mod_name.replace("._orig_mod.", ".")
-    if keep_readout_fp16 and clean.startswith("readout."):
+    if keep_readout_fp16 and clean.startswith(("readout.", "time_adapter.")):
         return 16
     if mixed_precision == "all_int8":
         return 8

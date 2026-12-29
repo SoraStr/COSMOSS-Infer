@@ -121,14 +121,31 @@ def _configure_cuda_accel(enable_tf32: bool = True) -> None:
             )
 
 
-def _resolve_cache_device(mode: str) -> str:
+def _resolve_cache_device(
+    mode: str,
+    cache_dir: Path | None = None,
+    *,
+    max_gpu_gib: float = 32.0,
+) -> str:
     if mode in ("cpu", "cuda"):
         return mode
-    # Auto: place TeacherFeatureBank (~12-16 GiB) directly on GPU VRAM on >=85 GiB cards
-    # (RTX PRO 6000 Blackwell 96 GB), keeping 80 GB A100 safely on pinned CPU RAM.
+    # Auto: place TeacherFeatureBank directly on GPU VRAM on >=85 GiB cards
+    # (RTX PRO 6000 Blackwell 96 GB) when its size fits comfortably under `max_gpu_gib`,
+    # keeping 80 GB A100 or very large v6.5 caches safely on pinned CPU RAM.
     _, _, _, vram_gb = _gpu_capabilities()
     if vram_gb >= 85.0:
-        return "cuda"
+        if cache_dir is not None:
+            feat_path = cache_dir / "teacher_y.safetensors"
+            if feat_path.is_file():
+                size_gib = feat_path.stat().st_size / (2**30)
+                if size_gib > max_gpu_gib:
+                    print(
+                        f"TEACHER_BANK_AUTO_CPU: {feat_path.name} is {size_gib:.1f} GiB > "
+                        f"{max_gpu_gib:.0f} GiB cap -> keeping on CPU RAM",
+                        flush=True,
+                    )
+                    return "cpu"
+        return "cpu" if max_gpu_gib <= 0 else "cuda"
     return "cpu"
 
 
@@ -248,6 +265,9 @@ def _encode_student_for_rows(
     model.eval()
 
     qat_cfg = cfg_raw.get("qat")
+    canon_cfg = cfg_raw.get("canon_distill") if isinstance(cfg_raw.get("canon_distill"), dict) else {}
+    eff_emit_plan = bool(canon_cfg.get("emit_plan_tokens", False) and model.plan_tokens is not None)
+    eff_time_adp = bool(canon_cfg.get("use_time_adapter", False) and model.time_adapter is not None)
     eff_quant = quantize_mode
     eff_mixed = mixed_precision
     eff_keep_ro = keep_readout_fp16
@@ -269,6 +289,8 @@ def _encode_student_for_rows(
         "quantize": eff_quant,
         "mixed_precision": eff_mixed,
         "is_qat": isinstance(qat_cfg, dict),
+        "emit_plan_tokens": eff_emit_plan,
+        "use_time_adapter": eff_time_adp,
         "ablate_slots": ablate_slots,
     }
 
@@ -369,7 +391,7 @@ def _encode_student_for_rows(
     for idx, ids in enumerate(all_ids):
         by_len[len(ids)].append(idx)
 
-    conds: dict[str, torch.Tensor] = {}
+    conds: dict[str, Any] = {}
     diag_records: list[dict[str, Any]] = []
     for seq_len in sorted(by_len):
         bucket = by_len[seq_len]
@@ -386,10 +408,27 @@ def _encode_student_for_rows(
                     roles,
                     num_loops=extra_meta["num_loops"] if ecfg.is_looped else None,
                     intervene_slots=intervene,
+                    emit_plan_tokens=eff_emit_plan,
                 )
-            preds = out["pred"].to(device="cpu", dtype=torch.bfloat16).contiguous()
-            for j, orig_i in enumerate(sub_idx):
-                conds[rows[orig_i]["id"]] = preds[j].clone()
+            out_lens = out["out_lengths"].tolist()
+            if eff_time_adp and out.get("delta_c") is not None:
+                c_hi = model.time_adapter.apply_timestep(
+                    out["pred_base"], out["delta_c"], 740.0
+                ).to(device="cpu", dtype=torch.bfloat16).contiguous()
+                c_lo = model.time_adapter.apply_timestep(
+                    out["pred_base"], out["delta_c"], 300.0
+                ).to(device="cpu", dtype=torch.bfloat16).contiguous()
+                for j, orig_i in enumerate(sub_idx):
+                    n_j = int(out_lens[j])
+                    conds[rows[orig_i]["id"]] = {
+                        "high": c_hi[j, :n_j].clone(),
+                        "low": c_lo[j, :n_j].clone(),
+                    }
+            else:
+                preds = out["pred"].to(device="cpu", dtype=torch.bfloat16).contiguous()
+                for j, orig_i in enumerate(sub_idx):
+                    n_j = int(out_lens[j])
+                    conds[rows[orig_i]["id"]] = preds[j, :n_j].clone()
             if out["diagnostics"]:
                 diag_records.append(out["diagnostics"][-1])
 
@@ -615,6 +654,10 @@ def cmd_prepare_cache(args) -> None:
         num_hard_dev=getattr(args, "hard_dev", 0),
         num_concept_train=getattr(args, "concept_train", 0),
         num_concept_dev=getattr(args, "concept_dev", 0),
+        num_open_train=getattr(args, "open_train", 0),
+        num_open_dev=getattr(args, "open_dev", 0),
+        num_char_train=getattr(args, "char_train", 0),
+        num_char_dev=getattr(args, "char_dev", 0),
         reuse_cache_dir=reuse_dir,
         extract_batch=args.extract_batch,
     )
@@ -630,17 +673,24 @@ def _load_or_build_readout_with_fisher(
     sample_probes: int,
     use_fisher: bool,
     fisher_samples: int = 32,
+    skip_negative: tuple[int, ...] = (),
+    keep_dit_for_traj: bool = False,
 ) -> MultiDepthDiTReadout:
-    """Build MultiDepthDiTReadout and optionally load/calibrate v6 Innovation-2 DiT CFG-Fisher
-    in a single MOSS DiT load (zero duplicate 24 GB DiT load!).
+    """Build MultiDepthDiTReadout and optionally load/calibrate DiT CFG-Fisher (with optional SLG)
+    and/or keep frozen DiT layers for v7 pure-text self-evolution trajectory in a SINGLE DiT load!
     """
     if not use_fisher:
         return build_multidepth_readout(
-            "cuda", probe_layers=probe_layers, sample_probes_per_step=sample_probes
+            "cuda",
+            probe_layers=probe_layers,
+            sample_probes_per_step=sample_probes,
+            keep_dit_for_traj=keep_dit_for_traj,
         )
 
-    local_f = cache_dir / "dit_probe_fisher.safetensors"
-    drive_f = drive_root / "seft-comb" / "dit_probe_fisher.safetensors"
+    slg_tag = ("_slg" + "_".join(str(i) for i in sorted(skip_negative))) if skip_negative else ""
+    fisher_fname = f"dit_probe_fisher{slg_tag}.safetensors"
+    local_f = cache_dir / fisher_fname
+    drive_f = drive_root / "seft-comb" / fisher_fname
     for cand in (local_f, drive_f):
         if cand.is_file():
             fw = load_file(str(cand), device="cpu")
@@ -651,6 +701,7 @@ def _load_or_build_readout_with_fisher(
                     probe_layers=probe_layers,
                     sample_probes_per_step=sample_probes,
                     fisher_weights=fw,
+                    keep_dit_for_traj=keep_dit_for_traj,
                 )
 
     # Extract/load empty-prompt negative BEFORE loading DiT to keep peak VRAM low
@@ -659,7 +710,10 @@ def _load_or_build_readout_with_fisher(
     dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
     resolved_layers = tuple(range(len(dit.layers))) if probe_layers == (-1,) else probe_layers
     readout = MultiDepthDiTReadout(
-        dit, probe_layers=resolved_layers, sample_probes_per_step=sample_probes
+        dit,
+        probe_layers=resolved_layers,
+        sample_probes_per_step=sample_probes,
+        keep_dit_for_traj=keep_dit_for_traj,
     ).to("cuda")
     _, _, _, vram_gb = _gpu_capabilities()
     f_batch = 4 if vram_gb >= 40.0 else 2
@@ -668,14 +722,16 @@ def _load_or_build_readout_with_fisher(
         readout,
         bank,
         neg_4096=neg_4096,
+        skip_negative=skip_negative,
         device="cuda",
         num_samples=fisher_samples,
         batch_size=f_batch,
         resolution=256,
     )
     readout.set_fisher_weights(fw["layer_w"], fw["k_w"], fw["v_w"])
-    del dit
-    _cleanup_gpu()
+    if not keep_dit_for_traj:
+        del dit
+        _cleanup_gpu()
 
     atomic_write(local_f, lambda p: save_file(fw, str(p)))
     if drive_f.parent.parent.is_dir():
@@ -686,16 +742,15 @@ def _load_or_build_readout_with_fisher(
 
 
 def cmd_train(args) -> None:
-    """Train one or more ablation arms (`arm0_full24` .. `v6_interleaved_bidir4`)."""
+    """Train one or more ablation arms (`arm0_full24` .. `v7_moss_dit_bidir4`)."""
     cache_dir = Path(args.cache_dir)
     if not (cache_dir / "cache_meta.json").is_file():
         cmd_prepare_cache(args)
 
-    cache_dev = _resolve_cache_device(args.cache_device)
-    print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
-    bank = TeacherFeatureBank(cache_dir, device=cache_dev)
-    has_v6 = any(a.startswith("v6_") for a in args.arms)
-    has_v4 = any(a.startswith(("v4_", "v6_")) for a in args.arms)
+    _, _, _, vram_gb = _gpu_capabilities()
+    has_v7 = any(a.startswith("v7_") for a in args.arms)
+    has_v6 = any(a.startswith(("v6_", "v7_")) for a in args.arms)
+    has_v4 = any(a.startswith(("v4_", "v6_", "v7_")) for a in args.arms)
     has_v3 = any(a.startswith("v3_") for a in args.arms)
     if args.dit_probes == 42 or (args.dit_probes == 0 and has_v4):
         probe_layers: tuple[int, ...] = (-1,)
@@ -707,6 +762,28 @@ def cmd_train(args) -> None:
         probe_layers = (0, 14, 28)
         sample_probes = args.sample_probes
     use_dit_fisher = bool(args.dit_fisher or (has_v6 and not args.no_dit_fisher))
+    use_dit_svd_raw = bool(args.dit_svd_raw or (has_v7 and not args.no_dit_svd_raw))
+    use_asym_kv = bool(args.asym_kv or (has_v7 and not args.no_asym_kv))
+    use_dit_text_traj = bool(
+        (args.dit_text_traj or (has_v7 and vram_gb >= 75.0)) and not args.no_dit_text_traj
+    )
+    if has_v7 and not use_dit_text_traj and not args.no_dit_text_traj:
+        print(
+            f"TEXT_TRAJ_AUTO_OFF: VRAM={vram_gb:.1f} GiB < 75 GiB (pass --dit-text-traj to force)",
+            flush=True,
+        )
+    skip_neg = tuple(args.slg_skip) if args.slg_skip is not None else ((22,) if has_v7 else ())
+
+    cache_dev = _resolve_cache_device(
+        args.cache_device, cache_dir, max_gpu_gib=(22.0 if use_dit_text_traj else 32.0)
+    )
+    print(
+        f"TEACHER_BANK_DEVICE: {cache_dev} | v7_opts=(svd_raw={use_dit_svd_raw}, "
+        f"text_traj={use_dit_text_traj}, asym_kv={use_asym_kv}, slg={list(skip_neg)})",
+        flush=True,
+    )
+    bank = TeacherFeatureBank(cache_dir, device=cache_dev)
+
     dit_readout = (
         None
         if args.no_dit_readout
@@ -719,6 +796,8 @@ def cmd_train(args) -> None:
             sample_probes=sample_probes,
             use_fisher=use_dit_fisher,
             fisher_samples=args.fisher_samples,
+            skip_negative=skip_neg,
+            keep_dit_for_traj=use_dit_text_traj,
         )
     )
     resolved_probes = dit_readout.probe_layers if dit_readout is not None else probe_layers
@@ -729,7 +808,7 @@ def cmd_train(args) -> None:
     summaries = {}
     for arm in args.arms:
         arm_tag = f"{args.arm_prefix}{arm}"
-        is_v4_arm = arm.startswith(("v4_", "v6_"))
+        is_v4_arm = arm.startswith(("v4_", "v6_", "v7_"))
         is_v3_arm = arm.startswith("v3_")
         body_raw_end = (
             args.body_raw_end
@@ -761,6 +840,12 @@ def cmd_train(args) -> None:
             dit_probe_layers=resolved_probes,
             sample_probes_per_step=sample_probes,
             dit_fisher=use_dit_fisher,
+            dit_svd_raw=use_dit_svd_raw,
+            dit_text_traj=use_dit_text_traj,
+            w_text_traj=args.w_text_traj,
+            text_traj_every=args.text_traj_every,
+            asym_kv_loss=use_asym_kv,
+            pyramid_taps=tuple(args.pyramid_taps) if args.pyramid_taps else None,
             length_bucketed=not args.no_length_bucket,
             balance_lang=bool(args.balance_lang and not args.no_balance_lang),
             qat_steps=args.qat_steps,
@@ -810,11 +895,11 @@ def cmd_qat(args) -> None:
     ecfg = _load_encoder_config_from_doc(cfg_raw)
     tr_raw = dict(cfg_raw.get("train", {}))
 
-    cache_dev = _resolve_cache_device(args.cache_device)
+    cache_dev = _resolve_cache_device(args.cache_device, cache_dir, max_gpu_gib=32.0)
     print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
     bank = TeacherFeatureBank(cache_dir, device=cache_dev)
 
-    if args.dit_probes == 42 or (args.dit_probes == 0 and ecfg.arm.startswith(("v4_", "v6_"))):
+    if args.dit_probes == 42 or (args.dit_probes == 0 and ecfg.arm.startswith(("v4_", "v6_", "v7_"))):
         probe_layers: tuple[int, ...] = (-1,)
         sample_probes = args.sample_probes if args.sample_probes > 0 else 5
     elif args.dit_probes == 5 or (args.dit_probes == 0 and ecfg.arm.startswith("v3_")):
@@ -842,7 +927,7 @@ def cmd_qat(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_")) else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -969,7 +1054,7 @@ def cmd_distill_vel(args) -> None:
     # Extract/load exact empty-prompt teacher state BEFORE loading DiT + Bank so peak VRAM stays minimal!
     neg_4096 = _load_or_extract_negative_state(cache_dir, Path(args.work_dir), Path(args.drive_root))
 
-    cache_dev = _resolve_cache_device(args.cache_device)
+    cache_dev = _resolve_cache_device(args.cache_device, cache_dir, max_gpu_gib=22.0)
     print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
     bank = TeacherFeatureBank(cache_dir, device=cache_dev)
 
@@ -987,7 +1072,7 @@ def cmd_distill_vel(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_")) else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -1073,7 +1158,11 @@ def cmd_distill_canon(args) -> None:
     # Build/load compact 664-pair canonical teacher cache BEFORE loading DiT!
     canon_cache_dir = Path(args.canon_cache_dir)
     reuse_dirs = [cache_dir]
-    for extra in (Path("/content/seft-comb-cache-v6"), Path("/content/seft-comb-cache-v5")):
+    for extra in (
+        Path("/content/seft-comb-cache-v65"),
+        Path("/content/seft-comb-cache-v6"),
+        Path("/content/seft-comb-cache-v5"),
+    ):
         if extra.is_dir() and extra not in reuse_dirs:
             reuse_dirs.append(extra)
     build_or_load_canonical_pair_cache(
@@ -1085,7 +1174,7 @@ def cmd_distill_canon(args) -> None:
     )
     neg_4096 = _load_or_extract_negative_state(cache_dir, Path(args.work_dir), Path(args.drive_root))
 
-    cache_dev = _resolve_cache_device(args.cache_device)
+    cache_dev = _resolve_cache_device(args.cache_device, cache_dir, max_gpu_gib=22.0)
     print(f"TEACHER_BANK_DEVICE: {cache_dev}", flush=True)
     nat_bank = TeacherFeatureBank(cache_dir, device=cache_dev)
     canon_bank = CanonicalPairBank(canon_cache_dir, device=cache_dev)
@@ -1104,7 +1193,7 @@ def cmd_distill_canon(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_")) else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -1124,6 +1213,10 @@ def cmd_distill_canon(args) -> None:
         balance_lang=False,
     )
 
+    skip_neg = tuple(args.slg_skip) if args.slg_skip is not None else ((22,) if ecfg.is_v7 else ())
+    emit_plan = bool((args.emit_plan_tokens or ecfg.is_v7) and not args.no_emit_plan_tokens)
+    use_time_adp = bool((args.use_time_adapter or ecfg.is_v7) and not args.no_time_adapter)
+
     out_dir = Path(args.work_dir) / "trained_arms"
     out_dir.mkdir(parents=True, exist_ok=True)
     canon_summary = run_canonical_super_distillation(
@@ -1135,6 +1228,9 @@ def cmd_distill_canon(args) -> None:
         tcfg,
         dit_readout=dit_readout,
         neg_4096=neg_4096,
+        skip_negative=skip_neg,
+        emit_plan_tokens=emit_plan,
+        use_time_adapter=use_time_adp,
         device="cuda",
         arm_tag=args.arm,
         canon_steps=args.canon_steps,
@@ -1223,6 +1319,7 @@ def cmd_eval_arms(args) -> None:
         cache_dir = Path(args.cache_dir)
         if not (cache_dir / "cache_meta.json").is_file():
             for alt_cache in (
+                Path("/content/seft-comb-cache-v65"),
                 Path("/content/seft-comb-cache-v6"),
                 Path("/content/seft-comb-cache-v5"),
                 Path("/content/seft-comb-cache-v4"),
@@ -1403,6 +1500,10 @@ def build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--hard-dev", type=int, default=0, help="Targeted v4 hard compositional/JSON dev prompts")
     p2.add_argument("--concept-train", type=int, default=0, help="v6 Innovation-3 Zipf-flattened visual concept encyclopedia train prompts (recommended: 4000)")
     p2.add_argument("--concept-dev", type=int, default=0, help="v6 Innovation-3 visual concept encyclopedia dev prompts (recommended: 240)")
+    p2.add_argument("--open-train", type=int, default=0, help="v6.5 stratified SFW cyberlangke open-domain train prompts (e.g. 16000)")
+    p2.add_argument("--open-dev", type=int, default=0, help="v6.5 stratified SFW cyberlangke open-domain dev prompts (e.g. 400)")
+    p2.add_argument("--char-train", type=int, default=0, help="v6.5 MOSS Character Catalog train prompts (e.g. 12000 across top 5000 chars)")
+    p2.add_argument("--char-dev", type=int, default=0, help="v6.5 MOSS Character Catalog held-out dev prompts (e.g. 400)")
     p2.add_argument("--reuse-cache", default="", help="Optional existing cache dir to reuse already-extracted Qwen-9B states")
     p2.add_argument("--extract-batch", type=int, default=16)
     p2.set_defaults(func=cmd_prepare_cache)
@@ -1434,10 +1535,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="0=auto (42 stratified for v4_*/v6_*, 5 for v3_*, 3 otherwise); 42=all 42 DiT layers sampled per step",
     )
     p3.add_argument("--sample-probes", type=int, default=0, help="Random stratified DiT probes/step (0=auto 5 when --dit-probes 42)")
-    p3.add_argument("--dit-fisher", action="store_true", help="v6 Innovation-2: calibrate & apply offline 42L DiT CFG-Jacobian Fisher weights (auto ON for v6_*)")
-    p3.add_argument("--no-dit-fisher", action="store_true", help="Disable auto DiT Fisher weighting on v6_* arms")
+    p3.add_argument("--dit-fisher", action="store_true", help="v6 Innovation-2: calibrate & apply offline 42L DiT CFG-Jacobian Fisher weights (auto ON for v6_*/v7_*)")
+    p3.add_argument("--no-dit-fisher", action="store_true", help="Disable auto DiT Fisher weighting on v6_*/v7_* arms")
     p3.add_argument("--fisher-samples", type=int, default=32, help="Number of balanced dev prompts for one-time offline DiT Fisher calibration")
-    p3.add_argument("--body-raw-end", type=float, default=-1.0, help="<0=auto (0.25 for v4_*/v6_*, 0.02 for v3_*, 1.0 otherwise)")
+    p3.add_argument("--pyramid-taps", type=int, nargs="+", default=None, help="Optional override for pyramid tap layers (e.g. 3 7 11 15 19 for all-6 Full-Attn taps)")
+    p3.add_argument("--dit-svd-raw", action="store_true", help="v7 Innovation-1: 4096->3072 SVD row-space raw_loss (auto ON for v7_*)")
+    p3.add_argument("--no-dit-svd-raw", action="store_true", help="Disable auto SVD row-space raw_loss on v7_* arms")
+    p3.add_argument("--dit-text-traj", action="store_true", help="v7 Innovation-3: 42L pure-text self-evolution trajectory supervision (auto ON for v7_* on >=75G)")
+    p3.add_argument("--no-dit-text-traj", action="store_true", help="Disable auto 42L pure-text trajectory supervision on v7_* arms")
+    p3.add_argument("--w-text-traj", type=float, default=0.60, help="Weight for v7 42L pure-text trajectory loss")
+    p3.add_argument("--text-traj-every", type=int, default=2, help="Apply v7 42L pure-text trajectory supervision every N steps")
+    p3.add_argument("--asym-kv", action="store_true", help="v7 Innovation-5: direction-focused K + norm+direction V loss (auto ON for v7_*)")
+    p3.add_argument("--no-asym-kv", action="store_true", help="Disable auto asymmetric K/V loss on v7_* arms")
+    p3.add_argument("--slg-skip", type=int, nargs="*", default=None, help="v7 Innovation-4a: MOSS SLG negative-branch skip layers (default [22] for v7_*, [] otherwise)")
+    p3.add_argument("--body-raw-end", type=float, default=-1.0, help="<0=auto (0.25 for v4_*/v6_*/v7_*, 0.02 for v3_*, 1.0 otherwise)")
     p3.add_argument("--grad-checkpoint", action="store_true", help="Enable backbone gradient checkpointing")
     p3.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
     p3.add_argument(
@@ -1467,6 +1578,10 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--hard-dev", type=int, default=0)
     p3.add_argument("--concept-train", type=int, default=0)
     p3.add_argument("--concept-dev", type=int, default=0)
+    p3.add_argument("--open-train", type=int, default=0)
+    p3.add_argument("--open-dev", type=int, default=0)
+    p3.add_argument("--char-train", type=int, default=0)
+    p3.add_argument("--char-dev", type=int, default=0)
     p3.add_argument("--reuse-cache", default="")
     p3.add_argument("--extract-batch", type=int, default=16)
     p3.set_defaults(func=cmd_train)
@@ -1550,6 +1665,11 @@ def build_parser() -> argparse.ArgumentParser:
     p3c.add_argument("--canon-grad-clip", type=float, default=0.5)
     p3c.add_argument("--canon-eval-every", type=int, default=100)
     p3c.add_argument("--canon-tag-suffix", default="_canon")
+    p3c.add_argument("--slg-skip", type=int, nargs="*", default=None, help="v7 Innovation-4a: SLG skip layers on negative branch (auto [22] for v7_*)")
+    p3c.add_argument("--emit-plan-tokens", action="store_true", help="v7 Innovation-2: emit pre-suffix <PLAN_1..4> registers directly to MOSS DiT (auto ON for v7_*)")
+    p3c.add_argument("--no-emit-plan-tokens", action="store_true", help="Disable auto <PLAN_1..4> emission on v7_*")
+    p3c.add_argument("--use-time-adapter", action="store_true", help="v7 Innovation-4b: train zero-init dual-phase TimestepConditionAdapter (auto ON for v7_*)")
+    p3c.add_argument("--no-time-adapter", action="store_true", help="Disable auto TimestepConditionAdapter on v7_*")
     p3c.add_argument("--head-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
     p3c.add_argument("--backbone-lr", type=float, default=0.0, help="0 -> inherit from arm config.json")
     p3c.add_argument("--body-raw-end", type=float, default=-1.0)

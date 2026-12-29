@@ -52,6 +52,7 @@ VALID_ARMS = (
     "v3_pyramid_comb",
     "v4_pyramid_bidir4",
     "v6_interleaved_bidir4",
+    "v7_moss_dit_bidir4",
 )
 
 
@@ -459,6 +460,45 @@ class ZeroInitAntiCausalBridge(nn.Module):
         if valid_mask is not None:
             delta = delta * valid_mask.astype(mx.bool_)[..., None].astype(delta.dtype)
         return x + delta
+
+
+class TimestepConditionAdapter(nn.Module):
+    """Exact MLX mirror of `comb_encoder.TimestepConditionAdapter` (v7 MOSS-DiT Innovation #4b)."""
+
+    def __init__(self, dim: int, out_dim: int = 4096, bottleneck: int = 256, freq_dim: int = 64):
+        super().__init__()
+        self.dim = dim
+        self.out_dim = out_dim
+        self.freq_dim = freq_dim
+        self.norm = HeadRMSNorm(dim)
+        self.down = nn.Linear(dim, bottleneck, bias=False)
+        self.up = nn.Linear(bottleneck, out_dim, bias=False)
+        self.up.weight = mx.zeros((out_dim, bottleneck), dtype=mx.float32)
+        self.t_fc1 = nn.Linear(freq_dim, 128, bias=True)
+        self.t_fc2 = nn.Linear(128, out_dim, bias=True)
+        self.t_fc2.bias = mx.full((out_dim,), 0.5493, dtype=mx.float32)
+
+    def compute_delta(self, h: mx.array) -> mx.array:
+        return self.up(_silu_like_torch(self.down(self.norm(h)))).astype(mx.float32)
+
+    def compute_gamma(self, t_val: float | mx.array) -> mx.array:
+        t_arr = mx.array([float(t_val)], dtype=mx.float32) if not isinstance(t_val, mx.array) else t_val.astype(mx.float32).reshape(-1)
+        half = self.freq_dim // 2
+        freq = 10000.0 ** (-mx.arange(half, dtype=mx.float32) / float(half))
+        phase = t_arr[:, None] * freq[None, :]
+        emb = mx.concatenate([mx.cos(phase), mx.sin(phase)], axis=-1).astype(self.t_fc1.weight.dtype)
+        g = mx.tanh(self.t_fc2(_silu_like_torch(self.t_fc1(emb))).astype(mx.float32))
+        return g[0] if g.shape[0] == 1 else g
+
+    def apply_timestep(
+        self, pred_base: mx.array, delta_c: mx.array, t_val: float | mx.array
+    ) -> mx.array:
+        g = self.compute_gamma(t_val)
+        if g.ndim == 1:
+            g = g[None, None, :]
+        elif g.ndim == 2:
+            g = g[:, None, :]
+        return pred_base.astype(mx.float32) + g * delta_c.astype(mx.float32)
 
 
 class LoopedBidirBlock(nn.Module):
@@ -1084,10 +1124,17 @@ class SeftCombMLXModel(nn.Module):
 
         self.backbone = Qwen3_5ReferenceBackbone(self.text_config)
 
-        # Resolve upper Full-Attention pyramid tap indices for v3/v4/v6 arms
+        # Resolve upper Full-Attention pyramid tap indices for v3/v4/v6/v7 arms
         n_layers = len(self.backbone.layers)
-        if arm in ("v3_pyramid_bidir2", "v3_pyramid_comb", "v4_pyramid_bidir4", "v6_interleaved_bidir4"):
-            raw_taps = tuple(int(i) for i in self.encoder_cfg.get("pyramid_taps", (11, 15, 19)))
+        if arm in (
+            "v3_pyramid_bidir2",
+            "v3_pyramid_comb",
+            "v4_pyramid_bidir4",
+            "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
+        ):
+            default_taps = (3, 7, 11, 15, 19) if arm == "v7_moss_dit_bidir4" else (11, 15, 19)
+            raw_taps = tuple(int(i) for i in self.encoder_cfg.get("pyramid_taps", default_taps))
             valid_taps = tuple(i for i in raw_taps if 0 <= i < n_layers - 1)
             if not valid_taps and n_layers >= 2:
                 valid_taps = (0,)
@@ -1099,8 +1146,8 @@ class SeftCombMLXModel(nn.Module):
             self.pyramid_tap_indices = ()
             self.pyramid_tap = None
 
-        # v6 Innovation 1: Interleaved Anti-Causal Bridges
-        if arm == "v6_interleaved_bidir4":
+        # v6/v7 Innovation 1: Interleaved Anti-Causal Bridges
+        if arm in ("v6_interleaved_bidir4", "v7_moss_dit_bidir4"):
             raw_br = tuple(int(i) for i in self.encoder_cfg.get("interleaved_layers", (3, 7, 11, 15, 19)))
             valid_br = tuple(i for i in raw_br if 0 <= i < n_layers - 1)
             if not valid_br and n_layers >= 2:
@@ -1122,8 +1169,16 @@ class SeftCombMLXModel(nn.Module):
                 BidirTransformerBlock(self.dim, self.heads, int(self.encoder_cfg["mlp_dim"]))
                 for _ in range(int(self.encoder_cfg.get("bidir_depth", 4)))
             ]
-        elif arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2", "v4_pyramid_bidir4", "v6_interleaved_bidir4"):
-            default_depth = 4 if arm in ("v4_pyramid_bidir4", "v6_interleaved_bidir4") else 2
+        elif arm in (
+            "v2_keep24_bidir2",
+            "v3_pyramid_bidir2",
+            "v4_pyramid_bidir4",
+            "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
+        ):
+            default_depth = (
+                4 if arm in ("v4_pyramid_bidir4", "v6_interleaved_bidir4", "v7_moss_dit_bidir4") else 2
+            )
             self.head_blocks = [
                 ZeroInitResidualBidirBlock(self.dim, self.heads, int(self.encoder_cfg["mlp_dim"]))
                 for _ in range(int(self.encoder_cfg.get("bidir_depth", default_depth)))
@@ -1139,10 +1194,26 @@ class SeftCombMLXModel(nn.Module):
         else:
             raise ValueError(arm)
 
+        # v7 MOSS-DiT Innovation #2: Pre-suffix spatial-plan registers (RoPE Δ=8..7+R)
+        n_plan = int(self.encoder_cfg.get("num_plan_tokens", 4 if arm == "v7_moss_dit_bidir4" else 0))
+        if n_plan > 0:
+            self.plan_tokens: mx.array | None = mx.zeros((n_plan, self.dim), dtype=mx.float32)
+            self.plan_role_emb: mx.array | None = mx.zeros((n_plan, self.dim), dtype=mx.float32)
+        else:
+            self.plan_tokens = None
+            self.plan_role_emb = None
+
+        out_dim = int(self.encoder_cfg.get("out_dim", 4096))
         self.readout = ProjectionReadout(
             self.dim,
             int(self.encoder_cfg["readout_hidden"]),
-            int(self.encoder_cfg.get("out_dim", 4096)),
+            out_dim,
+        )
+
+        # v7 MOSS-DiT Innovation #4b: TimestepConditionAdapter
+        use_ta = bool(self.encoder_cfg.get("use_time_adapter", arm == "v7_moss_dit_bidir4"))
+        self.time_adapter: TimestepConditionAdapter | None = (
+            TimestepConditionAdapter(self.dim, out_dim) if use_ta else None
         )
 
     @property
@@ -1155,6 +1226,61 @@ class SeftCombMLXModel(nn.Module):
             "v3_pyramid_comb",
         )
 
+    @staticmethod
+    def _splice_pre_suffix(
+        h: mx.array,
+        valid: mx.array,
+        role_ids: mx.array,
+        insert_tokens: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array, list[int]]:
+        """Insert `[B, R, D]` right before each row's 7 chat suffix tokens (exact MOSS RoPE Δ=8..7+R)."""
+        b, s, d = h.shape
+        r = insert_tokens.shape[1]
+        lens = [int(valid[i].astype(mx.int32).sum().item()) for i in range(b)]
+        s_new = s + r
+        h_rows: list[mx.array] = []
+        v_np = np.zeros((b, s_new), dtype=np.bool_)
+        r_np = np.zeros((b, s_new), dtype=np.int32)
+        roles_host = np.array(role_ids, copy=False)
+        ins = insert_tokens.astype(h.dtype)
+        for i, n in enumerate(lens):
+            pre_len = max(n - 7, 0)
+            suf_len = n - pre_len
+            parts: list[mx.array] = []
+            if pre_len > 0:
+                parts.append(h[i, :pre_len])
+                r_np[i, :pre_len] = roles_host[i, :pre_len]
+            parts.append(ins[i])
+            if suf_len > 0:
+                parts.append(h[i, pre_len:n])
+                r_np[i, pre_len + r : n + r] = roles_host[i, pre_len:n]
+            pad_len = s_new - (n + r)
+            if pad_len > 0:
+                parts.append(mx.zeros((pad_len, d), dtype=h.dtype))
+            h_rows.append(mx.concatenate(parts, axis=0))
+            v_np[i, : n + r] = True
+        return mx.stack(h_rows, axis=0), mx.array(v_np), mx.array(r_np, dtype=mx.int32), lens
+
+    @staticmethod
+    def _unsplice_pre_suffix(
+        h_ext: mx.array, orig_lens: list[int], r: int, orig_s: int
+    ) -> mx.array:
+        b, _, d = h_ext.shape
+        rows: list[mx.array] = []
+        for i, n in enumerate(orig_lens):
+            pre_len = max(n - 7, 0)
+            suf_len = n - pre_len
+            parts: list[mx.array] = []
+            if pre_len > 0:
+                parts.append(h_ext[i, :pre_len])
+            if suf_len > 0:
+                parts.append(h_ext[i, pre_len + r : n + r])
+            pad_len = orig_s - n
+            if pad_len > 0:
+                parts.append(mx.zeros((pad_len, d), dtype=h_ext.dtype))
+            rows.append(mx.concatenate(parts, axis=0))
+        return mx.stack(rows, axis=0)
+
     def __call__(
         self,
         input_ids: mx.array,
@@ -1164,6 +1290,9 @@ class SeftCombMLXModel(nn.Module):
         num_loops: int | None = None,
         intervene_slots: Callable[[int, mx.array, mx.array], mx.array] | None = None,
         collect_diag: bool = False,
+        emit_plan_tokens: bool = False,
+        concept_tokens: mx.array | None = None,
+        timestep: float | None = None,
         output_dtype: mx.Dtype = mx.bfloat16,
     ) -> tuple[mx.array, list[dict[str, Any]]]:
         valid = attention_mask.astype(mx.bool_)
@@ -1187,6 +1316,8 @@ class SeftCombMLXModel(nn.Module):
 
         b, s, _ = h_0.shape
         head_dim = self.dim // self.heads
+        out_valid = valid
+        out_roles = role_ids
         diagnostics: list[dict[str, Any]] = []
 
         if self.arm in ("arm0_full24", "v2_keep24_base"):
@@ -1197,11 +1328,42 @@ class SeftCombMLXModel(nn.Module):
             "v3_pyramid_bidir2",
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
         ):
-            sin, cos = compute_1d_rope(s, head_dim)
-            h = h_0
-            for blk in self.head_blocks:
-                h = blk(h, sin, cos, valid_opt)
+            if self.plan_tokens is not None:
+                r_plan = self.plan_tokens.shape[0]
+                p_exp = mx.broadcast_to(self.plan_tokens[None, :, :], (b, r_plan, self.dim))
+                h, v_ext, r_ext, orig_lens = self._splice_pre_suffix(h_0, valid, role_ids, p_exp)
+                v_ext_opt = None if bool(mx.all(v_ext).item()) else v_ext
+                sin, cos = compute_1d_rope(h.shape[1], head_dim)
+                for blk in self.head_blocks:
+                    h = blk(h, sin, cos, v_ext_opt)
+                if emit_plan_tokens:
+                    if self.plan_role_emb is not None:
+                        pre_rows: list[mx.array] = []
+                        p_role = self.plan_role_emb.astype(h.dtype)
+                        s_ext = h.shape[1]
+                        for i, n in enumerate(orig_lens):
+                            pre_len = max(n - 7, 0)
+                            parts: list[mx.array] = []
+                            if pre_len > 0:
+                                parts.append(h[i, :pre_len])
+                            parts.append(h[i, pre_len : pre_len + r_plan] + p_role)
+                            if pre_len + r_plan < s_ext:
+                                parts.append(h[i, pre_len + r_plan :])
+                            pre_rows.append(mx.concatenate(parts, axis=0))
+                        h = mx.stack(pre_rows, axis=0)
+                    out_valid = v_ext
+                    out_roles = r_ext
+                else:
+                    h = self._unsplice_pre_suffix(h, orig_lens, r_plan, s)
+                    out_valid = valid
+                    out_roles = role_ids
+            else:
+                sin, cos = compute_1d_rope(s, head_dim)
+                h = h_0
+                for blk in self.head_blocks:
+                    h = blk(h, sin, cos, valid_opt)
         elif self.arm == "arm2_loop_bidir":
             sin, cos = compute_1d_rope(s, head_dim)
             t_steps = num_loops if num_loops is not None else self.default_loops
@@ -1244,7 +1406,14 @@ class SeftCombMLXModel(nn.Module):
                 if collect_diag:
                     diagnostics.append(diag)
 
-        pred = self.readout(h, role_ids)
+        pred = self.readout(h, out_roles)
+        if self.time_adapter is not None and timestep is not None:
+            delta_c = self.time_adapter.compute_delta(h)
+            pred = self.time_adapter.apply_timestep(pred, delta_c, timestep)
+        if concept_tokens is not None:
+            pred, out_valid, _, _ = self._splice_pre_suffix(
+                pred, out_valid, out_roles, concept_tokens.astype(pred.dtype)
+            )
         if output_dtype != mx.float32:
             pred = pred.astype(output_dtype)
         return pred, diagnostics
@@ -1309,6 +1478,13 @@ class SeftCombMLXEncoder:
         self.model.load_weights(list(weights.items()), strict=True)
         self.model.eval()
         mx.eval(self.model.parameters())
+        canon_doc = self.manifest.get("canon_distill") or {}
+        self.default_emit_plan: bool = bool(
+            canon_doc.get("emit_plan_tokens", False) and self.model.plan_tokens is not None
+        )
+        self.default_use_time_adapter: bool = bool(
+            canon_doc.get("use_time_adapter", False) and self.model.time_adapter is not None
+        )
 
         self.empty_negative: mx.array | None = None
         empty_path = self.root / "empty_negative.safetensors"
@@ -1369,6 +1545,9 @@ class SeftCombMLXEncoder:
         num_loops: int | None = None,
         use_cached_empty: bool = True,
         collect_diag: bool = False,
+        emit_plan_tokens: bool | None = None,
+        concept_tokens: mx.array | None = None,
+        timestep: float | None = None,
     ) -> mx.array | tuple[mx.array, list[dict[str, Any]]]:
         if not prompt.strip() and use_cached_empty and self.empty_negative is not None and not collect_diag:
             return self.empty_negative[None, :, :]
@@ -1376,12 +1555,16 @@ class SeftCombMLXEncoder:
         x = mx.array(ids, dtype=mx.int32)[None, :]
         mask = mx.ones((1, len(ids)), dtype=mx.bool_)
         roles = mx.array(build_role_ids_np([len(ids)], len(ids)), dtype=mx.int32)
+        eff_emit = self.default_emit_plan if emit_plan_tokens is None else emit_plan_tokens
         pred, diag = self.model(
             x,
             mask,
             roles,
             num_loops=num_loops,
             collect_diag=collect_diag,
+            emit_plan_tokens=eff_emit,
+            concept_tokens=concept_tokens,
+            timestep=timestep,
             output_dtype=mx.bfloat16,
         )
         mx.eval(pred)

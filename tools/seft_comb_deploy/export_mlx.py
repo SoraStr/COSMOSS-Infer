@@ -633,6 +633,8 @@ def export_bundle(
         "head_dtype": head_dtype,
         "files": files_sha,
     }
+    if isinstance(cfg_doc, dict) and isinstance(cfg_doc.get("canon_distill"), dict):
+        manifest["canon_distill"] = cfg_doc["canon_distill"]
     manifest_tmp = out_dir / ".manifest.json.tmp"
     manifest_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(manifest_tmp, out_dir / "manifest.json")

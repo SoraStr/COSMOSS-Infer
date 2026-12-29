@@ -2251,5 +2251,367 @@ class TestV6Innovations(unittest.TestCase):
         self.assertEqual((a_ev.quant_methods, a_ev.hadamard_block), (["hadamard_rtn"], 256))
 
 
+class TestV7AndV65(unittest.TestCase):
+    def test_v7_architecture_plan_tokens_concept_splice_and_time_adapter(self):
+        import copy
+        from seft_comb.quantize_seft import resolve_module_quant_bits
+
+        # 1. Real-scale 2B param audit for v7_moss_dit_bidir4
+        dummy_2b = ToyBackbone(vocab_size=32, dim=2048, num_layers=24)
+        m2b = MossCombEncoder(
+            default_config_for_arm("v7_moss_dit_bidir4", backbone="qwen35_2b"), dummy_2b
+        )
+        self.assertEqual(m2b.pyramid_tap_indices, (3, 7, 11, 15, 19))
+        self.assertEqual(m2b.pyramid_tap.num_taps, 6)
+        self.assertEqual(m2b.interleaved_layer_indices, (3, 7, 11, 15, 19))
+        self.assertEqual(tuple(m2b.plan_tokens.shape), (4, 2048))
+        ps = m2b.parameter_summary()
+        self.assertLess(ps["time_adapter_params"] / 1e6, 2.2)
+        self.assertGreater(ps["time_adapter_params"] / 1e6, 1.8)
+
+        # Quantization bit routing protects time_adapter.* in FP16 across all mixed profiles!
+        for prof in ("none", "attn_head_int8", "gdn_attn_head_emb_int8", "all_int8"):
+            self.assertEqual(resolve_module_quant_bits("time_adapter.down", mixed_precision=prof), 16)
+            self.assertEqual(resolve_module_quant_bits("time_adapter.up", mixed_precision=prof), 16)
+            self.assertEqual(resolve_module_quant_bits("time_adapter.t_fc2", mixed_precision=prof), 16)
+
+        # 2. Plan token splice/unsplice + external concept_tokens + zero-init TimestepConditionAdapter
+        torch.manual_seed(701)
+        bb1 = ToyBackbone(64, 64, 4)
+        bb2 = copy.deepcopy(bb1)
+        cfg = default_config_for_arm(
+            "v7_moss_dit_bidir4",
+            dim=64,
+            out_dim=48,
+            heads=4,
+            mlp_dim=128,
+            readout_hidden=64,
+            pyramid_taps=(0, 1, 2),
+            interleaved_layers=(0, 1, 2),
+            num_plan_tokens=4,
+            use_time_adapter=True,
+            lora_rank=4,
+        )
+        m = MossCombEncoder(cfg, bb1).train()
+        lens = torch.tensor([12, 16])
+        mask = torch.zeros(2, 16, dtype=torch.bool)
+        mask[0, :12] = True
+        mask[1, :16] = True
+        ids = torch.randint(1, 64, (2, 16))
+        roles = build_role_ids(lens, 16)
+
+        # Stage 1 mode (emit_plan_tokens=False): exact S output + exact step-0 zero-init time_adapter!
+        out_s1 = m(ids, mask, roles, emit_plan_tokens=False, timestep=740.0)
+        self.assertEqual(tuple(out_s1["pred"].shape), (2, 16, 48))
+        self.assertEqual(out_s1["out_lengths"].tolist(), [12, 16])
+        self.assertEqual(float((out_s1["pred"] - out_s1["pred_base"]).detach().abs().max()), 0.0)
+
+        # Immediate step-1 gradient to time_adapter.up.weight (NO Theorem-6B double-zero saddle!)
+        out_s1["pred"].square().mean().backward()
+        self.assertIsNotNone(m.time_adapter.up.weight.grad)
+        self.assertGreater(float(m.time_adapter.up.weight.grad.norm()), 1e-6)
+        m.zero_grad()
+
+        # Stage 2 / Eval mode (emit_plan_tokens=True): exact S+4 output + concept_tokens S+4+2!
+        with torch.no_grad():
+            nn.init.normal_(m.time_adapter.up.weight, std=0.05)
+            nn.init.normal_(m.time_adapter.t_fc2.weight, std=0.1)
+        m.eval()
+        with torch.no_grad():
+            out_hi = m(ids, mask, roles, emit_plan_tokens=True, timestep=740.0)
+            out_lo = m(ids, mask, roles, emit_plan_tokens=True, timestep=300.0)
+            self.assertEqual(tuple(out_hi["pred"].shape), (2, 20, 48))
+            self.assertEqual(out_hi["out_lengths"].tolist(), [16, 20])
+            # Dual-phase conditioning must diverge between t=740 and t=300!
+            self.assertGreater(float((out_hi["pred"] - out_lo["pred"]).abs().max()), 1e-4)
+
+            # External Concept Cartridge tokens spliced cleanly right before 7 chat suffix tokens!
+            c_toks = torch.full((2, 2, 48), 7.5)
+            out_ct = m(ids, mask, roles, emit_plan_tokens=False, concept_tokens=c_toks)
+            self.assertEqual(tuple(out_ct["pred"].shape), (2, 18, 48))
+            self.assertEqual(out_ct["out_lengths"].tolist(), [14, 18])
+            # Row 0 (len=12 -> pre=5, suf=7): concept tokens live at [5:7], suffix shifted to [7:14]!
+            self.assertLess(float((out_ct["pred"][0, 5:7] - 7.5).abs().max()), 1e-5)
+            self.assertLess(
+                float((out_ct["pred"][0, 7:14] - out_s1["pred_base"][0, 5:12]).abs().max()), 1e-4
+            )
+
+        # Checkpoint save/reload parity!
+        sd = m.trainable_state_dict()
+        self.assertIn("plan_tokens", sd)
+        self.assertIn("plan_role_emb", sd)
+        self.assertIn("time_adapter.up.weight", sd)
+        m_reload = MossCombEncoder(cfg, bb2).eval()
+        m_reload.load_trainable_state_dict(sd)
+        with torch.no_grad():
+            p_a = m(ids, mask, roles, emit_plan_tokens=True, timestep=740.0)["pred"]
+            p_b = m_reload(ids, mask, roles, emit_plan_tokens=True, timestep=740.0)["pred"]
+            self.assertLess(float((p_a - p_b).abs().max()), 1e-5)
+
+    def test_v7_svd_row_space_null_projection_text_traj_and_asym_kv(self):
+        from seft_comb.train_comb import svd_row_space_loss, weighted_feature_loss
+
+        torch.manual_seed(702)
+        # text_dim=64 > dim=32 -> exact 32-dim mathematical null space ker(W_proj)!
+        mini_dit = _MiniMOSSDiT(dim=32, ffn_dim=64, heads=4, layers=4, text_dim=64, freq_dim=16).eval()
+        dit_ro = MultiDepthDiTReadout(
+            mini_dit, probe_layers=(0, 1, 2, 3), sample_probes_per_step=2, keep_dit_for_traj=True, traj_layers=(1, 3)
+        )
+        self.assertEqual(tuple(dit_ro.svd_proj.shape), (32, 64))
+
+        # Construct a pure null-space vector v_null in ker(W_proj): W_proj @ v_null == 0!
+        w_proj = mini_dit.text_embedder.proj.weight.detach().float()  # [32, 64]
+        _, _, vh_full = torch.linalg.svd(w_proj, full_matrices=True)
+        v_null = vh_full[32] * 10.0  # pure null space!
+        v_row = vh_full[0] * 1.0     # pure row space!
+        self.assertLess(float((w_proj @ v_null).norm()), 1e-5)
+
+        y = torch.randn(2, 12, 64)
+        w = torch.ones(2, 12)
+        loss_raw_null = float(weighted_feature_loss(y + v_null, y, w))
+        loss_svd_null = float(svd_row_space_loss(y + v_null, y, w, dit_ro.svd_proj))
+        loss_svd_row = float(svd_row_space_loss(y + v_row, y, w, dit_ro.svd_proj))
+        self.assertGreater(loss_raw_null, 1.0)
+        self.assertLess(loss_svd_null, 1e-7)
+        self.assertGreater(loss_svd_row, 0.05)
+
+        # Full compute_step_loss with dit_svd_raw + dit_text_traj + asym_kv_loss!
+        cfg = default_config_for_arm(
+            "v7_moss_dit_bidir4",
+            dim=32,
+            out_dim=64,
+            heads=4,
+            mlp_dim=64,
+            readout_hidden=32,
+            pyramid_taps=(0, 1, 2),
+            interleaved_layers=(0, 1, 2),
+            lora_rank=4,
+        )
+        model = MossCombEncoder(cfg, ToyBackbone(64, 32, 4)).train()
+        lens = torch.tensor([12, 16])
+        mask = torch.zeros(2, 16, dtype=torch.bool)
+        mask[0, :12] = True
+        mask[1, :16] = True
+        batch = {
+            "input_ids": torch.randint(1, 64, (2, 16)),
+            "attention_mask": mask,
+            "role_ids": build_role_ids(lens, 16),
+            "lengths": lens,
+            "y": torch.randn(2, 16, 64) * mask.unsqueeze(-1).float(),
+        }
+        tcfg = TrainConfig(
+            arm="v7_moss_dit_bidir4",
+            dit_svd_raw=True,
+            dit_text_traj=True,
+            w_text_traj=0.60,
+            text_traj_every=1,
+            asym_kv_loss=True,
+        )
+        loss, met = compute_step_loss(model, batch, dit_readout=dit_ro, cfg=tcfg, step_idx=1)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertGreater(met["text_traj"], 0.0)
+        self.assertGreater(met["kv_multi"], 0.0)
+        # Frozen DiT receives zero grads; student bridges + readout receive live grads!
+        self.assertTrue(all(p.grad is None for p in mini_dit.parameters()))
+        self.assertGreater(float(model.interleaved_bridges["1"].o_proj.weight.grad.norm()), 1e-6)
+        self.assertGreater(float(model.readout.out.weight.grad.norm()), 1e-6)
+
+    def test_v7_slg_alignment_canonical_plan_time_and_dual_phase_render(self):
+        from seft_comb.batched_render import sample_batch
+        from seft_comb.train_comb import CanonicalVelocitySuperDistiller, calibrate_dit_probe_fisher
+
+        torch.manual_seed(703)
+        mini_dit = _MiniMOSSDiT(dim=64, ffn_dim=128, heads=4, layers=4, text_dim=48, freq_dim=16, latent_c=16).eval()
+        dit_ro = MultiDepthDiTReadout(mini_dit, probe_layers=(0, 1, 2, 3))
+        neg = torch.randn(10, 48)
+
+        # 1. SLG-aligned Fisher calibration (`skip_negative=(2,)`)
+        class _MiniBank:
+            def __init__(self):
+                self.lengths = [12, 14, 12, 15]
+                self.dev_zh_indices = [0, 1]
+                self.dev_en_indices = [2, 3]
+                self.dev_indices = [0, 1, 2, 3]
+                self.train_indices = [0, 1, 2, 3]
+
+            def collate(self, idxs, dev):
+                ls = [self.lengths[i] for i in idxs]
+                smax = max(ls)
+                m = torch.zeros(len(idxs), smax, dtype=torch.bool, device=dev)
+                for r, n in enumerate(ls):
+                    m[r, :n] = True
+                return {
+                    "attention_mask": m,
+                    "lengths": torch.tensor(ls, dtype=torch.long, device=dev),
+                    "y": torch.randn(len(idxs), smax, 48, device=dev) * m.unsqueeze(-1).float(),
+                }
+
+        fw_slg = calibrate_dit_probe_fisher(
+            mini_dit, dit_ro, _MiniBank(), neg_4096=neg, skip_negative=(2,),
+            device="cpu", num_samples=4, batch_size=2, resolution=64, timesteps=(740.0,),
+        )
+        self.assertTrue(torch.isfinite(fw_slg["layer_w"]).all().item())
+        self.assertAlmostEqual(float(fw_slg["layer_w"].mean()), 1.0, places=4)
+
+        # 2. CanonicalVelocitySuperDistiller with SLG + emitted <PLAN_1..4> + TimestepConditionAdapter!
+        distiller = CanonicalVelocitySuperDistiller(
+            mini_dit, dit_ro, neg_4096=neg, skip_negative=(2,), resolution=64, checkpoint_layers=True
+        )
+        self.assertEqual(distiller.skip_negative, frozenset({2}))
+        cfg = default_config_for_arm(
+            "v7_moss_dit_bidir4", dim=64, out_dim=48, heads=4, mlp_dim=128,
+            readout_hidden=64, pyramid_taps=(0, 1, 2), interleaved_layers=(0, 1, 2),
+            num_plan_tokens=4, use_time_adapter=True, lora_rank=4,
+        )
+        model = MossCombEncoder(cfg, ToyBackbone(64, 64, 4)).train()
+        h_lens = torch.tensor([14, 12])
+        c_lens = torch.tensor([13, 11])
+        h_mask = torch.zeros(2, 14, dtype=torch.bool)
+        h_mask[0, :14] = True
+        h_mask[1, :12] = True
+        c_mask = torch.zeros(2, 13, dtype=torch.bool)
+        c_mask[0, :13] = True
+        c_mask[1, :11] = True
+
+        out_h = model(
+            torch.randint(1, 64, (2, 14)), h_mask, build_role_ids(h_lens, 14),
+            emit_plan_tokens=True, timestep=740.0,
+        )
+        self.assertEqual(out_h["out_lengths"].tolist(), [18, 16])
+        vl, sl, _ = distiller.compute_canonical_loss(
+            out_h["pred"], out_h["out_mask"], out_h["out_lengths"],
+            torch.randn(2, 13, 48) * c_mask.unsqueeze(-1).float(), c_mask, c_lens, t_val=740.0,
+        )
+        (vl + 0.5 * sl).backward()
+        self.assertGreater(float(model.plan_tokens.grad.norm()), 1e-6)
+        self.assertGreater(float(model.plan_role_emb.grad.norm()), 1e-6)
+        self.assertGreater(float(model.time_adapter.up.weight.grad.norm()), 1e-6)
+
+        # 3. Dual-phase `batched_render.sample_batch` exactness & blending!
+        class _MiniSched:
+            def __init__(self, shift=5.0):
+                self.shift = shift
+                self.timesteps = []
+
+            def set_timesteps(self, steps, device=None):
+                self.timesteps = torch.linspace(900.0, 200.0, steps, device=device)
+
+            def step(self, v, t, x, return_dict=False):
+                return (x - 0.1 * v,)
+
+        z_hi = torch.randn(14, 64)
+        z_lo = torch.randn(14, 64)
+        z_neg = torch.randn(10, 64)
+        noise = torch.randn(2, 16, 4, 4)
+        settings = {"steps": 4, "cfg": 3.0, "shift": 5.0, "skip_negative": (2,)}
+        x_static = sample_batch(mini_dit, _MiniSched, [z_hi, z_hi], z_neg, noise, settings)
+        x_same_dual = sample_batch(mini_dit, _MiniSched, [(z_hi, z_hi), (z_hi, z_hi)], z_neg, noise, settings)
+        x_diff_dual = sample_batch(mini_dit, _MiniSched, [(z_hi, z_lo), (z_hi, z_lo)], z_neg, noise, settings)
+        self.assertLess(float((x_static - x_same_dual).abs().max()), 1e-5)
+        self.assertTrue(torch.isfinite(x_diff_dual).all().item())
+        self.assertGreater(float((x_static - x_diff_dual).abs().max()), 1e-4)
+
+    def test_v65_open_corpus_and_character_catalog_loaders_and_cli(self):
+        import gzip
+        import json
+        import tempfile
+        from pathlib import Path
+        from seft_comb.colab_cli import build_parser
+        from seft_comb.seft_data import (
+            load_cyberlangke_open_corpus,
+            load_moss_character_catalog_prompts,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1. Synthetic cyberlangke open corpus JSONL
+            jsonl_p = td_p / "prompts.jsonl"
+            buckets = ["zh_prose", "en_prose", "layout", "hard_cases", "characters", "en_tag"]
+            lines = []
+            for i in range(60):
+                b = buckets[i % len(buckets)]
+                txt = (
+                    f"精致的插画场景编号{i}，温暖日光下的古老书店木桌与陶瓷茶壶。"
+                    if b.startswith("zh")
+                    else f"Detailed editorial scene #{i} with warm afternoon sunlight on a wooden desk and ceramic teapot."
+                )
+                lines.append(json.dumps({"id": i, "bucket": b, "nsfw": False, "n_tokens": 30, "text": txt}, ensure_ascii=False))
+            # Add NSFW, forbidden eval term, and duplicate rows that MUST be filtered out!
+            lines.append(json.dumps({"id": 900, "bucket": "en_prose", "nsfw": True, "n_tokens": 30, "text": "NSFW prompt should be dropped immediately."}))
+            lines.append(json.dumps({"id": 901, "bucket": "en_prose", "nsfw": False, "n_tokens": 30, "text": "A red whistle on a white studio tabletop."}))
+            lines.append(json.dumps({"id": 902, "bucket": "zh_prose", "nsfw": False, "n_tokens": 30, "text": "标题写着清岚的极简海报画面。"}))
+            lines.append(lines[0])  # exact duplicate
+            jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            o_tr, o_dv = load_cyberlangke_open_corpus(
+                max_train=30, max_dev=10, local_jsonl_path=jsonl_p, seed=6501
+            )
+            self.assertEqual(len(o_tr), 30)
+            self.assertEqual(len(o_dv), 10)
+            all_o = o_tr + o_dv
+            for r in all_o:
+                self.assertNotIn("nsfw", r["prompt"].lower())
+                self.assertNotIn("whistle", r["prompt"].lower())
+                self.assertNotIn("清岚", r["prompt"])
+            # Stratified across multiple buckets!
+            self.assertGreaterEqual(len({r["source"] for r in o_tr}), 5)
+
+            # 2. Synthetic hide1 MOSS Character Catalog .json.gz
+            cat_p = td_p / "catalog.json.gz"
+            entries = []
+            for idx in range(40):
+                entries.append({
+                    "name": f"character_{idx:02d}",
+                    "copyright": f"series_{idx % 5}",
+                    "kind": "character",
+                    "source_count": 5000 - idx * 50,
+                    "copy_prompt": f"character {idx:02d} (series {idx % 5})",
+                    "copy_tags": f"character_{idx:02d}, 1girl, detailed outfit",
+                    "deleted": False,
+                    "hidden": False,
+                })
+            # Deleted + hidden + forbidden eval term entries MUST be filtered!
+            entries.append({"name": "deleted_char", "kind": "character", "source_count": 99999, "copy_prompt": "deleted_char", "deleted": True})
+            entries.append({"name": "whistle_girl", "kind": "character", "source_count": 99999, "copy_prompt": "whistle_girl", "deleted": False})
+            with gzip.open(cat_p, "wt", encoding="utf-8") as f:
+                json.dump({"entries": entries}, f)
+
+            c_tr, c_dv = load_moss_character_catalog_prompts(
+                max_train=40, max_dev=10, top_k_chars=40, local_catalog_path=cat_p, seed=6502
+            )
+            self.assertEqual(len(c_tr), 40)
+            self.assertEqual(len(c_dv), 10)
+            for r in c_tr + c_dv:
+                self.assertNotIn("deleted_char", r["prompt"])
+                self.assertNotIn("whistle", r["prompt"].lower())
+            # Train & dev character pools must be strictly disjoint!
+            tr_chars = {r["id"].split("_")[1] for r in c_tr}
+            dv_chars = {r["id"].split("_")[1] for r in c_dv}
+            self.assertTrue(tr_chars.isdisjoint(dv_chars))
+
+        # 3. CLI parser v7 + v6.5 flags
+        p = build_parser()
+        a_pc = p.parse_args([
+            "prepare-cache", "--open-train", "16000", "--open-dev", "400",
+            "--char-train", "12000", "--char-dev", "400",
+        ])
+        self.assertEqual((a_pc.open_train, a_pc.open_dev, a_pc.char_train, a_pc.char_dev), (16000, 400, 12000, 400))
+        a_v7 = p.parse_args([
+            "train", "--arms", "v7_moss_dit_bidir4", "--backbone", "qwen35_2b",
+            "--dit-svd-raw", "--dit-text-traj", "--asym-kv", "--slg-skip", "22",
+        ])
+        self.assertEqual((a_v7.arms, a_v7.dit_svd_raw, a_v7.dit_text_traj, a_v7.asym_kv, a_v7.slg_skip), (["v7_moss_dit_bidir4"], True, True, True, [22]))
+        a_v65 = p.parse_args([
+            "train", "--arms", "v6_interleaved_bidir4", "--pyramid-taps", "3", "7", "11", "15", "19",
+        ])
+        self.assertEqual(a_v65.pyramid_taps, [3, 7, 11, 15, 19])
+        a_c7 = p.parse_args([
+            "distill-canon", "--arm", "v7_2b_v7_moss_dit_bidir4",
+            "--emit-plan-tokens", "--use-time-adapter", "--slg-skip", "22",
+        ])
+        self.assertEqual((a_c7.emit_plan_tokens, a_c7.use_time_adapter, a_c7.slg_skip), (True, True, [22]))
+
+
 if __name__ == "__main__":
     unittest.main()

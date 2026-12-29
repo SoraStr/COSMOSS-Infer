@@ -16,6 +16,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import random
@@ -404,6 +405,307 @@ def load_natural_corpus_from_drive(
         train_rows = rng.sample(train_rows, max_train)
     if len(dev_rows) > max_dev:
         dev_rows = rng.sample(dev_rows, max_dev)
+    return train_rows, dev_rows
+
+
+# ---------------------------------------------------------------------------
+# v6.5 Open-Domain + 5,000-Character Production Corpus Loaders
+#   1. `cyberlangke/moss-image-mini-encoder-dataset` (`corpus/prompts.jsonl`)
+#   2. `hide1/MOSS-Image-Character-Catalog` (`catalog.json.gz`, top 5k chars + 314 styles)
+# Strictly filtered against `forbidden_eval_fingerprints()` AND `EVAL_FORBIDDEN_SUBSTRINGS`!
+# ---------------------------------------------------------------------------
+
+CYBERLANGKE_DATASET_REPO = "cyberlangke/moss-image-mini-encoder-dataset"
+CHARACTER_CATALOG_REPO = "hide1/MOSS-Image-Character-Catalog"
+
+# Balanced stratified bucket proportions for open-domain visual / layout / prose / text / artist / entity coverage
+_OPEN_BUCKET_WEIGHTS: dict[str, float] = {
+    "zh_prose": 0.14,
+    "en_prose": 0.14,
+    "zh_extra": 0.10,
+    "layout": 0.10,
+    "hard_cases": 0.08,
+    "en_tag": 0.08,
+    "zh_tag": 0.06,
+    "entity": 0.10,
+    "artists": 0.08,
+    "characters": 0.06,
+    "characters_cn": 0.06,
+}
+
+
+def load_cyberlangke_open_corpus(
+    max_train: int = 16000,
+    max_dev: int = 400,
+    *,
+    max_len_tokens: int = 360,
+    seed: int = 6500,
+    forbidden: set[str] | None = None,
+    local_jsonl_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load stratified SFW open-domain prompts from `cyberlangke/moss-image-mini-encoder-dataset`.
+
+    Covers modern GPT-Image-2 / Chinese prose / layout / Danbooru tags / artists / entities /
+    bilingual character names in one single JSONL file with strict eval-overlap firewall!
+    """
+    if max_train <= 0 and max_dev <= 0:
+        return [], []
+
+    if local_jsonl_path is not None:
+        jsonl_path = Path(local_jsonl_path)
+    else:
+        from huggingface_hub import hf_hub_download
+
+        jsonl_path = Path(
+            hf_hub_download(
+                CYBERLANGKE_DATASET_REPO,
+                "corpus/prompts.jsonl",
+                repo_type="dataset",
+            )
+        )
+
+    bad = set(forbidden) if forbidden is not None else forbidden_eval_fingerprints()
+    rng = random.Random(seed)
+    by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen: set[str] = set()
+    # Cap per-bucket reservoir so reading 582k rows stays fast & low-RAM
+    total_want = max_train + max_dev
+    cap_per_bucket = max(4000, int(total_want * 0.45))
+
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if rec.get("nsfw", False):
+                continue
+            if rec.get("kind", "positive") != "positive":
+                continue
+            n_tok = int(rec.get("n_tokens", 0) or 0)
+            if n_tok > max_len_tokens:
+                continue
+            text = str(rec.get("text", "")).strip()
+            if len(text) < 4 or len(text) > 2200:
+                continue
+            if text.startswith("<tool_response>") and text.endswith("</tool_response>"):
+                continue
+            fp = fingerprint(text)
+            if fp in bad or fp in seen or _contains_forbidden_eval_term(text):
+                continue
+            seen.add(fp)
+            bucket = str(rec.get("bucket", "other"))
+            if bucket not in _OPEN_BUCKET_WEIGHTS:
+                bucket = "other"
+            pool = by_bucket[bucket]
+            item = {
+                "id": f"open_{bucket}_{i:06d}",
+                "lang": str(rec.get("lang", "unknown")),
+                "source": f"open_{bucket}",
+                "prompt": text,
+            }
+            if len(pool) < cap_per_bucket:
+                pool.append(item)
+            else:
+                # Reservoir sampling so full file distribution is preserved uniformly
+                j = rng.randrange(i + 1)
+                if j < cap_per_bucket:
+                    pool[j] = item
+
+    # Stratified draw according to `_OPEN_BUCKET_WEIGHTS`
+    selected: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for bname, weight in _OPEN_BUCKET_WEIGHTS.items():
+        pool = by_bucket.get(bname, [])
+        if not pool:
+            continue
+        rng.shuffle(pool)
+        quota = max(1, int(round(total_want * weight)))
+        take = pool[:quota]
+        for it in take:
+            selected.append(it)
+            used_ids.add(it["id"])
+
+    # Fill any shortfall from leftover buckets uniformly
+    if len(selected) < total_want:
+        leftovers = [it for pool in by_bucket.values() for it in pool if it["id"] not in used_ids]
+        rng.shuffle(leftovers)
+        selected.extend(leftovers[: total_want - len(selected)])
+
+    rng.shuffle(selected)
+    if len(selected) >= max_train + max_dev:
+        dev_n = max_dev
+    elif max_train <= 0:
+        dev_n = min(max_dev, len(selected))
+    elif max_dev <= 0:
+        dev_n = 0
+    else:
+        dev_n = min(max_dev, max(1, int(round(len(selected) * max_dev / max(total_want, 1)))))
+    dev_rows = [{**r, "split": "dev"} for r in selected[:dev_n]]
+    train_rows = [{**r, "split": "train"} for r in selected[dev_n : dev_n + max_train]]
+    print(
+        f"OPEN_CORPUS_LOADED: train={len(train_rows)} dev={len(dev_rows)} "
+        f"(buckets={len(by_bucket)}) from {jsonl_path.name}",
+        flush=True,
+    )
+    return train_rows, dev_rows
+
+
+def load_moss_character_catalog_prompts(
+    max_train: int = 12000,
+    max_dev: int = 400,
+    *,
+    top_k_chars: int = 5000,
+    seed: int = 6501,
+    forbidden: set[str] | None = None,
+    local_catalog_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Synthesize diverse multi-scene character & art-style prompts from
+    `hide1/MOSS-Image-Character-Catalog` (Top `top_k_chars` characters by Danbooru popularity
+    + all styles), with strictly disjoint dev characters and strict eval firewall!
+    """
+    if max_train <= 0 and max_dev <= 0:
+        return [], []
+
+    if local_catalog_path is not None:
+        cat_path = Path(local_catalog_path)
+    else:
+        from huggingface_hub import hf_hub_download
+
+        cat_path = Path(
+            hf_hub_download(
+                CHARACTER_CATALOG_REPO,
+                "catalog.json.gz",
+                repo_type="dataset",
+            )
+        )
+
+    if cat_path.suffix == ".gz":
+        with gzip.open(cat_path, "rt", encoding="utf-8") as f:
+            doc = json.load(f)
+    else:
+        doc = json.loads(cat_path.read_text(encoding="utf-8"))
+
+    entries = doc.get("entries", []) if isinstance(doc, dict) else doc
+    chars: list[dict[str, Any]] = []
+    styles: list[dict[str, Any]] = []
+    for e in entries:
+        if not isinstance(e, dict) or e.get("deleted") or e.get("hidden"):
+            continue
+        name = str(e.get("name", "")).strip()
+        if not name or _contains_forbidden_eval_term(name):
+            continue
+        if e.get("kind") == "character":
+            chars.append(e)
+        else:
+            styles.append(e)
+
+    # Sort characters by Danbooru popularity (`source_count`) descending and keep top_k_chars
+    chars.sort(key=lambda x: int(x.get("source_count", 0) or 0), reverse=True)
+    top_chars = chars[: min(top_k_chars, len(chars))]
+    if not top_chars:
+        return [], []
+
+    rng = random.Random(seed)
+    bad = set(forbidden) if forbidden is not None else forbidden_eval_fingerprints()
+    seen: set[str] = set()
+
+    # Hold out every 20th popular character strictly for dev (so dev spans full popularity range!)
+    dev_chars = [c for idx, c in enumerate(top_chars) if idx % 20 == 19]
+    train_chars = [c for idx, c in enumerate(top_chars) if idx % 20 != 19]
+    if not train_chars:
+        train_chars = top_chars
+    if not dev_chars:
+        dev_chars = top_chars[-max(1, len(top_chars) // 10) :]
+
+    scenes_en = [
+        "standing on a sunlit cobblestone street in spring, cherry blossoms drifting, anime key visual, crisp linework",
+        "seated by a warm café window on a rainy afternoon, soft rim lighting, detailed illustration",
+        "dynamic mid-action pose under a twilight sky with glowing clouds, cinematic composition, vibrant colors",
+        "waist-up studio portrait against a clean soft gradient backdrop, expressive eyes, detailed outfit",
+        "walking along a quiet seaside boardwalk at golden hour, wind blowing hair, high-detail digital art",
+        "reading an open book inside a cozy wooden library with warm lamp light, rich atmospheric shading",
+    ]
+    scenes_zh = [
+        "精致二次元插画，柔和自然侧光，细腻发丝与服装质感，背景为春日樱花街景",
+        "半身特写立绘，干净浅灰摄影背景，清晰还原角色标志性发型、瞳色与服饰细节",
+        "黄昏海岸边的电影感构图，暖金色逆光，动态微风吹动衣摆，高清动漫厚涂画风",
+        "雨后咖啡馆窗边坐姿，温暖室内灯光与窗外霓虹虚化，高质量细节刻画",
+    ]
+    style_names = [str(s.get("name", "")).strip() for s in styles if str(s.get("name", "")).strip()]
+
+    def _clean_label(raw: str) -> str:
+        return raw.replace("_", " ").strip()
+
+    def _build_split(pool: list[dict[str, Any]], target_n: int, split_name: str) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        if not pool or target_n <= 0:
+            return rows
+        order = list(range(len(pool)))
+        rng.shuffle(order)
+        count = 0
+        attempts = 0
+        while count < target_n and attempts < target_n * 8:
+            attempts += 1
+            entry = pool[order[count % len(order)]]
+            if count % len(order) == 0 and count > 0:
+                rng.shuffle(order)
+            name = _clean_label(str(entry.get("name", "")))
+            series = _clean_label(str(entry.get("copyright", "")))
+            title_ref = f"{name} from {series}" if series else name
+            copy_prompt = str(entry.get("copy_prompt", "")).strip()
+            copy_tags = str(entry.get("copy_tags", "")).strip()
+
+            mode = count % 5
+            if mode == 0 and copy_prompt:
+                sc = rng.choice(scenes_en)
+                prompt = f"{copy_prompt} Scene: {sc}."
+                lang = "en"
+            elif mode == 1:
+                sc = rng.choice(scenes_en)
+                st_sfx = f", in {rng.choice(style_names)} art style" if (style_names and rng.random() < 0.35) else ""
+                prompt = f"1 character, {title_ref}, {sc}{st_sfx}."
+                lang = "en"
+            elif mode == 2 and copy_tags:
+                sc = rng.choice(scenes_en)
+                prompt = f"{copy_tags}, {sc}"
+                lang = "en"
+            elif mode == 3:
+                sc_zh = rng.choice(scenes_zh)
+                prompt = f"角色 {title_ref}，{sc_zh}。"
+                lang = "zh"
+            else:
+                # Direct concise character + series prompt (matches real user queries!)
+                sc = rng.choice(scenes_en)
+                prompt = f"{title_ref}. {sc}."
+                lang = "en"
+
+            fp = fingerprint(prompt)
+            if fp in bad or fp in seen or _contains_forbidden_eval_term(prompt):
+                continue
+            seen.add(fp)
+            rows.append(
+                {
+                    "id": f"char_{split_name}_{count:05d}",
+                    "split": split_name,
+                    "lang": lang,
+                    "source": "char_catalog",
+                    "prompt": prompt,
+                }
+            )
+            count += 1
+        return rows
+
+    train_rows = _build_split(train_chars, max_train, "train")
+    dev_rows = _build_split(dev_chars, max_dev, "dev")
+    print(
+        f"CHAR_CATALOG_LOADED: train={len(train_rows)} (from {len(train_chars)} chars), "
+        f"dev={len(dev_rows)} (from {len(dev_chars)} held-out chars), styles={len(style_names)}",
+        flush=True,
+    )
     return train_rows, dev_rows
 
 
@@ -1891,6 +2193,10 @@ def build_or_load_teacher_cache(
     num_hard_dev: int = 0,
     num_concept_train: int = 0,
     num_concept_dev: int = 0,
+    num_open_train: int = 0,
+    num_open_dev: int = 0,
+    num_char_train: int = 0,
+    num_char_dev: int = 0,
     reuse_cache_dir: Path | None = None,
     extract_batch: int = 16,
     max_len: int = 384,
@@ -1917,6 +2223,12 @@ def build_or_load_teacher_cache(
         spec["version"] = "seft-comb-cache-v6"
         spec["num_concept_train"] = num_concept_train
         spec["num_concept_dev"] = num_concept_dev
+    if num_open_train > 0 or num_open_dev > 0 or num_char_train > 0 or num_char_dev > 0:
+        spec["version"] = "seft-comb-cache-v65"
+        spec["num_open_train"] = num_open_train
+        spec["num_open_dev"] = num_open_dev
+        spec["num_char_train"] = num_char_train
+        spec["num_char_dev"] = num_char_dev
     sig = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
     if meta_path.is_file() and feat_path.is_file():
         old = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1941,17 +2253,29 @@ def build_or_load_teacher_cache(
         extra_forbidden=used_fps,
     )
     used_fps = used_fps | {fingerprint(r["prompt"]) for r in concept_train + concept_dev}
+    open_train, open_dev = load_cyberlangke_open_corpus(
+        max_train=num_open_train,
+        max_dev=num_open_dev,
+        max_len_tokens=max_len - 16,
+        forbidden=forbidden | used_fps,
+    )
+    used_fps = used_fps | {fingerprint(r["prompt"]) for r in open_train + open_dev}
+    char_train, char_dev = load_moss_character_catalog_prompts(
+        max_train=num_char_train,
+        max_dev=num_char_dev,
+        forbidden=forbidden | used_fps,
+    )
+    used_fps = used_fps | {fingerprint(r["prompt"]) for r in char_train + char_dev}
     train_quads, dev_quads = generate_seft_quads(
         num_train_quads=num_train_quads,
         num_dev_quads=num_dev_quads,
         extra_forbidden=used_fps,
     )
     print(
-        f"CORPUS: nat_train={len(nat_train)} nat_dev={len(nat_dev)} "
-        f"hard_train={len(hard_train)} hard_dev={len(hard_dev)} "
-        f"concept_train={len(concept_train)} concept_dev={len(concept_dev)} "
-        f"train_quads={len(train_quads)} ({4*len(train_quads)} prompts) "
-        f"dev_quads={len(dev_quads)} ({4*len(dev_quads)} prompts)",
+        f"CORPUS: nat={len(nat_train)}/{len(nat_dev)} hard={len(hard_train)}/{len(hard_dev)} "
+        f"concept={len(concept_train)}/{len(concept_dev)} open={len(open_train)}/{len(open_dev)} "
+        f"char={len(char_train)}/{len(char_dev)} "
+        f"quads={len(train_quads)}/{len(dev_quads)}",
         flush=True,
     )
 
@@ -1981,6 +2305,10 @@ def build_or_load_teacher_cache(
         try_add({"kind": "hard", **r})
     for r in concept_train + concept_dev:
         try_add({"kind": "concept", **r})
+    for r in open_train + open_dev:
+        try_add({"kind": "open", **r})
+    for r in char_train + char_dev:
+        try_add({"kind": "character", **r})
 
     quad_index_table: dict[str, list[dict[str, Any]]] = {"train": [], "dev": []}
     for split_name, qlist in [("train", train_quads), ("dev", dev_quads)]:
