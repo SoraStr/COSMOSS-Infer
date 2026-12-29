@@ -97,9 +97,9 @@ class TrainConfig:
     sample_probes_per_step: int = 0  # 0 = use all probe_layers; >0 = stratified random subset per step
     dit_fisher: bool = False  # v6 Innovation 2: offline DiT CFG-Jacobian Fisher weighting on K/V probes
     dit_svd_raw: bool = False  # v7 MOSS-DiT Innovation #1: project raw_loss onto 3072d SVD row space (drop 1024d null space!)
-    dit_text_traj: bool = False  # v7 MOSS-DiT Innovation #3: 42L pure-text self-evolution trajectory supervision
-    w_text_traj: float = 0.60
-    text_traj_every: int = 2
+    dit_text_traj: bool = False  # experimental opt-in (OFF by default: pure-text 42L rollout is OOD without image tokens)
+    w_text_traj: float = 0.25
+    text_traj_every: int = 3
     asym_kv_loss: bool = False  # v7 MOSS-DiT Innovation #5: direction-focused K + magnitude+direction V
     pyramid_taps: tuple[int, ...] | None = None  # optional override (e.g. (3,7,11,15,19) for v6.5 / v7)
     enable_seft_loss: bool = False  # True automatically for arm4; opt-in via --seft-loss for v2/v3/v4 arms
@@ -203,7 +203,8 @@ class MultiDepthDiTReadout(nn.Module):
 
         self.register_buffer("time_mods", torch.stack(mods, dim=0))  # [4, 2, D]
         self.register_buffer("time_mods_full", torch.stack(mods_full, dim=0))  # [4, 6, D]
-        self.register_buffer("svd_proj", svd_proj)  # [D_dit, D_raw]
+        self.register_buffer("svd_proj", svd_proj)  # [D_dit, D_raw] (singular-value weighted)
+        self.register_buffer("svd_vh", svd_vh.contiguous())  # [D_dit, D_raw] (exact orthonormal row basis)
         # Optional v6 Innovation-2 offline CFG-Jacobian Fisher weights (None -> uniform 1.0)
         self.register_buffer("fisher_layer_w", None)
         self.register_buffer("fisher_k_w", None)
@@ -1153,6 +1154,8 @@ def evaluate_dev(
     dev_ids = sorted(bank.dev_indices, key=lambda i: int(bank.lengths[i]))
     for t_loops in (loop_counts if model.cfg.is_looped else (1,)):
         body_se = body_n = suf_se = suf_n = ref_se = ref_n = 0.0
+        row_body_se = row_suf_se = row_cos_sum = 0.0
+        has_row = dit_readout is not None and hasattr(dit_readout, "svd_vh")
         zh_body_se = zh_body_n = en_body_se = en_body_n = 0.0
         zh_ref_se = zh_ref_n = en_ref_se = en_ref_n = 0.0
         cos_sum = 0.0
@@ -1181,15 +1184,26 @@ def evaluate_dev(
             suf = valid & (batch["role_ids"] >= 4)
 
             body_f = body.float()
+            suf_f = suf.float()
             body_se += float((rel * body_f).sum())
             body_n += float(body_f.sum())
             zh_body_se += float((rel * body_f * is_zh).sum())
             zh_body_n += float((body_f * is_zh).sum())
             en_body_se += float((rel * body_f * is_en).sum())
             en_body_n += float((body_f * is_en).sum())
-            suf_se += float((rel * suf.float()).sum())
-            suf_n += float(suf.float().sum())
+            suf_se += float((rel * suf_f).sum())
+            suf_n += float(suf_f.sum())
             cos_sum += float((cos * body_f).sum())
+
+            if has_row:
+                vh = dit_readout.svd_vh.to(device=p.device, dtype=torch.float32)
+                p_row = F.linear(p, vh)
+                y_row = F.linear(y, vh)
+                row_rel = (p_row - y_row).square().mean(dim=-1) / y_row.square().mean(dim=-1).clamp_min(1e-6)
+                row_cos = F.cosine_similarity(p_row, y_row, dim=-1, eps=1e-6)
+                row_body_se += float((row_rel * body_f).sum())
+                row_suf_se += float((row_rel * suf_f).sum())
+                row_cos_sum += float((row_cos * body_f).sum())
 
             if dit_readout is not None:
                 sr = dit_readout.refine(p, valid_mask=valid).float()
@@ -1207,6 +1221,9 @@ def evaluate_dev(
             "body_rmse": math.sqrt(body_se / max(body_n, 1.0)),
             "suffix_rmse": math.sqrt(suf_se / max(suf_n, 1.0)),
             "body_cos": cos_sum / max(body_n, 1.0),
+            "row_body_rmse": math.sqrt(row_body_se / max(body_n, 1.0)) if has_row else None,
+            "row_suffix_rmse": math.sqrt(row_suf_se / max(suf_n, 1.0)) if has_row else None,
+            "row_cos": (row_cos_sum / max(body_n, 1.0)) if has_row else None,
             "refiner_rmse": math.sqrt(ref_se / max(ref_n, 1.0)) if ref_n > 0 else None,
             "zh_body_rmse": math.sqrt(zh_body_se / max(zh_body_n, 1.0)) if zh_body_n > 0 else None,
             "en_body_rmse": math.sqrt(en_body_se / max(en_body_n, 1.0)) if en_body_n > 0 else None,
@@ -1417,11 +1434,14 @@ def run_ste_qat_phase(
     def _score_dev(dev_res: dict[str, Any]) -> tuple[float, dict[str, Any]]:
         key_t = f"T{tcfg.eval_loops}" if model.cfg.is_looped else "T1"
         cur = dev_res[key_t]
-        ref_val = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"]
+        use_row = bool(tcfg.dit_svd_raw and cur.get("row_body_rmse") is not None and cur.get("row_suffix_rmse") is not None)
+        b_v = cur["row_body_rmse"] if use_row else cur["body_rmse"]
+        s_v = cur["row_suffix_rmse"] if use_row else cur["suffix_rmse"]
+        ref_val = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else b_v
         if tcfg.body_raw_end_weight < 0.5 and cur["refiner_rmse"] is not None:
-            sc = 0.55 * ref_val + 0.30 * cur["suffix_rmse"] + 0.15 * cur["body_rmse"]
+            sc = 0.55 * ref_val + 0.30 * s_v + 0.15 * b_v
         else:
-            sc = 0.50 * cur["body_rmse"] + 0.30 * cur["suffix_rmse"] + 0.20 * ref_val
+            sc = 0.50 * b_v + 0.30 * s_v + 0.20 * ref_val
         return sc, cur
 
     dev0 = evaluate_dev(model, bank, dit_readout, qat_tcfg, dev, loop_counts=(tcfg.eval_loops,))
@@ -1720,12 +1740,19 @@ def train_arm(
             dev_res = evaluate_dev(model, bank, dit_readout, tcfg, dev, loop_counts=(tcfg.eval_loops,))
             key_t = f"T{tcfg.eval_loops}" if ecfg.is_looped else "T1"
             cur = dev_res[key_t]
-            ref_val = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else cur["body_rmse"]
+            use_row = bool(
+                tcfg.dit_svd_raw
+                and cur.get("row_body_rmse") is not None
+                and cur.get("row_suffix_rmse") is not None
+            )
+            eff_body = cur["row_body_rmse"] if use_row else cur["body_rmse"]
+            eff_suf = cur["row_suffix_rmse"] if use_row else cur["suffix_rmse"]
+            ref_val = cur["refiner_rmse"] if cur["refiner_rmse"] is not None else eff_body
             if tcfg.body_raw_end_weight < 0.5 and cur["refiner_rmse"] is not None:
-                # v3/v4 DiT-native selection: prioritize Refiner & suffix fidelity while preventing body drift
-                score = 0.55 * ref_val + 0.30 * cur["suffix_rmse"] + 0.15 * cur["body_rmse"]
+                # v3/v4/v6/v7 DiT-native selection: prioritize Refiner & suffix fidelity in DiT row space
+                score = 0.55 * ref_val + 0.30 * eff_suf + 0.15 * eff_body
             else:
-                score = 0.50 * cur["body_rmse"] + 0.30 * cur["suffix_rmse"] + 0.20 * ref_val
+                score = 0.50 * eff_body + 0.30 * eff_suf + 0.20 * ref_val
             entry = {"step": step, "score": score, "dev": dev_res, "train_metrics": metrics}
             history.append(entry)
             if score < best_score:
@@ -1737,12 +1764,21 @@ def train_arm(
                 if cur.get("zh_refiner_rmse") is not None and cur.get("en_refiner_rmse") is not None
                 else ""
             )
-            print(
-                f"  DEV [{tag}] step {step}: body={cur['body_rmse']:.4f} "
-                f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']}{z_en} "
-                f"cos={cur['body_cos']:.4f} (best={best_score:.4f}@{best_step})",
-                flush=True,
-            )
+            if use_row:
+                print(
+                    f"  DEV [{tag}] step {step}: row_body={cur['row_body_rmse']:.4f} "
+                    f"row_suf={cur['row_suffix_rmse']:.4f} ref={cur['refiner_rmse']}{z_en} "
+                    f"row_cos={cur['row_cos']:.4f} (raw_cos={cur['body_cos']:.4f}) "
+                    f"(best={best_score:.4f}@{best_step})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  DEV [{tag}] step {step}: body={cur['body_rmse']:.4f} "
+                    f"suffix={cur['suffix_rmse']:.4f} ref={cur['refiner_rmse']}{z_en} "
+                    f"cos={cur['body_cos']:.4f} (best={best_score:.4f}@{best_step})",
+                    flush=True,
+                )
             write_json(arm_dir / "history.json", history)
 
     # Reload best checkpoint and run test-time scaling sweep T in {1, 2, 4, 6, 8}!
@@ -2646,6 +2682,7 @@ def run_canonical_super_distillation(
             w_full = token_weights(ab["role_ids"], vm_a, tcfg, body_scale=1.0)
             w_raw = token_weights(ab["role_ids"], vm_a, tcfg, body_scale=tcfg.body_raw_end_weight)
 
+            use_svd_a = bool(tcfg.dit_svd_raw and hasattr(dit_readout, "svd_proj"))
             if eff_emit_plan:
                 # Train emitted <PLAN_1..4> tokens cleanly on natural prompts too via length-agnostic DiT vel+suffix!
                 nat_vel_loss, nat_suf_loss, _ = distiller.compute_canonical_loss(
@@ -2660,14 +2697,22 @@ def run_canonical_super_distillation(
                 r_plan = model.plan_tokens.shape[0]
                 orig_lens = [int(x) for x in ab["lengths"].tolist()]
                 pred_a = model._unsplice_pre_suffix(out_a["pred"], orig_lens, r_plan, y_a.shape[1])
-                raw_loss = weighted_feature_loss(pred_a, y_a, w_raw, denom=w_full.sum())
+                raw_loss = (
+                    svd_row_space_loss(pred_a, y_a, w_raw, dit_readout.svd_proj, denom=w_full.sum())
+                    if use_svd_a
+                    else weighted_feature_loss(pred_a, y_a, w_raw, denom=w_full.sum())
+                )
                 ref_loss = nat_suf_loss
                 loss_anchor = 0.5 * (
                     0.65 * nat_vel_loss + w_anchor_ref * nat_suf_loss + w_anchor_raw * raw_loss
                 )
             else:
                 pred_a = out_a["pred"]
-                raw_loss = weighted_feature_loss(pred_a, y_a, w_raw, denom=w_full.sum())
+                raw_loss = (
+                    svd_row_space_loss(pred_a, y_a, w_raw, dit_readout.svd_proj, denom=w_full.sum())
+                    if use_svd_a
+                    else weighted_feature_loss(pred_a, y_a, w_raw, denom=w_full.sum())
+                )
                 s_ref_a = dit_readout.refine(pred_a, valid_mask=vm_a)
                 with torch.no_grad():
                     t_ref_a = dit_readout.refine(y_a, valid_mask=vm_a)

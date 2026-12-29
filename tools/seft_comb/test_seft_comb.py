@@ -2375,6 +2375,48 @@ class TestV7AndV65(unittest.TestCase):
         self.assertLess(loss_svd_null, 1e-7)
         self.assertGreater(loss_svd_row, 0.05)
 
+        # v7.1: verify evaluate_dev reports exact orthonormal row_body_rmse / row_cos immune to ker(W_proj)!
+        from seft_comb.train_comb import evaluate_dev
+
+        class _OracleNullStudent(nn.Module):
+            def __init__(self, y_ref, v_null_vec):
+                super().__init__()
+                self.cfg = SimpleNamespace(is_looped=False)
+                self._y = y_ref
+                self._vn = v_null_vec
+
+            def forward(self, input_ids, attention_mask, role_ids, **kwargs):
+                return {"pred": self._y + self._vn}
+
+        class _SingleBatchBank:
+            def __init__(self, y_ref):
+                self.dev_indices = [0, 1]
+                self.lengths = [12, 12]
+                self.record_langs = ["zh", "en"]
+                self._y = y_ref
+
+            def collate(self, sub, dev):
+                m = torch.ones(len(sub), 12, dtype=torch.bool, device=dev)
+                return {
+                    "input_ids": torch.ones(len(sub), 12, dtype=torch.long, device=dev),
+                    "attention_mask": m,
+                    "role_ids": build_role_ids(torch.full((len(sub),), 12, device=dev), 12),
+                    "lengths": torch.full((len(sub),), 12, device=dev),
+                    "y": self._y.to(dev),
+                }
+
+        dev_ev = evaluate_dev(
+            _OracleNullStudent(y, v_null),
+            _SingleBatchBank(y),
+            dit_ro,
+            TrainConfig(arm="v7_moss_dit_bidir4", dit_svd_raw=True, batch_size=2),
+            torch.device("cpu"),
+        )["T1"]
+        self.assertGreater(dev_ev["body_rmse"], 1.0)
+        self.assertLess(dev_ev["row_body_rmse"], 1e-4)
+        self.assertLess(dev_ev["row_suffix_rmse"], 1e-4)
+        self.assertGreater(dev_ev["row_cos"], 0.99999)
+
         # Full compute_step_loss with dit_svd_raw + dit_text_traj + asym_kv_loss!
         cfg = default_config_for_arm(
             "v7_moss_dit_bidir4",

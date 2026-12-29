@@ -764,14 +764,9 @@ def cmd_train(args) -> None:
     use_dit_fisher = bool(args.dit_fisher or (has_v6 and not args.no_dit_fisher))
     use_dit_svd_raw = bool(args.dit_svd_raw or (has_v7 and not args.no_dit_svd_raw))
     use_asym_kv = bool(args.asym_kv or (has_v7 and not args.no_asym_kv))
-    use_dit_text_traj = bool(
-        (args.dit_text_traj or (has_v7 and vram_gb >= 75.0)) and not args.no_dit_text_traj
-    )
-    if has_v7 and not use_dit_text_traj and not args.no_dit_text_traj:
-        print(
-            f"TEXT_TRAJ_AUTO_OFF: VRAM={vram_gb:.1f} GiB < 75 GiB (pass --dit-text-traj to force)",
-            flush=True,
-        )
+    # v7.1: 42L pure-text trajectory without image tokens is OOD (caused gn=34..139 spikes);
+    # keep strictly opt-in via --dit-text-traj (default OFF for all arms including v7_*!).
+    use_dit_text_traj = bool(args.dit_text_traj and not args.no_dit_text_traj)
     skip_neg = tuple(args.slg_skip) if args.slg_skip is not None else ((22,) if has_v7 else ())
 
     cache_dev = _resolve_cache_device(
@@ -1090,6 +1085,7 @@ def cmd_distill_vel(args) -> None:
         unfreeze_from_layer=ecfg.unfreeze_from_layer,
         body_raw_end_weight=body_raw_end,
         dit_probe_layers=dit_readout.probe_layers,
+        dit_svd_raw=bool(tr_raw.get("dit_svd_raw", ecfg.is_v7)),
         length_bucketed=True,
         balance_lang=False,
     )
@@ -1209,6 +1205,7 @@ def cmd_distill_canon(args) -> None:
         unfreeze_from_layer=ecfg.unfreeze_from_layer,
         body_raw_end_weight=body_raw_end,
         dit_probe_layers=dit_readout.probe_layers,
+        dit_svd_raw=bool(tr_raw.get("dit_svd_raw", ecfg.is_v7)),
         length_bucketed=True,
         balance_lang=False,
     )
@@ -1541,10 +1538,10 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--pyramid-taps", type=int, nargs="+", default=None, help="Optional override for pyramid tap layers (e.g. 3 7 11 15 19 for all-6 Full-Attn taps)")
     p3.add_argument("--dit-svd-raw", action="store_true", help="v7 Innovation-1: 4096->3072 SVD row-space raw_loss (auto ON for v7_*)")
     p3.add_argument("--no-dit-svd-raw", action="store_true", help="Disable auto SVD row-space raw_loss on v7_* arms")
-    p3.add_argument("--dit-text-traj", action="store_true", help="v7 Innovation-3: 42L pure-text self-evolution trajectory supervision (auto ON for v7_* on >=75G)")
-    p3.add_argument("--no-dit-text-traj", action="store_true", help="Disable auto 42L pure-text trajectory supervision on v7_* arms")
-    p3.add_argument("--w-text-traj", type=float, default=0.60, help="Weight for v7 42L pure-text trajectory loss")
-    p3.add_argument("--text-traj-every", type=int, default=2, help="Apply v7 42L pure-text trajectory supervision every N steps")
+    p3.add_argument("--dit-text-traj", action="store_true", help="Experimental opt-in 42L pure-text trajectory supervision (OFF by default in v7.1)")
+    p3.add_argument("--no-dit-text-traj", action="store_true", help="Explicitly disable 42L pure-text trajectory supervision (already OFF by default)")
+    p3.add_argument("--w-text-traj", type=float, default=0.25, help="Weight for experimental 42L pure-text trajectory loss")
+    p3.add_argument("--text-traj-every", type=int, default=3, help="Apply experimental 42L pure-text trajectory every N steps (coprime with quad_every=2)")
     p3.add_argument("--asym-kv", action="store_true", help="v7 Innovation-5: direction-focused K + norm+direction V loss (auto ON for v7_*)")
     p3.add_argument("--no-asym-kv", action="store_true", help="Disable auto asymmetric K/V loss on v7_* arms")
     p3.add_argument("--slg-skip", type=int, nargs="*", default=None, help="v7 Innovation-4a: MOSS SLG negative-branch skip layers (default [22] for v7_*, [] otherwise)")
