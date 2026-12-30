@@ -108,6 +108,7 @@ class TrainConfig:
     lora_rank: int = 32
     lora_alpha: float = 64.0
     unfreeze_from_layer: int = 16
+    neuro_evict_frac: float = -1.0  # <0 -> auto (0.30 for v8_*, 0.0 otherwise); >0 runs CT scan + Targeted Neurogenesis!
     compile_head: bool = False
     grad_checkpoint: bool = False
     length_bucketed: bool = True
@@ -1253,7 +1254,8 @@ def _build_adamw_param_groups(
             or "norm" in clean
             or "embed" in clean
         )
-        if clean.startswith("backbone."):
+        is_reborn = clean.endswith((".reborn_gate", ".reborn_up", ".reborn_down"))
+        if clean.startswith("backbone.") and not is_reborn:
             (bb_nodecay if no_decay else bb_decay).append(p)
         else:
             (head_nodecay if no_decay else head_decay).append(p)
@@ -1578,11 +1580,73 @@ def train_arm(
     }
     if tcfg.pyramid_taps is not None:
         ecfg_overrides["pyramid_taps"] = tuple(tcfg.pyramid_taps)
+    if tcfg.neuro_evict_frac >= 0.0:
+        ecfg_overrides["neuro_evict_frac"] = float(tcfg.neuro_evict_frac)
     ecfg = default_config_for_arm(tcfg.arm, **ecfg_overrides)
     if backbone is None:
         backbone = load_qwen_text_backbone(
             backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device=dev
         )
+
+    # v8 Targeted Neurogenesis: Contrastive DiT-Pullback CT Scan -> Zero-Drift Eviction & Rebirth!
+    # Must execute BEFORE `gradient_checkpointing_enable()` and BEFORE `MossCombEncoder` bridge/LoRA wrapping.
+    neuro_stats: dict[str, Any] | None = None
+    if ecfg.neuro_evict_frac > 0.0:
+        from .neurogenesis_v8 import (
+            apply_targeted_neurogenesis,
+            build_code_probe_batches,
+            run_contrastive_ct_scan,
+        )
+        from .seft_data import load_moss_teacher_tokenizer
+
+        n_vis_scan = min(256, len(bank.train_indices))
+        vis_scan_ids = list(bank.train_indices[:n_vis_scan])
+        vis_batches = [
+            bank.collate(vis_scan_ids[s : s + 8], dev) for s in range(0, len(vis_scan_ids), 8)
+        ]
+        try:
+            tok_ct = load_moss_teacher_tokenizer()
+            code_batches = build_code_probe_batches(tok_ct, batch_size=8, max_len=256, max_prompts=96)
+        except Exception as exc:
+            print(f"NEURO_CT_CODE_TOKENIZER_FALLBACK: {exc}; using synthetic non-visual probe ids", flush=True)
+            vocab_n = int(backbone.embed_tokens.weight.shape[0])
+            g_fb = torch.Generator(device="cpu").manual_seed(tcfg.seed + 808)
+            code_batches = [
+                {
+                    "input_ids": torch.randint(10, max(11, vocab_n - 10), (8, 64), generator=g_fb),
+                    "attention_mask": torch.ones((8, 64), dtype=torch.long),
+                }
+                for _ in range(4)
+            ]
+        ct_res = run_contrastive_ct_scan(
+            backbone,
+            vis_batches,
+            code_batches,
+            dit_readout=dit_readout,
+            evict_frac=ecfg.neuro_evict_frac,
+            device=dev,
+        )
+        neuro_stats = apply_targeted_neurogenesis(backbone, ct_res, seed=tcfg.seed + 808)
+        print(
+            f"NEURO_CT_SCAN_DONE {tag}: evicted={ecfg.neuro_evict_frac*100:.0f}% "
+            f"({ct_res['n_evict_per_layer']}/{ct_res['d_ff']}/layer, reclaimed={neuro_stats['reclaimed_params']/1e6:.1f}M params) | "
+            f"vis_saliency_evicted={neuro_stats['mean_vis_saliency_evicted_frac']*100:.2f}% | "
+            f"code_energy_evicted={neuro_stats['mean_code_energy_evicted_frac']*100:.2f}% | "
+            f"selectivity={neuro_stats['mean_selectivity_ratio']:.2f}x",
+            flush=True,
+        )
+        arm_out_pre = out_dir / tag
+        arm_out_pre.mkdir(parents=True, exist_ok=True)
+        write_json(
+            arm_out_pre / "neuro_ct_scan.json",
+            {
+                k: v
+                for k, v in ct_res.items()
+                if k not in ("evict_indices", "keep_indices", "vis_svd_dirs", "s_vis", "e_code")
+            },
+        )
+        del ct_res, vis_batches, code_batches
+
     if tcfg.grad_checkpoint and hasattr(backbone, "gradient_checkpointing_enable"):
         backbone.gradient_checkpointing_enable()
         print(f"GRAD_CHECKPOINT: enabled on {ecfg.backbone} backbone", flush=True)

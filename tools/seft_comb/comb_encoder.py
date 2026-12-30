@@ -87,6 +87,10 @@ VALID_ARMS = (
     # v7 MOSS-DiT-Native: All-6 Full-Attn Pyramid (3,7,11,15,19,23) + 5 Interleaved Anti-Causal Bridges
     #    + Pre-Suffix <PLAN_1..4> Spatial Registers (RoPE Δ=8..11) + Zero-Init TimestepConditionAdapter
     "v7_moss_dit_bidir4",
+    # v8 High-Ceiling Targeted Neurogenesis: v6 Champion Interleaved-Bidir4 + All-6 Full-Attn Pyramid
+    #    + Contrastive CT-Scan Eviction & Zero-Drift Rebirth of ~30% Code/Math FFN Neurons (~272M params)
+    #    + LoRA r=64 on Attention/GDN (0 extra total params, 0 extra inference VRAM!)
+    "v8_neuro_interleaved_bidir4",
 )
 
 # MOSS chat template token IDs (identical in Qwen3.5-0.8B and MOSS-Image 9B)
@@ -143,6 +147,7 @@ class EncoderConfig:
     interleaved_bridge_dim: int = 0  # 0 -> auto dim // 2 (512 @ 0.8B, 1024 @ 2B)
     num_plan_tokens: int = 0  # v7 MOSS-DiT Innovation #2: 4 learnable pre-suffix spatial-plan registers (RoPE Δ=8..11)
     use_time_adapter: bool = False  # v7 MOSS-DiT Innovation #4b: zero-init timestep-aware dual-phase conditioning
+    neuro_evict_frac: float = 0.0  # v8 Targeted Neurogenesis: fraction of code/math FFN neurons evicted & reborn (0.30 for v8_*)
     default_loops: int = 4
     dropout: float = 0.0
     backbone_mode: str = "lora"  # 'lora' | 'partial' | 'frozen' | 'full'
@@ -171,6 +176,7 @@ class EncoderConfig:
                 "v4_pyramid_bidir4",
                 "v6_interleaved_bidir4",
                 "v7_moss_dit_bidir4",
+                "v8_neuro_interleaved_bidir4",
             )
             and self.keep_layers != max_layers
         ):
@@ -209,6 +215,7 @@ class EncoderConfig:
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
             "v7_moss_dit_bidir4",
+            "v8_neuro_interleaved_bidir4",
         )
 
     @property
@@ -219,15 +226,24 @@ class EncoderConfig:
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
             "v7_moss_dit_bidir4",
+            "v8_neuro_interleaved_bidir4",
         )
 
     @property
     def uses_interleaved_anticausal(self) -> bool:
-        return self.arm in ("v6_interleaved_bidir4", "v7_moss_dit_bidir4")
+        return self.arm in (
+            "v6_interleaved_bidir4",
+            "v7_moss_dit_bidir4",
+            "v8_neuro_interleaved_bidir4",
+        )
 
     @property
     def is_v7(self) -> bool:
         return self.arm == "v7_moss_dit_bidir4"
+
+    @property
+    def is_v8(self) -> bool:
+        return self.arm == "v8_neuro_interleaved_bidir4" or self.neuro_evict_frac > 0.0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -258,13 +274,19 @@ def default_config_for_arm(arm: str, backbone: str = "qwen35_08b", **overrides: 
         "v4_pyramid_bidir4",
         "v6_interleaved_bidir4",
         "v7_moss_dit_bidir4",
+        "v8_neuro_interleaved_bidir4",
     ):
         base["keep_layers"] = spec["num_layers"]
     else:
         base["keep_layers"] = 20
     if arm in ("v2_keep24_bidir2", "v3_pyramid_bidir2"):
         base["bidir_depth"] = 2
-    elif arm in ("v4_pyramid_bidir4", "v6_interleaved_bidir4", "v7_moss_dit_bidir4"):
+    elif arm in (
+        "v4_pyramid_bidir4",
+        "v6_interleaved_bidir4",
+        "v7_moss_dit_bidir4",
+        "v8_neuro_interleaved_bidir4",
+    ):
         base["bidir_depth"] = 4
     if arm == "v7_moss_dit_bidir4":
         # v7 MOSS-DiT-Native defaults: ALL 6 Full-Attn taps (3,7,11,15,19 + L23),
@@ -272,6 +294,14 @@ def default_config_for_arm(arm: str, backbone: str = "qwen35_08b", **overrides: 
         base["pyramid_taps"] = (3, 7, 11, 15, 19)
         base["num_plan_tokens"] = 4
         base["use_time_adapter"] = True
+    elif arm == "v8_neuro_interleaved_bidir4":
+        # v8 Targeted Neurogenesis defaults: ALL 6 Full-Attn taps (3,7,11,15,19 + L23),
+        # 5 interleaved anti-causal bridges, 4L Bidir head, 30% FFN code/math eviction & rebirth,
+        # and LoRA r=64 on Attention/GDN!
+        base["pyramid_taps"] = (3, 7, 11, 15, 19)
+        base["neuro_evict_frac"] = 0.30
+        base["lora_rank"] = 64
+        base["lora_alpha"] = 128.0
     elif arm in ("v2_keep24_comb_v2", "v3_pyramid_comb"):
         # Parameter-matched against bidir2 at both 0.8B (~30.6M) and 2B (~98.1M)
         base["op_hidden"] = spec["op_hidden"]
@@ -372,10 +402,14 @@ def apply_backbone_adaptation(backbone: nn.Module, cfg: EncoderConfig) -> dict[s
                     p.data = p.data.float()
                 p.requires_grad_(True)
     elif cfg.backbone_mode == "lora":
+        skip_mlp_lora = bool(cfg.is_v8)
+        mlp_names = {"gate_proj", "up_proj", "down_proj"}
         for idx in range(cfg.lora_from_layer, len(layers)):
             layer = layers[idx]
             for parent_name, parent_mod in list(layer.named_modules()):
                 for child_name, child in list(parent_mod.named_children()):
+                    if skip_mlp_lora and child_name in mlp_names:
+                        continue
                     if child_name in LORA_TARGET_NAMES and isinstance(child, nn.Linear):
                         setattr(parent_mod, child_name, LoRALinear(child, cfg.lora_rank, cfg.lora_alpha))
                         wrapped += 1
@@ -386,6 +420,11 @@ def apply_backbone_adaptation(backbone: nn.Module, cfg: EncoderConfig) -> dict[s
                 p.requires_grad_(True)
     elif cfg.backbone_mode == "frozen":
         pass
+
+    # Preserve v8 Targeted Neurogenesis reborn parameters regardless of base freeze mode
+    for name, p in backbone.named_parameters():
+        if name.endswith((".reborn_gate", ".reborn_up", ".reborn_down")):
+            p.requires_grad_(True)
 
     trainable = sum(p.numel() for p in backbone.parameters() if p.requires_grad)
     total = sum(p.numel() for p in backbone.parameters())
@@ -1651,6 +1690,7 @@ class MossCombEncoder(nn.Module):
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
             "v7_moss_dit_bidir4",
+            "v8_neuro_interleaved_bidir4",
         ):
             self.head_blocks = nn.ModuleList(
                 [
@@ -1856,6 +1896,7 @@ class MossCombEncoder(nn.Module):
             "v4_pyramid_bidir4",
             "v6_interleaved_bidir4",
             "v7_moss_dit_bidir4",
+            "v8_neuro_interleaved_bidir4",
         ):
             if self.plan_tokens is not None:
                 r_plan = self.plan_tokens.shape[0]
@@ -2038,9 +2079,12 @@ class MossCombEncoder(nn.Module):
                 )
                 or clean_k in ("plan_tokens", "plan_role_emb")
                 or "lora_" in clean_k
+                or clean_k.endswith((".evict_idx", ".reborn_gate", ".reborn_up", ".reborn_down"))
             ):
                 t = v.detach().cpu()
-                if (
+                if clean_k.endswith(".evict_idx"):
+                    t = t.to(torch.int32)
+                elif (
                     clean_k.startswith("backbone.")
                     and "lora_" not in clean_k
                     and t.dtype == torch.float32
@@ -2052,6 +2096,15 @@ class MossCombEncoder(nn.Module):
         return keep
 
     def load_trainable_state_dict(self, sd: dict[str, torch.Tensor]) -> None:
+        # Auto-wrap backbone MLPs into NeurogenesisMLP if checkpoint carries v8 reborn slices!
+        if any(k.replace("._orig_mod.", ".").endswith(".evict_idx") for k in sd):
+            from .neurogenesis_v8 import apply_neurogenesis_from_checkpoint_indices
+
+            apply_neurogenesis_from_checkpoint_indices(
+                self.backbone,
+                {k.replace("._orig_mod.", "."): v for k, v in sd.items()},
+            )
+
         # Handle loading clean checkpoints into either plain or torch.compile-wrapped submodules
         # at any nesting depth (e.g. `head_blocks.0._orig_mod.*` or `head_blocks.slot_ops._orig_mod.*`).
         cur_keys = set(self.state_dict().keys())
@@ -2059,7 +2112,10 @@ class MossCombEncoder(nn.Module):
         remapped: dict[str, torch.Tensor] = {}
         for k, v in sd.items():
             clean_k = k.replace("._orig_mod.", ".")
-            remapped[clean_to_cur.get(clean_k, clean_k)] = v
+            target_k = clean_to_cur.get(clean_k, clean_k)
+            if clean_k.endswith(".evict_idx"):
+                v = v.to(torch.long)
+            remapped[target_k] = v
         missing, unexpected = self.load_state_dict(remapped, strict=False)
         if unexpected:
             raise RuntimeError(f"Unexpected keys in delta checkpoint: {unexpected[:10]}")

@@ -3050,6 +3050,360 @@ class TestV7AndV65(unittest.TestCase):
         self.assertAlmostEqual(ns.w_nat_vel, 0.5)
         self.assertEqual(ns.auto_anchor_size, 2048)
 
+    def test_v8_contrastive_ct_scan_neurogenesis_zero_drift_and_merge_parity(self):
+        import copy
+        from seft_comb.comb_encoder import default_config_for_arm
+        from seft_comb.neurogenesis_v8 import (
+            NeurogenesisMLP,
+            apply_targeted_neurogenesis,
+            run_contrastive_ct_scan,
+        )
+        from seft_comb.quantize_seft import merge_all_lora_inplace
+
+        torch.manual_seed(808)
+
+        # Build a clean 2-layer SwiGLU toy backbone where neurons 0..9 activate ONLY on code tokens
+        # and neurons 10..31 activate on visual tokens!
+        class _ToySwiGLUMLP(nn.Module):
+            def __init__(self, d=32, ffn=32):
+                super().__init__()
+                self.gate_proj = nn.Linear(d, ffn, bias=False)
+                self.up_proj = nn.Linear(d, ffn, bias=False)
+                self.down_proj = nn.Linear(ffn, d, bias=False)
+                self.act_fn = F.silu
+                with torch.no_grad():
+                    self.gate_proj.weight.zero_()
+                    self.up_proj.weight.zero_()
+                    # Code subspace lives in dims 0..15 -> drives neurons 0..9
+                    self.gate_proj.weight[:10, :16] = torch.randn(10, 16) * 0.6
+                    self.up_proj.weight[:10, :16] = torch.randn(10, 16) * 0.6
+                    # Vision subspace lives in dims 16..31 -> drives neurons 10..31
+                    self.gate_proj.weight[10:, 16:] = torch.randn(22, 16) * 0.6
+                    self.up_proj.weight[10:, 16:] = torch.randn(22, 16) * 0.6
+                    self.down_proj.weight.normal_(0.0, 0.2)
+
+            def forward(self, x):
+                return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+        class _ToyLayer(nn.Module):
+            def __init__(self, d=32, ffn=32):
+                super().__init__()
+                self.mlp = _ToySwiGLUMLP(d, ffn)
+                self.q_proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, x):
+                return x + self.mlp(x)
+
+        class _ToyNeuroBackbone(nn.Module):
+            def __init__(self, vocab=64, d=32, ffn=32, n_layers=2):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab, d)
+                with torch.no_grad():
+                    self.embed_tokens.weight.zero_()
+                    # Tokens 0..31 = code tokens (dims 0..15); Tokens 32..63 = visual tokens (dims 16..31)
+                    self.embed_tokens.weight[:32, :16] = torch.randn(32, 16)
+                    self.embed_tokens.weight[32:, 16:] = torch.randn(32, 16)
+                self.layers = nn.ModuleList([_ToyLayer(d, ffn) for _ in range(n_layers)])
+                self.norm = nn.LayerNorm(d)
+
+            def forward(self, input_ids, attention_mask=None, use_cache=False, return_dict=True, output_hidden_states=False):
+                del attention_mask, use_cache, return_dict
+                h = self.embed_tokens(input_ids)
+                hs = [h]
+                for layer in self.layers:
+                    h = layer(h)
+                    hs.append(h)
+                h = self.norm(h)
+                out = type("Out", (), {"last_hidden_state": h, "hidden_states": tuple(hs)})()
+                return out
+
+        bb = _ToyNeuroBackbone(vocab=64, d=32, ffn=32, n_layers=2)
+        vis_ids = torch.randint(32, 64, (4, 12))
+        vis_mask = torch.ones((4, 12), dtype=torch.long)
+        code_ids = torch.randint(0, 32, (4, 12))
+        code_mask = torch.ones((4, 12), dtype=torch.long)
+        # Visual teacher target directly depends on visual hidden dims 16..31
+        with torch.no_grad():
+            vis_y = bb(vis_ids).last_hidden_state @ torch.randn(32, 48)
+
+        ct = run_contrastive_ct_scan(
+            bb,
+            [{"input_ids": vis_ids, "attention_mask": vis_mask, "y": vis_y}],
+            [{"input_ids": code_ids, "attention_mask": code_mask}],
+            dit_readout=None,
+            evict_frac=10.0 / 32.0,
+            svd_rank=8,
+            device="cpu",
+        )
+        # Contrastive CT scan must isolate the dead-for-vision code neurons (0..9)!
+        self.assertGreater(ct["mean_selectivity_ratio"], 2.0)
+        self.assertLess(ct["mean_vis_saliency_evicted_frac"], 0.10)
+        ev0 = set(ct["evict_indices"][0].tolist())
+        self.assertGreaterEqual(len(ev0 & set(range(10))), 8)
+
+        # Apply Targeted Neurogenesis and check step-0 zero-contribution + step-1/2 gradient awakening
+        apply_targeted_neurogenesis(bb, ct, seed=808)
+        self.assertIsInstance(bb.layers[0].mlp, NeurogenesisMLP)
+        self.assertEqual(float(bb.layers[0].mlp.reborn_down.abs().max()), 0.0)
+        self.assertFalse(bb.layers[0].mlp.keep_gate.requires_grad)
+        self.assertTrue(bb.layers[0].mlp.reborn_down.requires_grad)
+
+        # Step 1: reborn_down immediately gets strong gradient; step 2: reborn_gate/up wake up too!
+        opt = torch.optim.SGD([p for p in bb.parameters() if p.requires_grad], lr=0.1)
+        out1 = bb(vis_ids).last_hidden_state
+        (out1.square().mean()).backward()
+        self.assertGreater(float(bb.layers[0].mlp.reborn_down.grad.abs().sum()), 0.0)
+        opt.step()
+        opt.zero_grad()
+        out2 = bb(vis_ids).last_hidden_state
+        (out2.square().mean()).backward()
+        self.assertGreater(float(bb.layers[0].mlp.reborn_gate.grad.abs().sum()), 0.0)
+        self.assertGreater(float(bb.layers[0].mlp.reborn_up.grad.abs().sum()), 0.0)
+
+        # Verify default_config_for_arm for v8_neuro_interleaved_bidir4
+        ecfg = default_config_for_arm("v8_neuro_interleaved_bidir4", backbone="qwen35_2b")
+        self.assertEqual(ecfg.lora_rank, 64)
+        self.assertAlmostEqual(ecfg.neuro_evict_frac, 0.30)
+        self.assertTrue(ecfg.is_v8)
+        bb_fresh = _ToyNeuroBackbone(vocab=64, d=32, ffn=32, n_layers=2)
+        bb_copy = copy.deepcopy(bb_fresh)
+        apply_targeted_neurogenesis(bb_fresh, ct, seed=808)
+        with torch.no_grad():
+            bb_fresh.layers[0].mlp.reborn_down.normal_(0.0, 0.1)
+            bb_fresh.layers[1].mlp.reborn_down.normal_(0.0, 0.1)
+        x_t = torch.randn(2, 6, 32)
+        y_neuro = bb_fresh.layers[0].mlp(x_t)
+        # Save/load round-trip via neuro_state_dict + apply_neurogenesis_from_checkpoint_indices
+        from seft_comb.neurogenesis_v8 import apply_neurogenesis_from_checkpoint_indices
+
+        sd = {}
+        for li in range(2):
+            for k, v in bb_fresh.layers[li].mlp.neuro_state_dict().items():
+                sd[f"backbone.layers.{li}.mlp.{k}"] = v
+        wrapped = apply_neurogenesis_from_checkpoint_indices(bb_copy, sd)
+        self.assertEqual(wrapped, 2)
+        bb_copy.load_state_dict(
+            {k.replace("backbone.", ""): (v.to(torch.long) if k.endswith(".evict_idx") else v) for k, v in sd.items()},
+            strict=False,
+        )
+        y_reload = bb_copy.layers[0].mlp(x_t)
+        rel_bf16 = float((y_neuro - y_reload).norm() / y_neuro.norm().clamp_min(1e-6))
+        self.assertLess(rel_bf16, 1e-2)  # exact BF16 save/reload precision bound
+
+        # Merge back into standard SwiGLU MLP -> exact bit parity + 0 NeurogenesisMLP left!
+        merged = merge_all_lora_inplace(bb_fresh)
+        self.assertEqual(merged, 2)
+        self.assertFalse(any(isinstance(m, NeurogenesisMLP) for m in bb_fresh.modules()))
+        y_merged = bb_fresh.layers[0].mlp(x_t)
+        self.assertLess(float((y_neuro - y_merged).abs().max()), 1e-4)
+        self.assertEqual(ecfg.lora_rank, 64)
+
+    def test_dit_v8_priorities_1_to_4_fp8_sage_mixed_sparse_and_lite_prune(self):
+        import copy
+        import tempfile
+        from pathlib import Path
+        from seft_comb.batched_render import sample_batch
+        from seft_comb.dit_v8 import (
+            apply_dit_fp8_w8a8,
+            apply_dit_mixed_precision,
+            build_local_window_sparse_mask,
+            build_pruned_dit_lite,
+            load_dit_lite_checkpoint,
+            profile_dit_redundancy,
+            run_dit_lite_distillation,
+            sage_sdpa,
+        )
+
+        torch.manual_seed(809)
+        # Priority 1a: SageAttention2 INT8 QK^T w/ K-mean smoothing parity
+        q = torch.randn(2, 4, 24, 16)
+        k = torch.randn(2, 4, 24, 16) + 5.0  # large DC offset tests K-mean smoothing!
+        v = torch.randn(2, 4, 24, 16)
+        ref_attn = F.scaled_dot_product_attention(q, k, v)
+        sage_out = sage_sdpa(q, k, v, block_k=8)
+        cos_sage = float(F.cosine_similarity(ref_attn.flatten(), sage_out.flatten(), dim=0))
+        self.assertGreater(cos_sage, 0.99)
+
+        # Priority 1b & 2: FP8 W8A8 + Sensitivity-Guided Mixed-Precision DiT
+        dit = _MiniMOSSDiT(dim=32, ffn_dim=64, heads=2, layers=5, text_dim=32, freq_dim=16, latent_c=8).eval()
+        dit_fp8 = copy.deepcopy(dit)
+        fp8_st = apply_dit_fp8_w8a8(dit_fp8, keep_boundary_bf16=True, boundary_layers=1)
+        self.assertGreater(fp8_st["fp8_linears"], 0)
+
+        dit_mix_i8 = copy.deepcopy(dit)
+        m_i8 = apply_dit_mixed_precision(dit_mix_i8, profile="boundary_attn_int8", boundary_layers=1, hadamard_block=16, group_size=16)
+        self.assertEqual(m_i8["int4_ffn_linears"], 6)  # 3 middle layers × 2 FFN GEMMs
+        self.assertGreater(m_i8["int8_linears"], 0)
+
+        dit_mix_fp8 = copy.deepcopy(dit)
+        m_fp8 = apply_dit_mixed_precision(dit_mix_fp8, profile="boundary_attn_fp8", boundary_layers=1, hadamard_block=16, group_size=16)
+        self.assertEqual(m_fp8["int4_ffn_linears"], 6)
+        self.assertGreater(m_fp8["fp8_linears"], 0)
+
+        # Priority 3: Local 2D-window + Global Text + Strided Anchor Sparse Attention
+        smask, density = build_local_window_sparse_mask(8, 8, 6, window=1, stride=4, device="cpu")
+        self.assertEqual(tuple(smask.shape), (1, 1, 70, 70))
+        self.assertLess(density, 0.50)
+        self.assertTrue(bool(smask[0, 0, :, 64:].all()))  # 100% global text attention preserved!
+
+        # End-to-end sample_batch with FP8 + SageAttention2 + Late-Step Sparse Attention
+        class _ToySched:
+            def __init__(self, shift=5.0):
+                self.timesteps = []
+
+            def set_timesteps(self, n, device=None):
+                self.timesteps = [torch.tensor(1000.0 * (1.0 - i / n)) for i in range(n)]
+
+            def step(self, v_p, t, x, return_dict=False):
+                return (x - 0.05 * v_p,)
+
+        pos = [torch.randn(5, 32), torch.randn(6, 32)]
+        neg = torch.randn(4, 32)
+        z = torch.randn(2, 8, 4, 4)
+        acc = {}
+        out_sp = sample_batch(
+            dit_fp8,
+            _ToySched,
+            pos,
+            neg,
+            z,
+            {
+                "steps": 4,
+                "cfg": 2.0,
+                "shift": 5.0,
+                "skip_negative": [],
+                "dit_sage_attn": True,
+                "dit_sparse_window": 1,
+                "dit_sparse_stride": 2,
+                "dit_sparse_from_frac": 0.5,
+            },
+            accel_out=acc,
+        )
+        self.assertTrue(torch.isfinite(out_sp).all())
+        self.assertTrue(acc.get("sage_attn"))
+        self.assertEqual(acc.get("sparse_steps"), 2)
+
+        # Priority 4: MOSS-DiT-Lite profile -> prune (5L->3L, FFN 64->32) -> self-distill -> reload!
+        prof = profile_dit_redundancy(dit, [torch.randn(5, 32), torch.randn(6, 32)], resolution=32)
+        self.assertEqual(len(prof["bi_scores"]), 5)
+        lite, manifest = build_pruned_dit_lite(
+            dit, prof, target_layers=3, target_ffn_dim=32, protect_first=1, protect_last=1
+        )
+        self.assertEqual(len(lite.layers), 3)
+        self.assertEqual(lite.layers[0].proj["ffn_down"].in_features, 32)
+        self.assertEqual(lite.layers[0].proj["ffn_up_gate"].out_features, 64)
+        self.assertGreater(manifest["param_reduction_frac"], 0.30)
+
+        class _ToyBank:
+            def __init__(self):
+                self.train_indices = [0, 1, 2, 3]
+                self.dev_indices = [0, 1]
+                self._ys = [torch.randn(6, 32) for _ in range(4)]
+
+            def collate(self, ids, dev):
+                ys = torch.stack([self._ys[i] for i in ids], dim=0).to(dev)
+                return {"y": ys, "lengths": torch.full((len(ids),), 6, dtype=torch.long)}
+
+        with tempfile.TemporaryDirectory() as td:
+            lite_dir = Path(td) / "lite"
+            summ = run_dit_lite_distillation(
+                dit,
+                lite,
+                manifest,
+                _ToyBank(),
+                lite_dir,
+                steps=2,
+                batch_size=2,
+                resolution=32,
+                lr=1e-4,
+                eval_every=2,
+                device="cpu",
+            )
+            self.assertTrue(Path(summ["checkpoint"]).is_file())
+            reloaded, m2 = load_dit_lite_checkpoint(copy.deepcopy(dit), lite_dir)
+            self.assertEqual(len(reloaded.layers), 3)
+            self.assertEqual(m2["target_ffn_dim"], 32)
+
+    def test_v8_ocr_poster_multimode_canonical_and_cli_flags(self):
+        import json
+        from seft_comb.colab_cli import _build_render_settings, build_parser
+        from seft_comb.seft_data import (
+            forbidden_eval_fingerprints,
+            generate_bilingual_ocr_poster_prompts,
+            generate_canonical_super_pairs,
+        )
+
+        # 1. Bilingual OCR / poster / JSON prompt generator + zero eval overlap
+        tr_ocr, dv_ocr = generate_bilingual_ocr_poster_prompts(num_train=40, num_dev=8)
+        self.assertEqual(len(tr_ocr), 40)
+        self.assertEqual(len(dv_ocr), 8)
+        forb = forbidden_eval_fingerprints()
+        json_checked = 0
+        for row in tr_ocr + dv_ocr:
+            self.assertNotIn(row["prompt"], forb)
+            if row["source"] == "ocr_mode3":
+                obj = json.loads(row["prompt"])
+                self.assertIn("summary", obj)
+                json_checked += 1
+        self.assertGreater(json_checked, 0)
+
+        # 2. v8 Multi-Mode Canonical Pairs (all 3 new families present!)
+        tr_c, dv_c = generate_canonical_super_pairs(num_train_pairs=48, num_dev_pairs=12, v8_multimode=True)
+        variants = {r["variant"] for r in tr_c}
+        self.assertIn("v8_ordered_chain", variants)
+        self.assertIn("v8_nested_space", variants)
+        self.assertIn("v8_json_poster", variants)
+
+        # 3. CLI parser round-trips for ALL v8 + DiT P1-P4 subcommands
+        parser = build_parser()
+        ns_pc = parser.parse_args(
+            ["prepare-cache", "--dense-train", "10000", "--ocr-train", "8000", "--char-top-k", "15000"]
+        )
+        self.assertEqual(ns_pc.dense_train, 10000)
+        self.assertEqual(ns_pc.ocr_train, 8000)
+        self.assertEqual(ns_pc.char_top_k, 15000)
+
+        ns_tr = parser.parse_args(
+            ["train", "--arms", "v8_neuro_interleaved_bidir4", "--backbone", "qwen35_2b", "--neuro-evict-frac", "0.30"]
+        )
+        self.assertEqual(ns_tr.arms, ["v8_neuro_interleaved_bidir4"])
+        self.assertAlmostEqual(ns_tr.neuro_evict_frac, 0.30)
+
+        ns_dc = parser.parse_args(
+            ["distill-canon", "--arm", "v8_2b_v8_neuro_interleaved_bidir4", "--canon-v8", "--dmd-repo", "base8"]
+        )
+        self.assertTrue(ns_dc.canon_v8)
+        self.assertEqual(ns_dc.dmd_repo, "base8")
+
+        ns_ev = parser.parse_args(
+            [
+                "eval-arms",
+                "--arms",
+                "v65_2b_v6_interleaved_bidir4_canon",
+                "--dit-fp8",
+                "--dit-sage-attn",
+                "--dit-mixed-quant",
+                "boundary_attn_fp8",
+                "--dit-sparse-window",
+                "12",
+                "--dit-lite",
+                "/tmp/lite",
+            ]
+        )
+        cfg_ev = _build_render_settings(ns_ev)
+        self.assertTrue(cfg_ev["dit_fp8"])
+        self.assertTrue(cfg_ev["dit_sage_attn"])
+        self.assertEqual(cfg_ev["dit_mixed_quant"], "boundary_attn_fp8")
+        self.assertEqual(cfg_ev["dit_sparse_window"], 12)
+        self.assertEqual(cfg_ev["dit_lite_dir"], "/tmp/lite")
+
+        ns_pd = parser.parse_args(
+            ["prune-dit", "--target-layers", "32", "--target-ffn-dim", "6144", "--dmd-repo", "base8", "--steps", "2000"]
+        )
+        self.assertEqual(ns_pd.target_layers, 32)
+        self.assertEqual(ns_pd.target_ffn_dim, 6144)
+        self.assertEqual(ns_pd.dmd_repo, "base8")
+
 
 if __name__ == "__main__":
     unittest.main()

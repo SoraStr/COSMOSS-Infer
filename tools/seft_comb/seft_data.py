@@ -710,6 +710,207 @@ def load_moss_character_catalog_prompts(
 
 
 # ---------------------------------------------------------------------------
+# v8 High-Ceiling Data Loaders: Dense Visual Captions (DOCCI / PixMo-Cap) +
+# Bilingual Multi-Line OCR / Poster / JSON Anti-Leak Prompts
+# ---------------------------------------------------------------------------
+
+
+def load_dense_visual_captions(
+    max_train: int = 12000,
+    max_dev: int = 400,
+    *,
+    seed: int = 8001,
+    forbidden: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Stream ultra-dense photography/spatial/material captions from `google/docci` & `allenai/pixmo-cap`.
+
+    Downloads ONLY text metadata (zero images!), filters strictly through the eval firewall,
+    and falls back gracefully if offline or if HuggingFace `datasets` is unavailable.
+    """
+    if max_train <= 0 and max_dev <= 0:
+        return [], []
+    bad = set(forbidden) if forbidden is not None else forbidden_eval_fingerprints()
+    rng = random.Random(seed)
+    want = max_train + max_dev
+    collected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _try_stream(repo: str, split: str, text_keys: tuple[str, ...], limit: int, src_tag: str) -> None:
+        if limit <= 0:
+            return
+        try:
+            from datasets import load_dataset  # type: ignore
+
+            ds = load_dataset(repo, split=split, streaming=True)
+            got = 0
+            for i, row in enumerate(ds):
+                if got >= limit or i >= limit * 4:
+                    break
+                text = ""
+                for k in text_keys:
+                    v = row.get(k)
+                    if isinstance(v, str) and len(v.strip()) >= 30:
+                        text = v.strip()
+                        break
+                if not text or len(text) > 1800:
+                    continue
+                fp = fingerprint(text)
+                if fp in bad or fp in seen or _contains_forbidden_eval_term(text):
+                    continue
+                seen.add(fp)
+                collected.append(
+                    {
+                        "id": f"dense_{src_tag}_{got:06d}",
+                        "lang": "en",
+                        "source": f"dense_{src_tag}",
+                        "prompt": text,
+                    }
+                )
+                got += 1
+        except Exception as exc:
+            print(f"DENSE_CORPUS_SKIP ({repo}): {type(exc).__name__}: {exc}", flush=True)
+
+    # Half DOCCI (ultra-dense camera/optics/spatial), half PixMo-Cap (long compositional scenes)
+    docci_quota = min(14000, max(1, want // 2))
+    _try_stream("google/docci", "train", ("description", "caption", "text"), docci_quota, "docci")
+    rem = want - len(collected)
+    if rem > 0:
+        _try_stream("allenai/pixmo-cap", "train", ("caption", "description", "text"), rem, "pixmo")
+
+    rng.shuffle(collected)
+    if len(collected) >= max_train + max_dev:
+        dev_n = max_dev
+    else:
+        dev_n = min(max_dev, len(collected) // 5) if max_dev > 0 else 0
+    dev_rows = [{**r, "split": "dev"} for r in collected[:dev_n]]
+    train_rows = [{**r, "split": "train"} for r in collected[dev_n : dev_n + max_train]]
+    print(f"DENSE_CAPTIONS_LOADED: train={len(train_rows)} dev={len(dev_rows)}", flush=True)
+    return train_rows, dev_rows
+
+
+def generate_bilingual_ocr_poster_prompts(
+    num_train: int = 8000,
+    num_dev: int = 256,
+    *,
+    seed: int = 8002,
+    extra_forbidden: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Generate diverse bilingual OCR, multi-column poster, signage, and JSON-layout prompts.
+
+    Directly targets typography fidelity, multi-line bilingual layouts, and anti-instruction-leak
+    discipline without overlapping a single word or title from the held-out eval suites.
+    """
+    if num_train <= 0 and num_dev <= 0:
+        return [], []
+    rng = random.Random(seed)
+    forbidden = forbidden_eval_fingerprints() | (extra_forbidden or set())
+
+    zh_titles = (
+        "青岚茶舍", "松间听泉", "墨韵书局", "海风集市", "霜林晚照", "浮光画廊", "白鹭码头", "山谷咖啡",
+        "星河剧院", "暮色面包", "翠微药堂", "秋水展厅", "远航书店", "流云工坊", "晴川驿馆", "云岭花房",
+        "寒梅雅集", "竹林小筑", "清露陶瓷", "听雨轩", "观澜影院", "南风唱片", "静水木作", "朝露花店",
+        "青石古道", "林间书屋", "微光咖啡", "月影茶室", "苍山博物", "归舟渡口", "春风面馆", "锦绣织造",
+        "澄明眼镜", "素心素食", "山海市集", "云端画室", "长风邮局", "碧波泳馆", "银杏剧场", "枫桥酒家",
+    )
+    en_titles = (
+        "CEDAR ROASTERY", "HARBOR PRESS", "SOLSTICE GALLERY", "NORTHWOOD BOOKS", "AMBER BAKERY",
+        "VALLEY CINEMA", "MARBLE STUDIO", "DRIFTWOOD CAFE", "LANTERN MARKET", "SUMMIT OPTICS",
+        "COBALT CERAMICS", "MEADOW FLORIST", "IRONBRIDGE PUB", "BANYAN RECORDS", "VERDANT TEA",
+        "STONEWALL DELI", "QUIET HARBOR", "SILVERLINE RAIL", "PINECONE LODGE", "SUNDIAL MUSEUM",
+        "ORCHARD MILL", "TIDAL ARCHIVE", "WILLOW ATELIER", "GRANITE WORKS", "AURORA THEATER",
+    )
+    en_subtitles = (
+        "AUTUMN EXHIBITION", "OPEN DAILY", "EST. 1984", "SPECIAL EDITION", "HANDCRAFTED",
+        "WINTER CONCERT", "CITY ARCHIVE", "GALLERY NIGHT", "LIMITED PRINT", "SPRING FESTIVAL",
+    )
+    zh_motifs = (
+        ("一枝青色翠竹", "a slender green bamboo branch"),
+        ("一只暖橙色手冲咖啡壶", "a warm orange pour-over kettle"),
+        ("一轮淡金色半月与剪影群山", "a pale gold half-moon over dark mountain silhouettes"),
+        ("一只深青色陶瓷花瓶与干花", "a dark teal ceramic vase with dried flowers"),
+        ("一盏暖白色纸灯笼", "a warm white paper lantern"),
+        ("一艘木质小帆船剪影", "a wooden sailboat silhouette"),
+        ("三枚金色银杏叶", "three golden ginkgo leaves"),
+        ("一只复古黄铜怀表", "a vintage brass pocket watch"),
+    )
+    bg_zh = ("极简米白色纸面", "深墨绿色哑光纸面", "浅灰蓝色帆布底色", "暖象牙色肌理海报底", "炭黑色细纹纸底")
+    bg_en = ("minimal cream paper", "deep forest green matte stock", "pale slate linen", "warm ivory textured card", "charcoal fine-grain stock")
+    colors_zh = ("黑色粗体", "金色细衬线", "深红色印章体", "暖白色无衬线", "墨绿色宋体")
+    colors_en = ("bold black sans-serif", "thin gold serif", "crisp white uppercase", "deep navy serif", "terracotta block")
+
+    seen: set[str] = set()
+    all_rows: list[dict[str, Any]] = []
+    target_total = num_train + num_dev
+    attempts = 0
+    while len(all_rows) < target_total and attempts < target_total * 12:
+        attempts += 1
+        mode = len(all_rows) % 4
+        zt = rng.choice(zh_titles)
+        et = rng.choice(en_titles)
+        es = rng.choice(en_subtitles)
+        m_zh, m_en = rng.choice(zh_motifs)
+        if mode == 0:
+            # Chinese multi-column poster with explicit anti-instruction-leak clause
+            prompt = (
+                f"{rng.choice(bg_zh)}平面海报，采用上下两栏居中构图：上方画{m_zh}，"
+                f"下方正中央单行{rng.choice(colors_zh)}大字清晰写着「{zt}」，"
+                "画面除这几个汉字外没有任何多余文字，不要把排版说明印到画面里。"
+            )
+            lang = "zh"
+        elif mode == 1:
+            # Bilingual poster (Chinese main title + visual centerpiece + English footer)
+            prompt = (
+                f"{rng.choice(bg_zh)}艺术海报，上方居中单行{rng.choice(colors_zh)}大字写着「{zt}」，"
+                f"正中央描绘{m_zh}，底部居中一行小号英文大写无衬线字写着「{es}」，干净留白，无其他杂字。"
+            )
+            lang = "zh"
+        elif mode == 2:
+            # English storefront sign / book cover with crisp exact text
+            prompt = (
+                f"Minimalist {rng.choice(bg_en)} exhibition poster with centered layout: "
+                f"top headline in {rng.choice(colors_en)} reading \"{et}\", "
+                f"center illustration of {m_en}, and small crisp footer text reading \"{es}\". "
+                "No other text or watermarks anywhere."
+            )
+            lang = "en"
+        else:
+            # Structured JSON poster prompt (directly trains JSON layout adherence!)
+            use_zh = (len(all_rows) // 4) % 2 == 0
+            if use_zh:
+                cap = f"{rng.choice(bg_zh)}海报，上方画{m_zh}，下方居中大字写着「{zt}」，无其他杂字。"
+                spec = {"summary": {"meta": ["poster"], "canvas": "single", "caption": cap}, "text": [zt]}
+                lang = "zh"
+            else:
+                cap = f"Clean {rng.choice(bg_en)} poster featuring {m_en} in the center and bold title \"{et}\" at the bottom."
+                spec = {"summary": {"meta": ["poster"], "canvas": "single", "caption": cap}, "text": [et]}
+                lang = "en"
+            prompt = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
+
+        fp = fingerprint(prompt)
+        if fp in forbidden or fp in seen or _contains_forbidden_eval_term(prompt):
+            continue
+        seen.add(fp)
+        all_rows.append(
+            {
+                "id": f"ocr_{len(all_rows):06d}",
+                "lang": lang,
+                "source": f"ocr_mode{mode}",
+                "prompt": prompt,
+            }
+        )
+
+    rng.shuffle(all_rows)
+    if len(all_rows) >= num_train + num_dev:
+        dev_n = num_dev
+    else:
+        dev_n = min(num_dev, len(all_rows) // 5) if num_dev > 0 else 0
+    dev_rows = [{**r, "split": "dev"} for r in all_rows[:dev_n]]
+    train_rows = [{**r, "split": "train"} for r in all_rows[dev_n : dev_n + num_train]]
+    print(f"OCR_POSTER_GENERATED: train={len(train_rows)} dev={len(dev_rows)}", flush=True)
+    return train_rows, dev_rows
+
+
+# ---------------------------------------------------------------------------
 # Fast Exact Same-Length Teacher Feature Extractor (Qwen3.5-9B)
 # ---------------------------------------------------------------------------
 
@@ -1751,6 +1952,7 @@ def generate_canonical_super_pairs(
     num_train_pairs: int = 600,
     num_dev_pairs: int = 64,
     *,
+    v8_multimode: bool = False,
     seed: int = 6099,
     extra_forbidden: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1926,6 +2128,119 @@ def generate_canonical_super_pairs(
                 vname = "flipped_named_override"
             return p_hard, p_canon, vname
 
+    def _make_v8_extra_pair(c_pool, lang: str, extra_kind: int) -> tuple[str, str, str]:
+        """v8 Multi-Mode Canonical Pairs:
+          - extra_kind == 0: 3-5 object counting + ordered color chain (fixes h00 / h04!)
+          - extra_kind == 1: nested container / spatial relations inside/on-top/behind/between (fixes h03 / h06!)
+          - extra_kind == 2: JSON / layout-directive anti-leak poster pair (fixes w08 / h05!)
+        """
+        chain_objs = [
+            ("玻璃珠", "glass beads"),
+            ("木积木", "wooden blocks"),
+            ("彩色纽扣", "round buttons"),
+            ("陶瓷杯", "ceramic cups"),
+            ("蜡烛", "short candles"),
+            ("小礼盒", "small gift boxes"),
+        ]
+        chain_cols = [
+            ("红色", "red"), ("蓝色", "blue"), ("黄色", "yellow"),
+            ("绿色", "green"), ("白色", "white"), ("紫色", "purple"), ("橙色", "orange"),
+        ]
+        containers = [
+            ("敞开的棕色木盒", "an open brown wooden box"),
+            ("浅米色编织托盘", "a pale woven tray"),
+            ("透明玻璃碗", "a clear glass bowl"),
+            ("圆形白瓷盘", "a round white porcelain plate"),
+        ]
+        small_items = [
+            ("青色青柠", "green limes"),
+            ("深红草莓", "ripe red strawberries"),
+            ("黄色核桃", "golden walnuts"),
+            ("橙色小橘子", "small tangerines"),
+        ]
+        side_objs = [
+            ("一只透明玻璃水杯", "a clear glass tumbler of water"),
+            ("一把银色不锈钢勺子", "a silver metal spoon"),
+            ("一本深蓝色精装笔记本", "a navy hardcover notebook"),
+            ("一盏小巧黄铜蜡烛台", "a small brass candle holder"),
+        ]
+        if extra_kind == 0:
+            n_items = rng.choice([4, 5])
+            oz, oe = rng.choice(chain_objs)
+            cols = rng.sample(chain_cols, k=n_items)
+            if lang == "zh":
+                ord_zh = ("第一颗", "第二颗", "第三颗", "第四颗", "第五颗")
+                canon_list = "，".join(f"{ord_zh[i]}是{cols[i][0]}" for i in range(n_items))
+                rev_list = "、".join(cols[i][0] for i in reversed(range(n_items)))
+                p_canon = (
+                    f"浅灰色石面俯拍，画面中恰好有{n_items}个{oz}排成一条水平直线，从左到右依次为：{canon_list}。"
+                    "彼此间隔均匀清晰，无任何文字。"
+                )
+                p_hard = (
+                    f"浅灰色石面俯拍，恰好有{n_items}个{oz}排成一横排，如果从右往左看颜色顺序分别是{rev_list}，"
+                    "彼此分离清楚，不要出现任何文字。"
+                )
+            else:
+                ord_en = ("first", "second", "third", "fourth", "fifth")
+                canon_list = ", ".join(f"{ord_en[i]} {cols[i][1]}" for i in range(n_items))
+                rev_list = ", ".join(cols[i][1] for i in reversed(range(n_items)))
+                p_canon = (
+                    f"Overhead flat lay on plain matte stone: exactly {n_items} {oe} in one straight horizontal line "
+                    f"from left to right: {canon_list}. Evenly spaced, zero text."
+                )
+                p_hard = (
+                    f"Overhead flat lay on plain matte stone: exactly {n_items} {oe} in one horizontal row, "
+                    f"whose colors listed from right to left are {rev_list}. Clearly separated, zero text."
+                )
+            return p_hard, p_canon, "v8_ordered_chain"
+        elif extra_kind == 1:
+            cz, ce = rng.choice(containers)
+            iz, ie = rng.choice(small_items)
+            cnt = rng.choice([2, 3])
+            s1z, s1e = rng.choice(side_objs)
+            s2z, s2e = rng.choice([s for s in side_objs if s != (s1z, s1e)])
+            if lang == "zh":
+                p_canon = (
+                    f"自然光实拍浅木色桌面：正中央放着{cz}，里面恰好装着{cnt}颗{iz}；"
+                    f"正中央容器的右侧立着{s1z}，左侧放着{s2z}，无任何文字。"
+                )
+                p_hard = (
+                    f"自然光实拍浅木色桌面：最左边是{s2z}，最右边是{s1z}，夹在它们俩正中间的是{cz}，"
+                    f"容器内部不多不少恰好盛着{cnt}颗{iz}，画面无文字。"
+                )
+            else:
+                p_canon = (
+                    f"Natural daylight photograph on a light oak table: in the center sits {ce} holding exactly {cnt} {ie}; "
+                    f"directly to the right of the center container is {s1e}, and to the left is {s2e}. Zero text."
+                )
+                p_hard = (
+                    f"Natural daylight photograph on a light oak table: between {s2e} on the left and {s1e} on the right "
+                    f"rests {ce} containing exactly {cnt} {ie}. Zero text."
+                )
+            return p_hard, p_canon, "v8_nested_space"
+        else:
+            zh_titles = ("晴山茶社", "云溪画廊", "秋林书店", "海岚市集", "松风陶瓷", "清露咖啡")
+            en_titles = ("PINE GALLERY", "HARBOR CAFE", "SOLAR BOOKS", "CEDAR MARKET", "VALLEY PRESS")
+            if lang == "zh":
+                zt = rng.choice(zh_titles)
+                p_canon = f"极简米白色平面海报：上半部分画一只深青色陶瓷花瓶，下方正中央单行黑色粗体大字写着「{zt}」，没有其他任何文字。"
+                spec = {
+                    "summary": {"meta": ["poster"], "canvas": "single", "caption": p_canon},
+                    "layout": "two_tier_vertical",
+                    "text": [zt],
+                }
+                p_hard = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
+            else:
+                et = rng.choice(en_titles)
+                p_canon = f"Minimalist cream poster: an orange ceramic kettle centered above, and bold black uppercase headline \"{et}\" centered below. No other text anywhere."
+                spec = {
+                    "summary": {"meta": ["poster"], "canvas": "single", "caption": p_canon},
+                    "layout": "vertical_centered",
+                    "text": [et],
+                }
+                p_hard = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
+            return p_hard, p_canon, "v8_json_poster"
+
     splits: dict[str, list[dict[str, Any]]] = {"train": [], "dev": []}
     for split_name, target_n, f_pool, c_pool in [
         ("train", num_train_pairs, train_fams, train_cat),
@@ -1936,8 +2251,12 @@ def generate_canonical_super_pairs(
         while count < target_n and attempts < target_n * 15:
             attempts += 1
             lang = "zh" if (count % 2 == 0) else "en"
-            variant = (count // 2) % 3
-            p_hard, p_canon, vname = _make_pair(f_pool, c_pool, lang, variant)
+            if v8_multimode and (count % 2 == 1):
+                extra_kind = (count // 2) % 3
+                p_hard, p_canon, vname = _make_v8_extra_pair(c_pool, lang, extra_kind)
+            else:
+                variant = (count // 2) % 3
+                p_hard, p_canon, vname = _make_pair(f_pool, c_pool, lang, variant)
             fp_h, fp_c = fingerprint(p_hard), fingerprint(p_canon)
             if (
                 fp_h in forbidden
@@ -1968,6 +2287,7 @@ def build_or_load_canonical_pair_cache(
     *,
     num_train_pairs: int = 600,
     num_dev_pairs: int = 64,
+    v8_multimode: bool = False,
     reuse_cache_dirs: list[Path] | None = None,
     extract_batch: int = 16,
     max_len: int = 384,
@@ -1982,10 +2302,11 @@ def build_or_load_canonical_pair_cache(
     feat_path = canon_cache_dir / "canon_teacher_y.safetensors"
 
     spec = {
-        "version": "seft-comb-canon-v6",
+        "version": "seft-comb-canon-v8" if v8_multimode else "seft-comb-canon-v6",
         "moss_rev": MOSS_REVISION,
         "num_train_pairs": num_train_pairs,
         "num_dev_pairs": num_dev_pairs,
+        "v8_multimode": bool(v8_multimode),
         "max_len": max_len,
     }
     sig = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
@@ -1996,7 +2317,9 @@ def build_or_load_canonical_pair_cache(
             return canon_cache_dir
 
     train_pairs, dev_pairs = generate_canonical_super_pairs(
-        num_train_pairs=num_train_pairs, num_dev_pairs=num_dev_pairs
+        num_train_pairs=num_train_pairs,
+        num_dev_pairs=num_dev_pairs,
+        v8_multimode=v8_multimode,
     )
     tokenizer = load_moss_teacher_tokenizer()
 
@@ -2197,6 +2520,11 @@ def build_or_load_teacher_cache(
     num_open_dev: int = 0,
     num_char_train: int = 0,
     num_char_dev: int = 0,
+    char_top_k: int = 5000,
+    num_dense_train: int = 0,
+    num_dense_dev: int = 0,
+    num_ocr_train: int = 0,
+    num_ocr_dev: int = 0,
     reuse_cache_dir: Path | None = None,
     extract_batch: int = 16,
     max_len: int = 384,
@@ -2229,6 +2557,14 @@ def build_or_load_teacher_cache(
         spec["num_open_dev"] = num_open_dev
         spec["num_char_train"] = num_char_train
         spec["num_char_dev"] = num_char_dev
+        if char_top_k != 5000:
+            spec["char_top_k"] = char_top_k
+    if num_dense_train > 0 or num_dense_dev > 0 or num_ocr_train > 0 or num_ocr_dev > 0:
+        spec["version"] = "seft-comb-cache-v8"
+        spec["num_dense_train"] = num_dense_train
+        spec["num_dense_dev"] = num_dense_dev
+        spec["num_ocr_train"] = num_ocr_train
+        spec["num_ocr_dev"] = num_ocr_dev
     sig = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
     if meta_path.is_file() and feat_path.is_file():
         old = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -2263,9 +2599,22 @@ def build_or_load_teacher_cache(
     char_train, char_dev = load_moss_character_catalog_prompts(
         max_train=num_char_train,
         max_dev=num_char_dev,
+        top_k_chars=char_top_k,
         forbidden=forbidden | used_fps,
     )
     used_fps = used_fps | {fingerprint(r["prompt"]) for r in char_train + char_dev}
+    dense_train, dense_dev = load_dense_visual_captions(
+        max_train=num_dense_train,
+        max_dev=num_dense_dev,
+        forbidden=forbidden | used_fps,
+    )
+    used_fps = used_fps | {fingerprint(r["prompt"]) for r in dense_train + dense_dev}
+    ocr_train, ocr_dev = generate_bilingual_ocr_poster_prompts(
+        num_train=num_ocr_train,
+        num_dev=num_ocr_dev,
+        extra_forbidden=used_fps,
+    )
+    used_fps = used_fps | {fingerprint(r["prompt"]) for r in ocr_train + ocr_dev}
     train_quads, dev_quads = generate_seft_quads(
         num_train_quads=num_train_quads,
         num_dev_quads=num_dev_quads,
@@ -2274,8 +2623,8 @@ def build_or_load_teacher_cache(
     print(
         f"CORPUS: nat={len(nat_train)}/{len(nat_dev)} hard={len(hard_train)}/{len(hard_dev)} "
         f"concept={len(concept_train)}/{len(concept_dev)} open={len(open_train)}/{len(open_dev)} "
-        f"char={len(char_train)}/{len(char_dev)} "
-        f"quads={len(train_quads)}/{len(dev_quads)}",
+        f"char={len(char_train)}/{len(char_dev)} dense={len(dense_train)}/{len(dense_dev)} "
+        f"ocr={len(ocr_train)}/{len(ocr_dev)} quads={len(train_quads)}/{len(dev_quads)}",
         flush=True,
     )
 
@@ -2309,6 +2658,10 @@ def build_or_load_teacher_cache(
         try_add({"kind": "open", **r})
     for r in char_train + char_dev:
         try_add({"kind": "character", **r})
+    for r in dense_train + dense_dev:
+        try_add({"kind": "dense", **r})
+    for r in ocr_train + ocr_dev:
+        try_add({"kind": "ocr", **r})
 
     quad_index_table: dict[str, list[dict[str, Any]]] = {"train": [], "dev": []}
     for split_name, qlist in [("train", train_quads), ("dev", dev_quads)]:

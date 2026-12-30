@@ -493,8 +493,13 @@ def load_and_apply_dmd_bundle(
     dmd_spec: str,
     *,
     lora_strength: float = 1.0,
+    apply_lora: bool = True,
 ) -> dict[str, Any]:
-    """Load an 8-step DMD bundle (`time_embedding`, `lora`, `dataspace`) and patch `dit` in-place."""
+    """Load an 8-step DMD bundle (`time_embedding`, `lora`, `dataspace`) and patch `dit` in-place.
+
+    Set `apply_lora=False` when loading a pruned `MOSS-DiT-Lite` checkpoint that already baked
+    the 8-step DMD weights during self-distillation!
+    """
     bundle_dir = resolve_dmd_bundle_dir(dmd_spec)
     device = dit.video_embedder.weight.device
     out: dict[str, Any] = {"bundle_dir": str(bundle_dir), "dmd_spec": dmd_spec}
@@ -507,7 +512,7 @@ def load_and_apply_dmd_bundle(
         )
     if te_path.is_file():
         out["time_embedding"] = load_dmd_time_embedding(te_path, device=device)
-    if lora_path.is_file():
+    if apply_lora and lora_path.is_file():
         out["lora_merge"] = merge_dmd_lora_into_dit(dit, lora_path, strength=lora_strength)
     if ds_path.is_file():
         out["dataspace"] = load_dmd_dataspace(ds_path)
@@ -684,15 +689,19 @@ def _masked_block_forward(
     rope: torch.Tensor,
     modulation: torch.Tensor,
     sdpa_mask: torch.Tensor | None,
+    *,
+    use_sage_attn: bool = False,
 ) -> torch.Tensor:
-    """Exact `_Block.forward` with optional boolean SDPA key mask [B, 1, 1, L]."""
-    if sdpa_mask is None:
+    """Exact `_Block.forward` with optional boolean SDPA mask, SageAttention2, and FP8DynamicLinear safety."""
+    raw_layer = getattr(layer, "_orig_mod", layer)
+    is_fp8_layer = hasattr(raw_layer.proj["q"], "out_dtype")
+    if sdpa_mask is None and not use_sage_attn and not is_fp8_layer:
         return layer(x, rope, modulation)
 
-    layer = getattr(layer, "_orig_mod", layer)
+    layer = raw_layer
     shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
     y = layer.norm1(x) * (1.0 + scale_a[:, None]) + shift_a[:, None]
-    dtype = layer.proj["q"].weight.dtype
+    dtype = getattr(layer.proj["q"], "out_dtype", layer.proj["q"].weight.dtype)
     y = y.to(dtype)
     q = layer.q_norm(layer.proj["q"](y).unflatten(-1, (layer.heads, -1))).flatten(2)
     k = layer.k_norm(layer.proj["k"](y).unflatten(-1, (layer.heads, -1))).flatten(2)
@@ -702,12 +711,18 @@ def _masked_block_forward(
     q_r = _rotate(q.reshape(shape), rope).transpose(1, 2).to(v.dtype)
     k_r = _rotate(k.reshape(shape), rope).transpose(1, 2).to(v.dtype)
     v_t = v.reshape(shape).transpose(1, 2)
-    attn = F.scaled_dot_product_attention(q_r, k_r, v_t, attn_mask=sdpa_mask)
+    if use_sage_attn:
+        from .dit_v8 import sage_sdpa
+
+        attn = sage_sdpa(q_r, k_r, v_t, attn_mask=sdpa_mask)
+    else:
+        attn = F.scaled_dot_product_attention(q_r, k_r, v_t, attn_mask=sdpa_mask)
     attn = attn.transpose(1, 2).flatten(2)
 
     x = x + layer.proj["o"](attn) * gate_a[:, None]
     y = layer.norm2(x) * (1.0 + scale_f[:, None]) + shift_f[:, None]
-    hidden, gate = layer.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
+    ffn_dtype = getattr(layer.proj["ffn_up_gate"], "out_dtype", dtype)
+    hidden, gate = layer.proj["ffn_up_gate"](y.to(ffn_dtype)).chunk(2, -1)
     return x + layer.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None]
 
 
@@ -739,10 +754,11 @@ def _dit_velocity_impl(
     cache_branch: str = "pos",
     step_idx: int = 0,
     total_steps: int = 20,
+    use_sage_attn: bool = False,
 ) -> torch.Tensor:
     """Shared exact DiT velocity forward supporting inference (`no_grad`), optional
     zero-training `BatchedStepCache` (FBCache / TaylorSeer 2nd-order residual extrapolation),
-    and gradient-checkpointed Frozen-DiT velocity distillation backprop into `refined_texts`.
+    SageAttention2 / sparse masks / FP8DynamicLinear, and gradient-checkpointed velocity distillation.
     """
     batch, _, height, width = latents.shape
     hw = height * width
@@ -765,7 +781,7 @@ def _dit_velocity_impl(
     if use_cache:
         assert step_cache is not None
         x0_vid = x[:, :hw].clone()
-        x = _masked_block_forward(dit.layers[0], x, rope, mod_b, sdpa_mask)
+        x = _masked_block_forward(dit.layers[0], x, rope, mod_b, sdpa_mask, use_sage_attn=use_sage_attn)
         x1_vid = x[:, :hw]
         r0 = x1_vid - x0_vid
         reused, _ = step_cache.should_reuse(cache_branch, step_idx, total_steps, r0)
@@ -777,7 +793,7 @@ def _dit_velocity_impl(
             for idx in range(1, len(dit.layers)):
                 if idx in skip_layers:
                     continue
-                x = _masked_block_forward(dit.layers[idx], x, rope, mod_b, sdpa_mask)
+                x = _masked_block_forward(dit.layers[idx], x, rope, mod_b, sdpa_mask, use_sage_attn=use_sage_attn)
             vid_out = x[:, :hw]
             step_cache.record_full(cache_branch, step_idx, r0, vid_out - x1_snap)
     else:
@@ -795,7 +811,7 @@ def _dit_velocity_impl(
                     use_reentrant=False,
                 )
             else:
-                x = _masked_block_forward(layer, x, rope, mod_b, sdpa_mask)
+                x = _masked_block_forward(layer, x, rope, mod_b, sdpa_mask, use_sage_attn=use_sage_attn)
         vid_out = x[:, :hw]
 
     x_out = dit.final_norm_video(vid_out.to(dit.final_norm_video.weight.dtype))
@@ -819,6 +835,7 @@ def dit_velocity_batch(
     cache_branch: str = "pos",
     step_idx: int = 0,
     total_steps: int = 20,
+    use_sage_attn: bool = False,
 ) -> torch.Tensor:
     """One batched velocity prediction on pre-refined text states. Returns FP32 [B, C, H, W]."""
     return _dit_velocity_impl(
@@ -835,6 +852,7 @@ def dit_velocity_batch(
         cache_branch=cache_branch,
         step_idx=step_idx,
         total_steps=total_steps,
+        use_sage_attn=use_sage_attn,
     )
 
 
@@ -922,6 +940,18 @@ def sample_batch(
 
     dmd_time_emb = dmd_bundle.get("time_embedding") if dmd_bundle else None
     dmd_ds = dmd_bundle.get("dataspace") if dmd_bundle else None
+    use_sage_attn = bool(settings.get("dit_sage_attn", False))
+    sparse_win = int(settings.get("dit_sparse_window", 0) or 0)
+    sparse_stride = int(settings.get("dit_sparse_stride", 4) or 0)
+    sparse_from_frac = float(settings.get("dit_sparse_from_frac", 0.40))
+    sparse_pos_mask: torch.Tensor | None = None
+    sparse_density = 1.0
+    if sparse_win > 0:
+        from .dit_v8 import build_local_window_sparse_mask
+
+        sparse_pos_mask, sparse_density = build_local_window_sparse_mask(
+            h, w, s_max, window=sparse_win, stride=sparse_stride, key_valid_mask=pos_mask, device=device
+        )
 
     # ---- Path A: 8-Step DataSpace DMD Sampler (CFG = 1, bit-faithful to mossimage.cpp kDataSpace) ----
     if dmd_ds is not None:
@@ -932,6 +962,7 @@ def sample_batch(
         q_mat = dmd_ds["Q"].to(device=device, dtype=torch.float32)
         z = noise_batch.to(device=device, dtype=torch.float32).clone()
         x0 = torch.zeros_like(z)
+        sparse_steps_used = 0
         for step_idx in range(n_steps):
             t_code = float(step_codes[step_idx])
             mod, head = compute_timestep_modulation(dit, t_code, device, dmd_time_emb=dmd_time_emb)
@@ -940,9 +971,22 @@ def sample_batch(
                 pos_cur = (alpha * pos_pad.float() + (1.0 - alpha) * pos_pad_low.float()).to(v_dtype)
             else:
                 pos_cur = pos_pad
+            step_frac = float(step_idx) / float(max(n_steps, 1))
+            use_sp = sparse_pos_mask is not None and step_frac >= sparse_from_frac
+            if use_sp:
+                sparse_steps_used += 1
             # Exact dataspace_mix: x_in[b, o, h, w] = z[b, o, h, w] + sum_c Q[o, c] * x0[b, c, h, w]
             x_in = z + torch.einsum("oc,bchw->bohw", q_mat, x0)
-            v_pos = dit_velocity_batch(dit, x_in, pos_cur, pos_rope, pos_mask, mod, head)
+            v_pos = dit_velocity_batch(
+                dit,
+                x_in,
+                pos_cur,
+                pos_rope,
+                sparse_pos_mask if use_sp else pos_mask,
+                mod,
+                head,
+                use_sage_attn=use_sage_attn,
+            )
             x0 = z - v_pos
         if not torch.isfinite(x0).all():
             raise RuntimeError("Non-finite latents produced during DataSpace DMD sampling")
@@ -950,12 +994,25 @@ def sample_batch(
             accel_out["dit_calls"] = accel_out.get("dit_calls", 0) + n_steps
             accel_out["sampler"] = "dataspace_dmd"
             accel_out["steps"] = n_steps
+            if use_sage_attn:
+                accel_out["sage_attn"] = True
+            if sparse_win > 0:
+                accel_out["sparse_window"] = sparse_win
+                accel_out["sparse_density"] = round(sparse_density, 4)
+                accel_out["sparse_steps"] = accel_out.get("sparse_steps", 0) + sparse_steps_used
         return x0.float().cpu().contiguous()
 
     # ---- Path B: Standard Flow-Matching Euler CFG + Optional TaylorSeer & Dynamic CFG Truncation ----
     neg_s = refined_neg.shape[0]
     neg_pad = refined_neg.to(device=device, dtype=v_dtype).unsqueeze(0).expand(b, -1, -1)
     neg_rope, _ = build_batched_rope(dit, h, w, [neg_s] * b, device, v_dtype)
+    sparse_neg_mask: torch.Tensor | None = None
+    if sparse_win > 0:
+        from .dit_v8 import build_local_window_sparse_mask
+
+        sparse_neg_mask, _ = build_local_window_sparse_mask(
+            h, w, neg_s, window=sparse_win, stride=sparse_stride, key_valid_mask=None, device=device
+        )
 
     n_steps = int(settings["steps"])
     sched = scheduler_cls(shift=settings["shift"])
@@ -983,6 +1040,7 @@ def sample_batch(
     dyn_cfg_cut = False
     cfg_trunc_steps = 0
     dyn_cfg_steps = 0
+    sparse_steps_used = 0
     cfg_ratios: list[float] = []
 
     for step_idx, t in enumerate(sched.timesteps):
@@ -996,19 +1054,23 @@ def sample_batch(
 
         step_frac = float(step_idx) / float(max(n_steps, 1))
         cfg_active = do_cfg and (cfg_trunc >= 1.0 or step_frac < cfg_trunc) and (not dyn_cfg_cut)
+        use_sp = sparse_pos_mask is not None and step_frac >= sparse_from_frac
+        if use_sp:
+            sparse_steps_used += 1
 
         v_pos = dit_velocity_batch(
             dit,
             x,
             pos_cur,
             pos_rope,
-            pos_mask,
+            sparse_pos_mask if use_sp else pos_mask,
             mod,
             head,
             step_cache=cache if cache.enabled else None,
             cache_branch="pos",
             step_idx=step_idx,
             total_steps=n_steps,
+            use_sage_attn=use_sage_attn,
         )
         if cfg_active:
             v_neg = dit_velocity_batch(
@@ -1016,7 +1078,7 @@ def sample_batch(
                 x,
                 neg_pad,
                 neg_rope,
-                None,
+                sparse_neg_mask if use_sp else None,
                 mod,
                 head,
                 skip_layers=skip_neg,
@@ -1024,6 +1086,7 @@ def sample_batch(
                 cache_branch="neg",
                 step_idx=step_idx,
                 total_steps=n_steps,
+                use_sage_attn=use_sage_attn,
             )
             delta = v_pos - v_neg
             v_cfg = v_neg + cfg * delta
@@ -1058,6 +1121,12 @@ def sample_batch(
             accel_out.setdefault("step_cache_diffs", []).extend(finite_diffs)
         accel_out["step_cache_mode"] = cache.mode
         accel_out["step_cache_threshold"] = cache.threshold if cache.enabled else 0.0
+        if use_sage_attn:
+            accel_out["sage_attn"] = True
+        if sparse_win > 0:
+            accel_out["sparse_window"] = sparse_win
+            accel_out["sparse_density"] = round(sparse_density, 4)
+            accel_out["sparse_steps"] = accel_out.get("sparse_steps", 0) + sparse_steps_used
     return x.float().cpu().contiguous()
 
 
@@ -1342,13 +1411,21 @@ def render_jobs_batched(
         print(f"RENDER_CACHE_HIT: all {len(all_jobs)} images verified in {img_dir}", flush=True)
         return stats
 
-    # Group pending jobs by rendering profile key so stock/TaylorSeer run BEFORE in-place DMD LoRA merge!
+    # Group pending jobs by rendering profile key so stock/TaylorSeer run BEFORE in-place DMD/quant patches!
     def _profile_key(arm_name: str) -> tuple:
         cfg = _cfg_for_arm(arm_name)
         return (
+            bool(cfg.get("dit_lite_dir", "")),
+            str(cfg.get("dit_lite_dir", "")),
             bool(cfg.get("dmd_repo", "")),  # False (stock/TaylorSeer) ALWAYS runs before True (DMD)!
             str(cfg.get("dmd_repo", "")),
             float(cfg.get("dmd_lora_strength", 1.0)),
+            bool(cfg.get("dit_fp8", False)),
+            str(cfg.get("dit_mixed_quant", "none")),
+            bool(cfg.get("dit_sage_attn", False)),
+            int(cfg.get("dit_sparse_window", 0) or 0),
+            int(cfg.get("dit_sparse_stride", 4) or 0),
+            float(cfg.get("dit_sparse_from_frac", 0.40)),
             int(cfg["steps"]),
             float(cfg["cfg"]),
             float(cfg.get("cfg_truncation", 1.0)),
@@ -1357,7 +1434,7 @@ def render_jobs_batched(
             str(cfg.get("step_cache", "off")),
             float(cfg.get("step_cache_threshold", 0.0)),
             int(cfg.get("taylor_order", 2)),
-            int(cfg.get("taylor_max_skip", 3)),
+            int(cfg.get("taylor_max_skip", 0) or 0),
             int(cfg.get("taylor_warmup", 3)),
         )
 
@@ -1420,7 +1497,7 @@ def render_jobs_batched(
     done = 0
     total_flash = 0
     total_masked = 0
-    active_dmd_spec: tuple[str, float] | None = None
+    active_dit_state: tuple[str, str, float, bool, str] = ("", "", 1.0, False, "none")
     active_dmd_bundle: dict[str, Any] | None = None
     profile_stats: list[dict[str, Any]] = []
 
@@ -1428,21 +1505,37 @@ def render_jobs_batched(
     for pk in sorted(profile_groups):
         p_jobs = profile_groups[pk]
         p_cfg = profile_cfg[pk]
-        dmd_repo = str(p_cfg.get("dmd_repo", ""))
+        lite_dir = str(p_cfg.get("dit_lite_dir", "") or "")
+        dmd_repo = str(p_cfg.get("dmd_repo", "") or "")
         dmd_strength = float(p_cfg.get("dmd_lora_strength", 1.0))
+        want_fp8 = bool(p_cfg.get("dit_fp8", False))
+        want_mix = str(p_cfg.get("dit_mixed_quant", "none") or "none")
+        desired_state = (lite_dir, dmd_repo, dmd_strength, want_fp8, want_mix)
 
-        if dmd_repo:
-            if active_dmd_spec != (dmd_repo, dmd_strength):
-                if active_dmd_spec is not None:
-                    # Different DMD repo requested after an earlier merge -> reload clean DiT
-                    del dit
-                    torch.cuda.empty_cache()
-                    dit = load_moss_component(api, "transformer", device="cuda")
-                    compiled_stock = False
-                active_dmd_bundle = load_and_apply_dmd_bundle(
-                    dit, dmd_repo, lora_strength=dmd_strength
+        if desired_state != active_dit_state:
+            # Reload clean DiT whenever a prior destructive patch (lite/DMD/FP8/mixed) was applied
+            if active_dit_state != ("", "", 1.0, False, "none"):
+                del dit
+                torch.cuda.empty_cache()
+                dit = load_moss_component(api, "transformer", device="cuda")
+                compiled_stock = False
+
+            if lite_dir:
+                from .dit_v8 import load_dit_lite_checkpoint
+
+                dit, lite_manifest = load_dit_lite_checkpoint(dit, Path(lite_dir))
+                print(
+                    f"DIT_LITE_LOADED: {lite_dir} | layers={len(dit.layers)}/{lite_manifest['orig_layers']} "
+                    f"| ffn={lite_manifest['target_ffn_dim']}/{lite_manifest['orig_ffn_dim']} "
+                    f"| reduction={lite_manifest['param_reduction_frac']*100:.1f}%",
+                    flush=True,
                 )
-                active_dmd_spec = (dmd_repo, dmd_strength)
+
+            if dmd_repo:
+                # Pruned MOSS-DiT-Lite trained on DMD already baked DMD LoRA into its 32 layers!
+                active_dmd_bundle = load_and_apply_dmd_bundle(
+                    dit, dmd_repo, lora_strength=dmd_strength, apply_lora=(not bool(lite_dir))
+                )
                 ds_steps = len(active_dmd_bundle.get("dataspace", {}).get("step_codes", []))
                 lm = active_dmd_bundle.get("lora_merge", {})
                 print(
@@ -1451,8 +1544,21 @@ def render_jobs_batched(
                     f"fp32_time_emb={'time_embedding' in active_dmd_bundle}",
                     flush=True,
                 )
-        else:
-            active_dmd_bundle = None
+            else:
+                active_dmd_bundle = None
+
+            if want_mix != "none":
+                from .dit_v8 import apply_dit_mixed_precision
+
+                mq_stats = apply_dit_mixed_precision(dit, profile=want_mix)
+                print(f"DIT_MIXED_QUANT_APPLIED: {mq_stats}", flush=True)
+            elif want_fp8:
+                from .dit_v8 import apply_dit_fp8_w8a8
+
+                fp8_stats = apply_dit_fp8_w8a8(dit)
+                print(f"DIT_FP8_W8A8_APPLIED: {fp8_stats}", flush=True)
+
+            active_dit_state = desired_state
 
         if compile_dit and not compiled_stock:
             try:

@@ -40,7 +40,7 @@ constexpr const char* kUsage =
     "  --recipe       int4 weights: mse (default, the format's clipping-ratio search) or rtn (absmax, faster);\n"
     "                 nvfp4 weights: gptq-mse (default), gptq, mse or rtn (bit-exact to comfy-kitchen); gptq*\n"
     "                 capture calibration Hessians with the engine on the GPU (3 built-in prompts)\n"
-    "  --keep         units kept INT8: g0.9 (default, 42 units), g0.95 (21), none, or e.g. 'b37.down,b26.o'\n"
+    "  --keep         units kept INT8: g0.9 (default, 42 units), g0.95 (21), boundary_attn (96: L0-2/39-41+Attn), none, or 'b37.down,b26.o'\n"
     "  --calib-model  the bundle (tokenizer, text encoder) gptq* calibrate with; default: the input's bundle when the\n"
     "                 input is a bundle or its transformer directory (required for a single-file input)\n"
     "  --hessians-out <file>  gptq*: capture the calibration Hessians (GPU) into <file> and stop (no -o)\n"
@@ -105,7 +105,7 @@ int cmd_quantize(const std::vector<std::string>& args) {
       if (!quant::parse_nvfp4_recipe(recipe_arg)) return bad_value(a, recipe_arg, "rtn, mse, gptq or gptq-mse");
     } else if (a == "--keep" && has_value) {
       keep_arg = args[++i];
-      if (keep_arg.empty()) return bad_value(a, keep_arg, "a preset (none, g0.9, g0.95) or a list of units");
+      if (keep_arg.empty()) return bad_value(a, keep_arg, "a preset (none, g0.9, g0.95, boundary_attn) or a list of units");
     } else if (a == "--calib-model" && has_value) {
       calib_model = path_arg(args[++i], "--calib-model");
     } else if (a == "--hessians-out" && has_value) {

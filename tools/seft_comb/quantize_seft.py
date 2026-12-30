@@ -171,11 +171,16 @@ def select_balanced_calib_quads(
 
 @torch.no_grad()
 def merge_all_lora_inplace(module: nn.Module) -> int:
-    """Fold every LoRALinear into a plain nn.Linear before INT4 quantization."""
+    """Fold every LoRALinear (and v8 NeurogenesisMLP) into plain nn.Linear before INT4 quantization."""
+    from .neurogenesis_v8 import NeurogenesisMLP
+
     count = 0
     for name, child in list(module.named_children()):
         if isinstance(child, LoRALinear):
             setattr(module, name, child.merged_linear())
+            count += 1
+        elif isinstance(child, NeurogenesisMLP):
+            setattr(module, name, child.to_standard_mlp())
             count += 1
         else:
             count += merge_all_lora_inplace(child)

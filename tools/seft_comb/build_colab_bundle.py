@@ -19,6 +19,8 @@ INCLUDE_FILES = (
     "batched_render.py",
     "vlm_judge.py",
     "comb_encoder.py",
+    "neurogenesis_v8.py",
+    "dit_v8.py",
     "liquid_h6_eval.py",
     "seft_data.py",
     "train_comb.py",

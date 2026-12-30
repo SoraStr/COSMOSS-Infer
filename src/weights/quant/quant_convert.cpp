@@ -493,6 +493,20 @@ std::vector<std::string> parse_nvfp4_keep(std::string_view spec, std::string* na
     for (std::string_view u : spec == "g0.9" ? std::span<const std::string_view>(kKeepG090) : std::span<const std::string_view>(kKeepG095)) {
       units.push_back(*study_unit_module(u));
     }
+  } else if (spec == "boundary_attn") {
+    // Priority-2 sensitivity preset: keep boundary blocks (0..2, 39..41) + all Attention qkv/o in INT8 ConvRot
+    // (96 units), placing the 72 heavy middle-layer FFNs (~57% of DiT bytes) into NVFP4.
+    label = "boundary_attn";
+    for (int b = 0; b < 42; ++b) {
+      const bool boundary = (b < 3 || b >= 39);
+      const std::string p = "layers." + std::to_string(b) + ".proj.";
+      units.push_back(p + "qkv");
+      units.push_back(p + "o");
+      if (boundary) {
+        units.push_back(p + "ffn_up_gate");
+        units.push_back(p + "ffn_down");
+      }
+    }
   } else {
     std::size_t b = 0;
     while (b <= spec.size()) {

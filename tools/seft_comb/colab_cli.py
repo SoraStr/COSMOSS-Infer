@@ -598,6 +598,14 @@ def _build_render_settings(args) -> dict[str, Any]:
         raw_skip = int(getattr(args, "taylor_max_skip", 0) or 0)
         s["taylor_max_skip"] = raw_skip if raw_skip > 0 else (2 if s["steps"] <= 25 else 3)
         s["taylor_warmup"] = int(getattr(args, "taylor_warmup", 3))
+    # DiT Priorities 1-4 (apply cleanly to BOTH 20-step Stock and 8-step DataSpace DMD!)
+    s["dit_fp8"] = bool(getattr(args, "dit_fp8", False))
+    s["dit_sage_attn"] = bool(getattr(args, "dit_sage_attn", False))
+    s["dit_mixed_quant"] = str(getattr(args, "dit_mixed_quant", "none") or "none")
+    s["dit_sparse_window"] = int(getattr(args, "dit_sparse_window", 0) or 0)
+    s["dit_sparse_stride"] = int(getattr(args, "dit_sparse_stride", 4) or 0)
+    s["dit_sparse_from_frac"] = float(getattr(args, "dit_sparse_from_frac", 0.40))
+    s["dit_lite_dir"] = str(getattr(args, "dit_lite", "") or "").strip()
     return s
 
 
@@ -643,6 +651,19 @@ def _add_render_accel_args(sp: argparse.ArgumentParser, *, with_speed_bench: boo
     sp.add_argument("--taylor-order", type=int, choices=[1, 2], default=2, help="TaylorSeer extrapolation order (1 or 2)")
     sp.add_argument("--taylor-max-skip", type=int, default=0, help="Max consecutive cached steps (0 -> auto: 2 for <=25 steps, 3 otherwise)")
     sp.add_argument("--taylor-warmup", type=int, default=3, help="Initial full DiT steps before TaylorSeer may skip")
+    # DiT Priorities 1-4 (stack cleanly on BOTH 20-step Stock AND 8-step DataSpace DMD!)
+    sp.add_argument("--dit-fp8", action="store_true", help="DiT P1: Blackwell/Ada FP8 W8A8 dynamic GEMMs (torch._scaled_mm)")
+    sp.add_argument("--dit-sage-attn", action="store_true", help="DiT P1: SageAttention2 INT8 QK^T attention w/ K-mean smoothing")
+    sp.add_argument(
+        "--dit-mixed-quant",
+        choices=["none", "boundary_attn_int8", "boundary_attn_fp8"],
+        default="none",
+        help="DiT P2: Sensitivity-guided mixed precision (L0-2/39-41 + Attn INT8/FP8, mid-36 FFNs Hadamard INT4)",
+    )
+    sp.add_argument("--dit-sparse-window", type=int, default=0, help="DiT P3: Late-step 2D local window radius in latent tokens (0=off; e.g. 12 at 1024px)")
+    sp.add_argument("--dit-sparse-stride", type=int, default=4, help="DiT P3: Global spatial anchor stride inside sparse late-step attention")
+    sp.add_argument("--dit-sparse-from-frac", type=float, default=0.40, help="DiT P3: Step fraction from which sparse local+global-text attention engages")
+    sp.add_argument("--dit-lite", default="", help="DiT P4: Path to pruned MOSS-DiT-Lite directory (prune_manifest.json + dit_lite.safetensors)")
     if with_speed_bench:
         sp.add_argument(
             "--speed-bench",
@@ -750,6 +771,11 @@ def cmd_prepare_cache(args) -> None:
         num_open_dev=getattr(args, "open_dev", 0),
         num_char_train=getattr(args, "char_train", 0),
         num_char_dev=getattr(args, "char_dev", 0),
+        char_top_k=getattr(args, "char_top_k", 5000),
+        num_dense_train=getattr(args, "dense_train", 0),
+        num_dense_dev=getattr(args, "dense_dev", 0),
+        num_ocr_train=getattr(args, "ocr_train", 0),
+        num_ocr_dev=getattr(args, "ocr_dev", 0),
         reuse_cache_dir=reuse_dir,
         extract_batch=args.extract_batch,
     )
@@ -841,8 +867,8 @@ def cmd_train(args) -> None:
 
     _, _, _, vram_gb = _gpu_capabilities()
     has_v7 = any(a.startswith("v7_") for a in args.arms)
-    has_v6 = any(a.startswith(("v6_", "v7_")) for a in args.arms)
-    has_v4 = any(a.startswith(("v4_", "v6_", "v7_")) for a in args.arms)
+    has_v6 = any(a.startswith(("v6_", "v7_", "v8_")) for a in args.arms)
+    has_v4 = any(a.startswith(("v4_", "v6_", "v7_", "v8_")) for a in args.arms)
     has_v3 = any(a.startswith("v3_") for a in args.arms)
     if args.dit_probes == 42 or (args.dit_probes == 0 and has_v4):
         probe_layers: tuple[int, ...] = (-1,)
@@ -895,13 +921,14 @@ def cmd_train(args) -> None:
     summaries = {}
     for arm in args.arms:
         arm_tag = f"{args.arm_prefix}{arm}"
-        is_v4_arm = arm.startswith(("v4_", "v6_", "v7_"))
+        is_v4_arm = arm.startswith(("v4_", "v6_", "v7_", "v8_"))
         is_v3_arm = arm.startswith("v3_")
         body_raw_end = (
             args.body_raw_end
             if args.body_raw_end >= 0.0
             else (0.25 if is_v4_arm else (0.02 if is_v3_arm else 1.0))
         )
+        eff_lora_rank = args.lora_rank if args.lora_rank > 0 else (64 if arm.startswith("v8_") else 32)
         tcfg = TrainConfig(
             arm=arm,
             backbone=args.backbone,
@@ -913,9 +940,10 @@ def cmd_train(args) -> None:
             backbone_lr=args.backbone_lr,
             seed=args.seed,
             backbone_mode=args.backbone_mode,
-            lora_rank=args.lora_rank,
-            lora_alpha=args.lora_alpha if args.lora_alpha > 0 else float(2 * args.lora_rank),
+            lora_rank=eff_lora_rank,
+            lora_alpha=args.lora_alpha if args.lora_alpha > 0 else float(2 * eff_lora_rank),
             unfreeze_from_layer=args.unfreeze_from,
+            neuro_evict_frac=float(getattr(args, "neuro_evict_frac", -1.0)),
             eval_every=args.eval_every,
             compile_head=args.compile,
             grad_checkpoint=args.grad_checkpoint,
@@ -955,7 +983,7 @@ def cmd_train(args) -> None:
             for sync_tag in tags_to_sync:
                 dst_arm = drive_ckpt / sync_tag
                 dst_arm.mkdir(parents=True, exist_ok=True)
-                for fname in ("best_delta.safetensors", "config.json", "summary.json", "history.json"):
+                for fname in ("best_delta.safetensors", "config.json", "summary.json", "history.json", "neuro_ct_scan.json"):
                     src_f = out_dir / sync_tag / fname
                     if src_f.is_file():
                         atomic_write(dst_arm / fname, lambda p, _s=src_f: p.write_bytes(_s.read_bytes()))
@@ -1014,7 +1042,7 @@ def cmd_qat(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_")) else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_", "v8_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -1159,7 +1187,7 @@ def cmd_distill_vel(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_")) else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_", "v8_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -1295,6 +1323,7 @@ def cmd_distill_canon(args) -> None:
         canon_cache_dir,
         num_train_pairs=args.canon_train_pairs,
         num_dev_pairs=args.canon_dev_pairs,
+        v8_multimode=bool(getattr(args, "canon_v8", False) or ecfg.is_v8),
         reuse_cache_dirs=reuse_dirs,
         extract_batch=args.extract_batch,
     )
@@ -1334,7 +1363,7 @@ def cmd_distill_canon(args) -> None:
     body_raw_end = (
         args.body_raw_end
         if args.body_raw_end >= 0.0
-        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_")) else 1.0))
+        else float(tr_raw.get("body_raw_end_weight", 0.25 if ecfg.arm.startswith(("v4_", "v6_", "v7_", "v8_")) else 1.0))
     )
     tcfg = TrainConfig(
         arm=ecfg.arm,
@@ -1414,6 +1443,128 @@ def cmd_distill_canon(args) -> None:
     _cleanup_gpu()
     _archive_results(out_dir, "seft-comb-train-logs.zip", Path(args.drive_root) / "seft-comb")
     print("CANON_DISTILL_SUMMARY:", canon_summary, flush=True)
+
+
+def cmd_prune_dit(args) -> None:
+    """DiT Priority 4: Build & self-distill `MOSS-DiT-Lite` (42L -> 32L, FFN 8192 -> 6144).
+
+    Works on BOTH Stock MOSS-Image DiT AND 8-step DataSpace DMD (`--dmd-repo base8` recommended:
+    prunes & recovers an 8-step 32L×6144 Lite DiT in one shot on 96 GiB Blackwell G4!).
+    """
+    from .dit_v8 import (
+        build_pruned_dit_lite,
+        profile_dit_redundancy,
+        run_dit_lite_distillation,
+    )
+    from .batched_render import refine_text_once
+
+    cache_dir = Path(args.cache_dir)
+    if not (cache_dir / "cache_meta.json").is_file():
+        found_alt = None
+        for cand in (
+            Path("/content/seft-comb-cache-v8"),
+            Path("/content/seft-comb-cache-v65"),
+            Path("/content/seft-comb-cache-dmd-anchor"),
+            Path("/content/seft-comb-cache-v6"),
+        ):
+            if (cand / "cache_meta.json").is_file():
+                found_alt = cand
+                break
+        if found_alt is not None:
+            print(f"AUTO_CACHE_FOUND: reusing teacher cache at {found_alt}", flush=True)
+            cache_dir = found_alt
+        elif int(args.auto_anchor_size) > 0:
+            n_anc = int(args.auto_anchor_size)
+            print(f"AUTO_BUILD_DIT_LITE_CACHE: building compact bilingual anchor cache ({n_anc} nat + 200 quads + 200 hard)...", flush=True)
+            build_or_load_teacher_cache(
+                cache_dir,
+                Path(args.drive_root),
+                max_nat_train=n_anc,
+                max_nat_dev=160,
+                num_train_quads=200,
+                num_dev_quads=40,
+                num_hard_train=200,
+                num_hard_dev=40,
+                extract_batch=max(16, int(args.extract_batch)),
+            )
+        else:
+            raise FileNotFoundError(f"prune-dit requires teacher cache at {cache_dir} (or --auto-anchor-size 2048)")
+
+    cache_dev = _resolve_cache_device(args.cache_device, cache_dir, max_gpu_gib=18.0)
+    bank = TeacherFeatureBank(cache_dir, device=cache_dev)
+
+    api = load_pinned_pipeline_module()
+    teacher_dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
+    dmd_repo = str(getattr(args, "dmd_repo", "") or "").strip()
+    dmd_bundle: dict[str, Any] | None = None
+    if dmd_repo:
+        dmd_bundle = load_and_apply_dmd_bundle(
+            teacher_dit, dmd_repo, lora_strength=float(getattr(args, "dmd_lora_strength", 1.0))
+        )
+        print(f"DIT_LITE_DMD_LOADED: {dmd_repo} (steps={len(dmd_bundle.get('dataspace', {}).get('step_codes', []))})", flush=True)
+
+    # Profile BI + FFN saliency on 24 balanced prompts from bank
+    prof_ids = list(bank.train_indices[: min(24, len(bank.train_indices))])
+    h = args.resolution // 16
+    refined_prof: list[torch.Tensor] = []
+    with torch.no_grad():
+        for idx in prof_ids:
+            bt = bank.collate([idx], torch.device("cuda"))
+            L = int(bt["lengths"][0].item())
+            refined_prof.append(refine_text_once(teacher_dit, bt["y"][0, :L], h, h))
+    prof = profile_dit_redundancy(
+        teacher_dit, refined_prof, dmd_bundle=dmd_bundle, resolution=args.resolution, seed=args.seed
+    )
+    del refined_prof
+
+    student_dit, manifest = build_pruned_dit_lite(
+        teacher_dit,
+        prof,
+        target_layers=args.target_layers,
+        target_ffn_dim=args.target_ffn_dim,
+        protect_first=args.protect_first,
+        protect_last=args.protect_last,
+    )
+    print(
+        f"DIT_LITE_PRUNED: layers {manifest['orig_layers']}->{len(manifest['keep_layers'])} "
+        f"(dropped={manifest['dropped_layers']}), ffn {manifest['orig_ffn_dim']}->{manifest['target_ffn_dim']}, "
+        f"params {manifest['orig_params']/1e9:.2f}B->{manifest['lite_params']/1e9:.2f}B "
+        f"(-{manifest['param_reduction_frac']*100:.1f}%)",
+        flush=True,
+    )
+
+    out_dir = Path(args.work_dir) / "dit_lite" / args.lite_name
+    summary = run_dit_lite_distillation(
+        teacher_dit,
+        student_dit,
+        manifest,
+        bank,
+        out_dir,
+        dmd_bundle=dmd_bundle,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        resolution=args.resolution,
+        lr=args.lr,
+        w_vel=args.w_vel,
+        w_hidden=args.w_hidden,
+        eval_every=args.eval_every,
+        seed=args.seed,
+        device="cuda",
+    )
+
+    drive_lite = Path(args.drive_root) / "seft-comb" / "dit_lite" / args.lite_name
+    if drive_lite.parent.parent.parent.is_dir():
+        drive_lite.mkdir(parents=True, exist_ok=True)
+        for fname in ("dit_lite.safetensors", "prune_manifest.json", "summary.json", "history.json"):
+            src_f = out_dir / fname
+            if src_f.is_file():
+                atomic_write(drive_lite / fname, lambda p, _s=src_f: p.write_bytes(_s.read_bytes()))
+        print(f"BACKUP_DIT_LITE_TO_DRIVE: {drive_lite}", flush=True)
+
+    del teacher_dit, student_dit, bank
+    _cleanup_gpu()
+    _archive_results(out_dir, f"seft-comb-dit-lite-{args.lite_name}.zip", Path(args.drive_root) / "seft-comb")
+    print("DIT_LITE_SUMMARY:", summary, flush=True)
 
 
 def _resolve_arm_dir(arm: str, trained_dirs: list[Path], drive_root: Path) -> Path:
@@ -1714,6 +1865,11 @@ def build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--open-dev", type=int, default=0, help="v6.5 stratified SFW cyberlangke open-domain dev prompts (e.g. 400)")
     p2.add_argument("--char-train", type=int, default=0, help="v6.5 MOSS Character Catalog train prompts (e.g. 12000 across top 5000 chars)")
     p2.add_argument("--char-dev", type=int, default=0, help="v6.5 MOSS Character Catalog held-out dev prompts (e.g. 400)")
+    p2.add_argument("--char-top-k", type=int, default=5000, help="Top-K characters to sample from catalog (5000 for v6.5, 15000 for v8)")
+    p2.add_argument("--dense-train", type=int, default=0, help="v8 Dense visual captions (google/docci + allenai/pixmo-cap) train prompts (e.g. 20000)")
+    p2.add_argument("--dense-dev", type=int, default=0, help="v8 Dense visual captions dev prompts (e.g. 400)")
+    p2.add_argument("--ocr-train", type=int, default=0, help="v8 Bilingual multi-line OCR / poster / JSON layout train prompts (e.g. 12000)")
+    p2.add_argument("--ocr-dev", type=int, default=0, help="v8 Bilingual OCR / poster dev prompts (e.g. 300)")
     p2.add_argument("--reuse-cache", default="", help="Optional existing cache dir to reuse already-extracted Qwen-9B states")
     p2.add_argument("--extract-batch", type=int, default=16)
     p2.set_defaults(func=cmd_prepare_cache)
@@ -1731,9 +1887,10 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--head-lr", type=float, default=3e-4)
     p3.add_argument("--backbone-lr", type=float, default=6e-5)
     p3.add_argument("--backbone-mode", choices=["lora", "partial", "frozen", "full"], default="lora")
-    p3.add_argument("--lora-rank", type=int, default=32)
+    p3.add_argument("--lora-rank", type=int, default=0, help="0 -> auto (64 for v8_*, 32 otherwise)")
     p3.add_argument("--lora-alpha", type=float, default=0.0, help="0 -> auto 2 * lora_rank")
     p3.add_argument("--unfreeze-from", type=int, default=16)
+    p3.add_argument("--neuro-evict-frac", type=float, default=-1.0, help="v8 Targeted Neurogenesis FFN code/math eviction frac (<0 -> auto: 0.30 for v8_*, 0 otherwise)")
     p3.add_argument("--eval-every", type=int, default=300)
     p3.add_argument("--seed", type=int, default=2026)
     p3.add_argument("--no-dit-readout", action="store_true")
@@ -1862,6 +2019,7 @@ def build_parser() -> argparse.ArgumentParser:
     p3c.add_argument("--canon-cache-dir", default="/content/seft-comb-canon-v6")
     p3c.add_argument("--canon-train-pairs", type=int, default=600)
     p3c.add_argument("--canon-dev-pairs", type=int, default=64)
+    p3c.add_argument("--canon-v8", action="store_true", help="v8 Multi-Mode Canonical Pairs (ordered color chains + nested spatial + JSON anti-leak; auto ON for v8_*)")
     p3c.add_argument("--canon-steps", type=int, default=600)
     p3c.add_argument("--canon-batch-size", type=int, default=4, help="Canonical micro-batch size (4-6 on PRO 6000 96G)")
     p3c.add_argument("--anchor-batch-size", type=int, default=8, help="Natural anchor micro-batch size")
@@ -1939,6 +2097,32 @@ def build_parser() -> argparse.ArgumentParser:
     p4.add_argument("--full-256", action="store_true")
     _add_render_accel_args(p4, with_speed_bench=True)
     p4.set_defaults(func=cmd_eval_arms)
+
+    # 5. prune-dit (DiT Priority 4: MOSS-DiT-Lite 42L->32L + FFN 8192->6144 + Frozen-42L Self-Distillation)
+    p5 = sub.add_parser(
+        "prune-dit",
+        help="DiT Priority 4: Profile, prune (42->32L, FFN 8192->6144), and self-distill MOSS-DiT-Lite",
+    )
+    add_common(p5)
+    p5.add_argument("--lite-name", default="moss_dit_lite_32l_6144_dmd8", help="Output folder name under work_dir/dit_lite/")
+    p5.add_argument("--target-layers", type=int, default=32, help="Number of DiT blocks to keep (out of 42; boundary 0..2 & 39..41 protected)")
+    p5.add_argument("--target-ffn-dim", type=int, default=6144, help="Pruned FFN hidden dim (multiple of 256, out of 8192)")
+    p5.add_argument("--protect-first", type=int, default=3)
+    p5.add_argument("--protect-last", type=int, default=3)
+    p5.add_argument("--dmd-repo", default="", help="Optional 8-step DMD repo/alias ('base8'/'sft8') to build an 8-step DMD Lite DiT in one shot")
+    p5.add_argument("--dmd-lora-strength", type=float, default=1.0)
+    p5.add_argument("--steps", type=int, default=2000, help="Self-distillation recovery steps (2000-4000 recommended on 96G Blackwell G4)")
+    p5.add_argument("--batch-size", type=int, default=4)
+    p5.add_argument("--resolution", type=int, default=384)
+    p5.add_argument("--lr", type=float, default=1e-4)
+    p5.add_argument("--w-vel", type=float, default=1.0)
+    p5.add_argument("--w-hidden", type=float, default=0.5)
+    p5.add_argument("--eval-every", type=int, default=250)
+    p5.add_argument("--auto-anchor-size", type=int, default=2048)
+    p5.add_argument("--extract-batch", type=int, default=16)
+    p5.add_argument("--seed", type=int, default=202608)
+    p5.add_argument("--cache-device", choices=["auto", "cpu", "cuda"], default="auto")
+    p5.set_defaults(func=cmd_prune_dit)
 
     return p
 

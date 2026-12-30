@@ -88,9 +88,10 @@ struct Nvfp4Options {
 };
 
 // A --keep value: "none", a preset of the NVFP4 study (E30: "g0.9", 42 units, and "g0.95", 21 units, greedy by
-// teacher-forced velocity error), or comma-separated units, each "b<N>.<qkv|o|up|down>" (the study's names) or a
-// module name ("layers.<N>.proj.<qkv|o|ffn_up_gate|ffn_down>"). Returns sorted unique module names and sets `name` to
-// the preset or "custom". Throws QuantError for an unknown preset or unit.
+// teacher-forced velocity error; or "boundary_attn", 96 units: boundary blocks 0..2 & 39..41 plus all Attention qkv/o,
+// placing the 72 heavy middle-layer FFNs in NVFP4), or comma-separated units, each "b<N>.<qkv|o|up|down>" (the
+// study's names) or a module name ("layers.<N>.proj.<qkv|o|ffn_up_gate|ffn_down>"). Returns sorted unique module
+// names and sets `name` to the preset or "custom". Throws QuantError for an unknown preset or unit.
 std::vector<std::string> parse_nvfp4_keep(std::string_view spec, std::string* name = nullptr);
 // The block GEMM unit of a module name (fused qkv, o, ffn_up_gate, ffn_down; q/k/v map to qkv), or nullopt.
 std::optional<HessianUnit> gemm_unit_of(std::string_view module);
