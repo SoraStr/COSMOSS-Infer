@@ -6,6 +6,8 @@ Subcommands:
       from a precomputed 9B teacher conditioning `.safetensors` (or optional live model encoding).
   - `optimize`: Fit compact `concept_tokens` (`[R, 4096]`) against target conditioning tensor(s)
       using lightweight AdamW optimization with L2 regularization.
+  - `train-images`: Train a compact `cosmoss-cartridge-v1` (`concept_tokens [R, 4096]`, ~130-260 KB)
+      directly from 5-20 reference images via Rectified Flow Matching against frozen MOSS DiT + FLUX.2 VAE.
   - `inspect`: Validate a `cosmoss-cartridge-v1` file and print metadata, tensor shapes, norms, and size.
   - `merge`: Concatenate or weighted-blend multiple cartridges into one `.safetensors`.
 """
@@ -647,6 +649,47 @@ def main(argv: list[str] | None = None) -> None:
     p_mrg.add_argument("--dtype", choices=["bf16", "f32"], default="bf16")
     p_mrg.add_argument("-o", "--output", type=Path, required=True)
 
+    # 5. train-images (visual Flow-Matching Concept Cartridge training from 5-20 reference images)
+    p_tr = sub.add_parser(
+        "train-images",
+        help="Train a ~200 KB concept_tokens cartridge from reference images against frozen MOSS DiT + FLUX.2 VAE",
+    )
+    p_tr.add_argument("--images-dir", type=Path, required=True, help="Folder of reference images (+ optional .txt captions)")
+    p_tr.add_argument("--te-bundle", type=Path, required=True, help="Standalone COSMOSS-TE 2B bundle dir (pt_sub1g / pt_bf16)")
+    p_tr.add_argument("--name", required=True, help="Cartridge display name (e.g. 'Luo Tianyi')")
+    p_tr.add_argument("--trigger", default="", help="Optional trigger phrase metadata")
+    p_tr.add_argument("--init-prompt", default="", help="Anchor prompt used to initialize concept_tokens inside MOSS manifold")
+    p_tr.add_argument("--base-prompt", default="二次元美少女插画", help="Fallback caption for images without .txt sidecar")
+    p_tr.add_argument("--generic-prompt", default="二次元美少女插画", help="Caption used during caption dropout")
+    p_tr.add_argument("--num-tokens", type=int, default=24, help="Number of learnable concept_tokens R (default 24 -> ~192 KB)")
+    p_tr.add_argument("--max-edge", type=int, default=512, help="Longest-edge training bucket resolution (multiple of 16)")
+    p_tr.add_argument("--steps", type=int, default=300, help="Optimizer steps (default 300; ~2-4 min on G4)")
+    p_tr.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation views per step")
+    p_tr.add_argument("--lr", type=float, default=2e-2, help="Peak AdamW learning rate")
+    p_tr.add_argument("--warmup-steps", type=int, default=20)
+    p_tr.add_argument("--anchor-reg", type=float, default=1e-3, help="L2 drift regularization toward init anchor tokens")
+    p_tr.add_argument("--caption-drop-prob", type=float, default=0.20, help="Probability of replacing caption with generic prompt")
+    p_tr.add_argument("--rgba-bg-weight", type=float, default=0.20, help="Loss weight on transparent RGBA background pixels")
+    p_tr.add_argument("--shift", type=float, default=5.0, help="MOSS-Image flow timestep shift")
+    p_tr.add_argument("--ema-decay", type=float, default=0.985)
+    p_tr.add_argument("--grad-clip", type=float, default=1.0)
+    p_tr.add_argument("--hflip", action=argparse.BooleanOptionalAction, default=True, help="Enable horizontal flip views")
+    p_tr.add_argument("--no-grad-checkpoint", action="store_true", help="Disable DiT activation checkpointing")
+    p_tr.add_argument("--device", default="auto", help="Device (auto / cuda / cpu)")
+    p_tr.add_argument("--default-scale", type=float, default=1.0)
+    p_tr.add_argument("--dtype", choices=["bf16", "f32"], default="bf16")
+    p_tr.add_argument("--seed", type=int, default=42)
+    p_tr.add_argument("--log-every", type=int, default=25)
+    p_tr.add_argument("--preview-out", type=Path, default=None, help="Optional dir to render without/with cartridge previews")
+    p_tr.add_argument(
+        "--preview-prompt",
+        default="女孩穿着蓝白日常连衣裙站在樱花飘落的校园小路上微笑，阳光明媚，精致二次元插画",
+        help="Unseen test prompt for side-by-side preview rendering",
+    )
+    p_tr.add_argument("--preview-dmd", default="base8", help="DMD bundle for fast 8-step preview ('' for 20-step base)")
+    p_tr.add_argument("--preview-size", type=int, default=768, help="Preview image square resolution (multiple of 16)")
+    p_tr.add_argument("-o", "--output", type=Path, required=True)
+
     a = p.parse_args(argv)
     if a.command == "inspect":
         rep = inspect_cartridge(a.path)
@@ -704,6 +747,16 @@ def main(argv: list[str] | None = None) -> None:
             default_scale=a.default_scale,
             dtype=a.dtype,
         )
+    elif a.command == "train-images":
+        if __package__:
+            from .cosmoss_cartridge_train import train_images_cli
+        else:
+            import sys as _sys
+
+            _sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from cosmoss_cartridge_train import train_images_cli  # type: ignore[import-not-found,no-redef]
+
+        rep = train_images_cli(a)
     else:
         raise ValueError(f"Unknown command: {a.command}")
 

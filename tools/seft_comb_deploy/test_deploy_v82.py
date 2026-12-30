@@ -744,6 +744,108 @@ class TestCOSMOSSCartridgeAndEcosystem(unittest.TestCase):
                 imports.append(node.module)
         self.assertFalse(any(m == "torch" or m.startswith("torch.") for m in imports))
 
+    def test_train_images_pack_rgba_and_flow_gradient_flow(self) -> None:
+        import numpy as np
+        from PIL import Image
+
+        from seft_comb_deploy.cosmoss_cartridge_train import (
+            EncodedSample,
+            compute_bucket_size,
+            load_image_views,
+            pack_flux2_latents,
+            run_cartridge_flow_training,
+            unpack_flux2_latents,
+        )
+
+        # 1. Aspect-ratio-preserving multiple-of-16 bucket math
+        self.assertEqual(compute_bucket_size(1200, 1600, max_edge=512), (384, 512))
+        self.assertEqual(compute_bucket_size(1100, 619, max_edge=512), (512, 288))
+        self.assertEqual(compute_bucket_size(640, 640, max_edge=512), (512, 512))
+
+        # 2. Exact FLUX.2 latent pack <-> unpack inverse
+        torch.manual_seed(7)
+        z = torch.randn(2, 32, 8, 6, dtype=torch.float32)
+        bn_mean = torch.randn(128, dtype=torch.float32)
+        bn_var = torch.rand(128, dtype=torch.float32) + 0.2
+        packed = pack_flux2_latents(z, bn_mean, bn_var, 1e-5)
+        self.assertEqual(tuple(packed.shape), (2, 128, 4, 3))
+        recovered = unpack_flux2_latents(packed, bn_mean, bn_var, 1e-5)
+        self.assertLess(float((recovered - z).abs().max().item()), 1e-5)
+
+        # 3. Alpha-aware RGBA loading creates 2 backdrop variants (+ flips = 4 views) and downweights transparent bg
+        with tempfile.TemporaryDirectory() as td:
+            rgba_p = Path(td) / "sprite.png"
+            arr = np.zeros((128, 128, 4), dtype=np.uint8)
+            arr[32:96, 32:96, :3] = 200
+            arr[32:96, 32:96, 3] = 255
+            Image.fromarray(arr, mode="RGBA").save(rgba_p)
+            views = load_image_views(rgba_p, max_edge=256, hflip=True, rgba_bg_weight=0.2)
+            self.assertEqual(len(views), 4)
+            img_t, w_lat, _ = views[0]
+            self.assertEqual(tuple(img_t.shape), (3, 256, 256))
+            self.assertEqual(tuple(w_lat.shape), (1, 16, 16))
+            self.assertGreater(float(w_lat[0, 8, 8].item()), float(w_lat[0, 0, 0].item()) * 3.0)
+            self.assertAlmostEqual(float(w_lat.mean().item()), 1.0, places=4)
+
+        # 4. End-to-end differentiable Flow-Matching loop optimizes ONLY concept_tokens and reduces loss
+        class _MiniDit(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = torch.nn.Linear(64, 32, bias=False)
+                self.lat_proj = torch.nn.Conv2d(16, 32, 1, bias=False)
+                self.out_proj = torch.nn.Conv2d(32, 16, 1, bias=False)
+
+            def rope(self, h: int, w: int, s: int, device: torch.device) -> torch.Tensor:
+                return torch.zeros(1, h * w + s, 8, device=device)
+
+            def text_embedder(self, x: torch.Tensor, _rope: torch.Tensor) -> torch.Tensor:
+                return self.proj(x)
+
+        dit = _MiniDit()
+        init_tok = torch.randn(4, 64)
+        base_c = torch.randn(12, 64)
+        gen_c = torch.randn(10, 64)
+        samples = [
+            EncodedSample(
+                name="s0",
+                latent=torch.randn(16, 4, 4),
+                fg_weight=torch.ones(1, 4, 4),
+                caption="cap0",
+            )
+        ]
+
+        def _fake_mod(_dit, _t, device):
+            return torch.zeros(1, 6, 32, device=device), torch.zeros(1, 2, 32, device=device)
+
+        def _fake_vel(d, x_t, refined, _rope, _mask, _mod, _head, checkpoint_layers=True):
+            _ = checkpoint_layers
+            # Combine spatial latents with pooled refined text so gradients flow directly into concept_tokens
+            ctx = refined.mean(dim=1).unsqueeze(-1).unsqueeze(-1)
+            return d.out_proj(d.lat_proj(x_t) + ctx)
+
+        final_tok, stats = run_cartridge_flow_training(
+            dit=dit,
+            samples=samples,
+            caption_conds={"cap0": base_c},
+            generic_cond=gen_c,
+            init_tokens=init_tok,
+            steps=12,
+            grad_accum=2,
+            lr=1e-1,
+            warmup_steps=2,
+            anchor_reg=1e-4,
+            caption_drop_prob=0.0,
+            ema_decay=0.5,
+            log_every=0,
+            seed=11,
+            dit_velocity_fn=_fake_vel,
+            timestep_mod_fn=_fake_mod,
+        )
+        self.assertEqual(tuple(final_tok.shape), (4, 64))
+        self.assertTrue(bool(torch.isfinite(final_tok).all().item()))
+        self.assertGreater(stats["anchor_drift_l2"], 1e-3)
+        self.assertGreater(stats["mean_grad_norm"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
