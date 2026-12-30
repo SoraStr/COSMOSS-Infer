@@ -29,7 +29,7 @@
 #include "pipeline/report_json.h"
 #include "planner/planner.h"
 #include "tools/cli/commands.h"
-#include "tools/cli/cosmoss_bundle.h"
+#include "pipeline/cosmoss_bundle.h"
 #include "util/json.h"
 #include "util/path.h"
 #include "util/regular_file.h"

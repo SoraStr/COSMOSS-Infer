@@ -1,4 +1,4 @@
-#include "tools/cli/cosmoss_bundle.h"
+#include "pipeline/cosmoss_bundle.h"
 
 #include <algorithm>
 #include <cctype>

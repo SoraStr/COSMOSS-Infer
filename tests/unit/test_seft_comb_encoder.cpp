@@ -12,7 +12,7 @@
 
 #include "models/qwen35_text/seft_comb_encoder.h"
 #include "pipeline/pipeline.h"
-#include "tools/cli/cosmoss_bundle.h"
+#include "pipeline/cosmoss_bundle.h"
 #include "weights/model_index.h"
 #include "weights/quant/quant_codec.h"
 #include "weights/safetensors.h"
