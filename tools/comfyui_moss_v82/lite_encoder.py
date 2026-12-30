@@ -1,12 +1,14 @@
-"""Standalone Zero-Dependency PyTorch & OpenVINO Runtime for SEFT-COMB v8.2 (<1 GiB GPU VRAM).
+"""Standalone Zero-Dependency PyTorch & OpenVINO Runtime for COSMOSS-TE 2B (<1 GiB GPU VRAM).
 
 Designed to drop directly into ComfyUI (`ComfyUI/custom_nodes/comfyui_moss_v82/`) OR be used by
 `tools/seft_comb_deploy/moss_lite_gen.py`:
   - ZERO dependency on `transformers` (works in any ComfyUI venv regardless of transformers version!).
-  - ZERO dependency on `tools/seft_comb` training code or HuggingFace downloads at runtime!
+  - ZERO dependency on training code or HuggingFace downloads at runtime!
   - CPU-mmap `embed_table.safetensors` (`CpuMmapEmbedTable`) -> 0 GiB GPU VRAM for the 248,320-token vocab!
-  - Supports `pt_sub1g` (Hadamard-256 W4 + INT8 + BF16 readout -> ~0.99 GiB GPU VRAM!), `pt_bf16`,
+  - Supports `pt_sub1g` (Hadamard-256 W4 + INT8 + BF16 readout -> ~0.94 GiB GPU VRAM!), `pt_bf16`,
     and `openvino` (`encoder.xml/.bin` on Intel/AMD CPU & iGPU).
+  - Supports hot-pluggable COSMOSS Concept Cartridges (`cosmoss-cartridge-v1` `.safetensors`:
+    `concept_mid`, `concept_out`, and pre-suffix `concept_tokens` splicing).
   - Exact MOSS chat-template formatting and role-ID assignment matching the 9B teacher token grid 1-to-1.
 """
 
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +30,198 @@ from torch import nn
 
 MOSS_PREFIX_STR = "<|im_start|>user\n"
 MOSS_SUFFIX_STR = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+MOSS_SUFFIX_LEN = 7
 MAX_TOKENS = 4096
+
+CARTRIDGE_FORMAT = "cosmoss-cartridge-v1"
+CARTRIDGE_KEYS = ("concept_tokens", "concept_mid", "concept_out")
+CARTRIDGE_MAX_TOKENS = 256
+
+
+def splice_pre_suffix(h: torch.Tensor, insert_tokens: torch.Tensor, suffix_len: int = MOSS_SUFFIX_LEN) -> torch.Tensor:
+    """Splice `[B, R, D]` (or `[R, D]` / `[1, R, D]`) right before the 7 MOSS chat suffix tokens.
+
+    Matches `tools/seft_comb/comb_encoder.py::MossCombEncoder._splice_pre_suffix` bit-for-bit
+    on unpadded sequences: `[prefix+body, insert_tokens..., 7_suffix]`.
+    """
+    b, s, d = h.shape
+    ins = insert_tokens.to(device=h.device, dtype=h.dtype)
+    if ins.ndim == 2:
+        ins = ins.unsqueeze(0)
+    if ins.ndim != 3 or ins.shape[2] != d:
+        raise ValueError(f"Expected insert_tokens shape [R, {d}] or [B, R, {d}], got {tuple(insert_tokens.shape)}")
+    if ins.shape[0] == 1 and b > 1:
+        ins = ins.expand(b, -1, -1)
+    elif ins.shape[0] != b:
+        raise ValueError(f"insert_tokens batch {ins.shape[0]} does not match hidden batch {b}")
+    pre_len = max(s - suffix_len, 0)
+    return torch.cat((h[:, :pre_len, :], ins, h[:, pre_len:, :]), dim=1)
+
+
+def load_cosmoss_cartridge(
+    path: str | Path,
+    *,
+    expected_mid_dim: int = 2048,
+    expected_out_dim: int = 4096,
+    max_tokens: int = CARTRIDGE_MAX_TOKENS,
+) -> dict[str, Any]:
+    """Load and validate a standalone `cosmoss-cartridge-v1` `.safetensors` file (zero training deps)."""
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"COSMOSS cartridge not found: {p}")
+
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(str(p), framework="pt", device="cpu") as f:
+        meta = dict(f.metadata() or {})
+        fmt = meta.get("format", "")
+        if fmt != CARTRIDGE_FORMAT:
+            raise ValueError(f"Invalid cartridge format in {p}: expected {CARTRIDGE_FORMAT!r}, got {fmt!r}")
+        keys = sorted(f.keys())
+        unknown = [k for k in keys if k not in CARTRIDGE_KEYS]
+        if unknown:
+            raise ValueError(f"Unknown tensor key(s) in cartridge {p}: {unknown}")
+        if not keys:
+            raise ValueError(f"Cartridge {p} contains no tensors (expected at least one of {CARTRIDGE_KEYS})")
+
+        for k in keys:
+            t = f.get_tensor(k)
+            if t.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f"Cartridge {p} tensor {k!r} must be BF16 or F32, got {t.dtype}")
+            if not bool(torch.isfinite(t).all().item()):
+                raise ValueError(f"Cartridge {p} tensor {k!r} contains non-finite values")
+
+            if k == "concept_tokens":
+                if t.ndim == 3 and t.shape[0] == 1:
+                    t = t[0]
+                if t.ndim != 2 or t.shape[1] != expected_out_dim:
+                    raise ValueError(
+                        f"Cartridge {p} concept_tokens must be [R, {expected_out_dim}] or [1, R, {expected_out_dim}], "
+                        f"got {tuple(t.shape)}"
+                    )
+                if not (1 <= t.shape[0] <= max_tokens):
+                    raise ValueError(
+                        f"Cartridge {p} concept_tokens R={t.shape[0]} out of range [1, {max_tokens}]"
+                    )
+            elif k == "concept_mid":
+                if t.ndim == 1:
+                    t = t.unsqueeze(0)
+                if t.ndim != 2 or t.shape[1] != expected_mid_dim or t.shape[0] < 1:
+                    raise ValueError(
+                        f"Cartridge {p} concept_mid must be [{expected_mid_dim}], [1, {expected_mid_dim}], "
+                        f"or [S, {expected_mid_dim}], got {tuple(t.shape)}"
+                    )
+            elif k == "concept_out":
+                if t.ndim == 1:
+                    t = t.unsqueeze(0)
+                if t.ndim != 2 or t.shape[1] != expected_out_dim or t.shape[0] < 1:
+                    raise ValueError(
+                        f"Cartridge {p} concept_out must be [{expected_out_dim}], [1, {expected_out_dim}], "
+                        f"or [S, {expected_out_dim}], got {tuple(t.shape)}"
+                    )
+            tensors[k] = t.contiguous()
+
+    raw_scale = meta.get("default_scale")
+    default_scale = 1.0
+    if raw_scale is not None and str(raw_scale).strip() != "":
+        default_scale = float(raw_scale)
+        if not math.isfinite(default_scale):
+            raise ValueError(f"Cartridge {p} has non-finite default_scale={raw_scale!r}")
+
+    return {
+        "path": str(p),
+        "metadata": meta,
+        "default_scale": default_scale,
+        "tensors": tensors,
+    }
+
+
+def _combine_cartridges(
+    cartridges: list[Any] | None,
+    *,
+    seq_len: int,
+    expected_mid_dim: int,
+    expected_out_dim: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if not cartridges:
+        return None, None, None
+
+    mid_acc: torch.Tensor | None = None
+    out_acc: torch.Tensor | None = None
+    tok_parts: list[torch.Tensor] = []
+
+    for item in cartridges:
+        if isinstance(item, dict):
+            if not item.get("enabled", True):
+                continue
+            loaded = item.get("loaded")
+            if loaded is None:
+                loaded = load_cosmoss_cartridge(
+                    item["path"],
+                    expected_mid_dim=expected_mid_dim,
+                    expected_out_dim=expected_out_dim,
+                )
+            raw_scale = item.get("scale")
+        elif isinstance(item, tuple) and len(item) == 2:
+            cart_path, raw_scale = item
+            loaded = load_cosmoss_cartridge(
+                cart_path,
+                expected_mid_dim=expected_mid_dim,
+                expected_out_dim=expected_out_dim,
+            )
+        else:
+            loaded = load_cosmoss_cartridge(
+                item,
+                expected_mid_dim=expected_mid_dim,
+                expected_out_dim=expected_out_dim,
+            )
+            raw_scale = None
+
+        scale = float(loaded["default_scale"] if raw_scale is None else raw_scale)
+        if not math.isfinite(scale):
+            raise ValueError(f"Non-finite cartridge scale: {raw_scale!r}")
+
+        tensors = loaded["tensors"]
+        if "concept_mid" in tensors:
+            cm = tensors["concept_mid"].float()
+            if cm.shape[1] != expected_mid_dim or cm.shape[0] not in (1, seq_len):
+                raise ValueError(
+                    f"Cartridge {loaded['path']} concept_mid shape {tuple(cm.shape)} incompatible "
+                    f"with seq_len={seq_len}, dim={expected_mid_dim}"
+                )
+            cm_s = cm * scale
+            if mid_acc is None:
+                mid_acc = cm_s
+            else:
+                target_s = max(mid_acc.shape[0], cm_s.shape[0])
+                mid_acc = mid_acc.expand(target_s, -1) + cm_s.expand(target_s, -1)
+
+        if "concept_out" in tensors:
+            co = tensors["concept_out"].float()
+            if co.shape[1] != expected_out_dim or co.shape[0] not in (1, seq_len):
+                raise ValueError(
+                    f"Cartridge {loaded['path']} concept_out shape {tuple(co.shape)} incompatible "
+                    f"with seq_len={seq_len}, dim={expected_out_dim}"
+                )
+            co_s = co * scale
+            if out_acc is None:
+                out_acc = co_s
+            else:
+                target_s = max(out_acc.shape[0], co_s.shape[0])
+                out_acc = out_acc.expand(target_s, -1) + co_s.expand(target_s, -1)
+
+        if "concept_tokens" in tensors:
+            ct = tensors["concept_tokens"].float()
+            if ct.shape[1] != expected_out_dim:
+                raise ValueError(
+                    f"Cartridge {loaded['path']} concept_tokens shape {tuple(ct.shape)} incompatible "
+                    f"with out_dim={expected_out_dim}"
+                )
+            tok_parts.append(ct * scale)
+
+    concept_tokens = torch.cat(tok_parts, dim=0).unsqueeze(0) if tok_parts else None
+    concept_mid = mid_acc.unsqueeze(0) if mid_acc is not None else None
+    concept_out = out_acc.unsqueeze(0) if out_acc is not None else None
+    return concept_mid, concept_out, concept_tokens
 
 
 def moss_format_prompt(prompt: str) -> str:
@@ -468,15 +662,16 @@ class RoleReadout(nn.Module):
         self.gate_up = _make_linear("readout.gate_up", dim, 2 * hidden, bias=False, qinfo=qinfo)
         self.out = _make_linear("readout.out", hidden, out_dim, bias=True, qinfo=qinfo)
 
-    def forward(self, h: torch.Tensor, role_ids: torch.Tensor) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, role_ids: torch.Tensor, *, return_fp32: bool = False) -> torch.Tensor:
         x = self.norm(h + self.role_emb(role_ids).to(h.dtype))
         g, u = self.gate_up(x).chunk(2, dim=-1)
         pred = self.out(F.silu(g.float()).to(h.dtype) * u).float()
-        return (self.role_mean[role_ids].float() + pred * self.role_scale[role_ids].float()).to(torch.bfloat16)
+        out = self.role_mean[role_ids].float() + pred * self.role_scale[role_ids].float()
+        return out if return_fp32 else out.to(torch.bfloat16)
 
 
 class StandaloneV82Model(nn.Module):
-    """Complete standalone PyTorch SEFT-COMB v8.2 text encoder (<1 GiB GPU VRAM)."""
+    """Complete standalone PyTorch COSMOSS-TE 2B text encoder (<1 GiB GPU VRAM)."""
 
     def __init__(self, manifest: dict[str, Any]):
         super().__init__()
@@ -537,7 +732,16 @@ class StandaloneV82Model(nn.Module):
         model.eval()
         return model
 
-    def forward_from_embeds(self, inputs_embeds: torch.Tensor, role_ids: torch.Tensor) -> torch.Tensor:
+    def forward_from_embeds(
+        self,
+        inputs_embeds: torch.Tensor,
+        role_ids: torch.Tensor,
+        *,
+        concept_mid: torch.Tensor | None = None,
+        concept_out: torch.Tensor | None = None,
+        concept_tokens: torch.Tensor | None = None,
+        return_fp32: bool = False,
+    ) -> torch.Tensor:
         x = inputs_embeds
         s = x.shape[1]
         b_sin, b_cos = _compute_1d_rope(s, self.bridge_dim // self.bridge_heads, x.device)
@@ -555,9 +759,39 @@ class StandaloneV82Model(nn.Module):
 
         x = self.backbone.norm(x)
         x = self.pyramid_tap([*captured, x])
+        if concept_mid is not None:
+            cm = concept_mid.to(device=x.device, dtype=x.dtype)
+            if cm.ndim == 1:
+                cm = cm[None, None, :]
+            elif cm.ndim == 2:
+                cm = cm.unsqueeze(0)
+            if cm.shape[-1] != x.shape[-1] or cm.shape[1] not in (1, x.shape[1]):
+                raise ValueError(
+                    f"concept_mid shape {tuple(concept_mid.shape)} incompatible with hidden {tuple(x.shape)}"
+                )
+            x = x + cm
+
         for blk in self.head_blocks:
             x = blk(x, h_sin, h_cos)
-        return self.readout(x, role_ids)
+
+        pred = self.readout(x, role_ids, return_fp32=(return_fp32 or concept_out is not None))
+        if concept_out is not None:
+            co = concept_out.to(device=pred.device, dtype=torch.float32)
+            if co.ndim == 1:
+                co = co[None, None, :]
+            elif co.ndim == 2:
+                co = co.unsqueeze(0)
+            if co.shape[-1] != pred.shape[-1] or co.shape[1] not in (1, pred.shape[1]):
+                raise ValueError(
+                    f"concept_out shape {tuple(concept_out.shape)} incompatible with readout {tuple(pred.shape)}"
+                )
+            pred = pred + co
+            if not return_fp32:
+                pred = pred.to(torch.bfloat16)
+
+        if concept_tokens is not None:
+            pred = splice_pre_suffix(pred, concept_tokens, suffix_len=MOSS_SUFFIX_LEN)
+        return pred
 
 
 class MOSSLiteV82Encoder:
@@ -620,9 +854,18 @@ class MOSSLiteV82Encoder:
             self.model.to(self.device)
 
     @torch.inference_mode()
-    def encode(self, prompt: str, *, max_length: int = MAX_TOKENS) -> torch.Tensor:
-        """Return BF16 conditioning tensor of shape `[1, S, 4096]`."""
-        if prompt.strip() == "" and self.empty_negative is not None:
+    def encode(
+        self,
+        prompt: str,
+        *,
+        max_length: int = MAX_TOKENS,
+        cartridges: list[Any] | None = None,
+    ) -> torch.Tensor:
+        """Return BF16 conditioning tensor of shape `[1, S_out, 4096]`."""
+        has_active_cart = any(
+            (not isinstance(item, dict)) or item.get("enabled", True) for item in (cartridges or [])
+        )
+        if prompt.strip() == "" and self.empty_negative is not None and not has_active_cart:
             return self.empty_negative.clone()
 
         formatted = moss_format_prompt(prompt)
@@ -630,14 +873,44 @@ class MOSSLiteV82Encoder:
         if len(ids) < 10:
             raise ValueError(f"Encoded prompt unexpectedly short ({len(ids)} tokens)")
 
+        mid_dim = int(self.manifest["text_config"]["hidden_size"])
+        out_dim = int(self.manifest["encoder"].get("out_dim", 4096))
+        concept_mid, concept_out, concept_tokens = _combine_cartridges(
+            cartridges,
+            seq_len=len(ids),
+            expected_mid_dim=mid_dim,
+            expected_out_dim=out_dim,
+        )
+        if concept_tokens is not None and len(ids) + concept_tokens.shape[1] > MAX_TOKENS:
+            raise ValueError(
+                f"Prompt ({len(ids)}) + cartridge tokens ({concept_tokens.shape[1]}) exceeds MAX_TOKENS={MAX_TOKENS}"
+            )
+
         if self._ov_compiled is not None:
+            if concept_mid is not None:
+                raise ValueError(
+                    "OpenVINO backend does not support mid-layer concept_mid cartridges; "
+                    "use PyTorch (CUDA/CPU/MPS) or native C++ moss-infer."
+                )
             embeds = self.embed_table.lookup(ids, device=torch.device("cpu"), dtype=torch.float32).numpy()
             roles = build_role_ids(len(ids), device=torch.device("cpu")).numpy().astype(np.int64)
             out_np = self._ov_compiled([embeds, roles])[0]
-            return torch.from_numpy(np.array(out_np, copy=True)).to(torch.bfloat16)
+            out = torch.from_numpy(np.array(out_np, copy=True)).float()
+            if concept_out is not None:
+                out = out + concept_out.float()
+            out = out.to(torch.bfloat16)
+            if concept_tokens is not None:
+                out = splice_pre_suffix(out, concept_tokens, suffix_len=MOSS_SUFFIX_LEN)
+            return out
 
         assert self.model is not None
         embeds = self.embed_table.lookup(ids, device=self.device, dtype=self.dtype)
         roles = build_role_ids(len(ids), device=self.device)
-        out = self.model.forward_from_embeds(embeds, roles)
+        out = self.model.forward_from_embeds(
+            embeds,
+            roles,
+            concept_mid=concept_mid,
+            concept_out=concept_out,
+            concept_tokens=concept_tokens,
+        )
         return out.to(dtype=torch.bfloat16)

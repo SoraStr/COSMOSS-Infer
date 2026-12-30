@@ -373,9 +373,75 @@ def export_openvino_bundle(
             shutil.rmtree(pt_tmp, ignore_errors=True)
 
 
+COSMOSS_DEFAULT_DIT = {
+    "8step_nvfp4": "cosmoss-dit-8step-rtx50-nvfp4.safetensors",
+    "8step_int4": "cosmoss-dit-8step-int4.safetensors",
+    "8step_int8": "cosmoss-dit-8step-int8.safetensors",
+    "base_nvfp4": "cosmoss-dit-base-rtx50-nvfp4.safetensors",
+    "base_int4": "cosmoss-dit-base-int4.safetensors",
+    "base_int8": "cosmoss-dit-base-int8.safetensors",
+}
+
+
+def write_cosmoss_manifest(
+    bundle_dir: str | Path,
+    *,
+    name: str = "COSMOSS",
+    version: str = "1.0.0",
+    tokenizer: str = "tokenizer.json",
+    vae: str = "vae.safetensors",
+    text_encoder: str = "cosmoss-te-2b-w4a8.safetensors",
+    dit: dict[str, str] | None = None,
+    dmd8: dict[str, Any] | None = None,
+    base_defaults: dict[str, Any] | None = None,
+    cartridges_dir: str = "cartridges",
+    only_existing: bool = False,
+) -> dict[str, Any]:
+    """Write a `cosmoss-bundle-v1` `cosmoss.json` turnkey manifest into `bundle_dir`."""
+    bdir = Path(bundle_dir).expanduser().resolve()
+    bdir.mkdir(parents=True, exist_ok=True)
+
+    dit_map = dict(COSMOSS_DEFAULT_DIT if dit is None else dit)
+    if only_existing:
+        dit_map = {k: v for k, v in dit_map.items() if (bdir / v).is_file()}
+
+    dmd8_cfg = {
+        "time_embedding": "time_embedding.safetensors",
+        "dataspace": "dataspace.safetensors",
+        "steps": 8,
+        "cfg": 1.0,
+        "baked_lora": True,
+    }
+    if dmd8 is not None:
+        dmd8_cfg.update(dmd8)
+
+    base_cfg = {
+        "steps": 20,
+        "cfg": 3.0,
+    }
+    if base_defaults is not None:
+        base_cfg.update(base_defaults)
+
+    doc: dict[str, Any] = {
+        "format": "cosmoss-bundle-v1",
+        "name": name,
+        "version": version,
+        "tokenizer": tokenizer,
+        "vae": vae,
+        "text_encoder": text_encoder,
+        "dit": dit_map,
+        "dmd8": dmd8_cfg,
+        "base_defaults": base_cfg,
+        "cartridges_dir": cartridges_dir,
+    }
+    out_p = bdir / "cosmoss.json"
+    out_p.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return doc
+
+
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Unified SEFT-COMB v8.2 portable exporter (C++ / PyTorch / MLX / OpenVINO)")
-    p.add_argument("--arm-dir", required=True, help="Trained arm dir with config.json + best_delta.safetensors")
+    p = argparse.ArgumentParser(description="Unified COSMOSS-TE 2B portable exporter (C++ / PyTorch / MLX / OpenVINO)")
+    p.add_argument("--arm-dir", required=True, help="Trained COSMOSS-TE 2B dir with config.json + best_delta.safetensors")
     p.add_argument("-o", "--output", required=True, help="Output file (for cpp_*) or bundle directory")
     p.add_argument(
         "--format",
@@ -386,6 +452,16 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--empty-negative", help="Optional empty_negative.safetensors")
     p.add_argument("--tokenizer", help="Optional explicit tokenizer.json")
     p.add_argument("--ov-weight-format", choices=["fp16", "int8", "int4"], default="int8")
+    p.add_argument(
+        "--write-cosmoss-json",
+        action="store_true",
+        help="Also emit a turnkey cosmoss-bundle-v1 cosmoss.json manifest",
+    )
+    p.add_argument(
+        "--cosmoss-dir",
+        default=None,
+        help="Directory for cosmoss.json when --write-cosmoss-json is set (defaults to output dir / parent dir)",
+    )
     a = p.parse_args(argv)
 
     if a.format.startswith("cpp_"):
@@ -425,6 +501,15 @@ def main(argv: list[str] | None = None) -> None:
             empty_negative_path=a.empty_negative,
             tokenizer_path=a.tokenizer,
         )
+
+    if a.write_cosmoss_json:
+        out_p = Path(a.output).expanduser().resolve()
+        c_dir = Path(a.cosmoss_dir).expanduser().resolve() if a.cosmoss_dir else (
+            out_p.parent if a.format.startswith("cpp_") else out_p
+        )
+        te_name = out_p.name if a.format.startswith("cpp_") else "cosmoss-te-2b-w4a8.safetensors"
+        write_cosmoss_manifest(c_dir, text_encoder=te_name)
+        rep["cosmoss_json"] = str(c_dir / "cosmoss.json")
     print(json.dumps(rep, indent=2, ensure_ascii=False), flush=True)
 
 

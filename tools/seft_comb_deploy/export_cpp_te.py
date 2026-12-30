@@ -1,5 +1,5 @@
-"""Export SEFT-COMB v8.2 (Qwen3.5-2B + Interleaved Anti-Causal Bridges + Pyramid + 4L Bidir + Readout)
-into a single self-contained native `mossimage.cpp` safetensors file (`--te v82_lite.safetensors`).
+"""Export COSMOSS-TE 2B (Qwen3.5-2B + Interleaved Anti-Causal Bridges + Multi-Layer Pyramid + 4L Bidir + Readout)
+into a single self-contained native `mossimage.cpp` safetensors file (`--te cosmoss-te-2b-w4a8.safetensors`).
 
 Pure PyTorch + NumPy + safetensors (works identically on Linux, Windows, and macOS with zero MLX dependency).
 
@@ -13,7 +13,7 @@ Supported `--precision` modes:
         INT8 ConvRot256 (per-row F32 `weight_scale`, bit-exact to `src/weights/quant/quant_codec.cpp`).
       * `in_proj_a`, `in_proj_b`, and `readout.*`: exact BF16.
       * `backbone.embed_tokens`: host CPU-mmap per-group symmetric INT8 (`group=64`, FP16 scales) -> 0 GiB GPU VRAM.
-      * Total GPU weights: ~0.99 GiB (~1.48 GiB on disk; < 350 MiB peak GPU workspace when layer-streamed!).
+      * Total GPU weights: ~0.98 GiB (~1.48 GiB on disk; < 350 MiB peak GPU workspace when layer-streamed!).
   - `int8`:
       * All eligible backbone/bridge/pyramid/bidir linears in INT8 ConvRot256; `in_proj_a/b` & `readout.*` in BF16;
         CPU-mmap INT8 `embed_tokens`. (~1.55 GiB GPU weights, ~2.05 GiB disk).
@@ -301,7 +301,7 @@ def export_cpp_safetensors(
     w4a8_group_size: int = 16,
     embed_group_size: int = 64,
 ) -> dict[str, Any]:
-    """Export a merged single-file native `mossimage.cpp` SEFT-COMB v8.2 `.safetensors` file."""
+    """Export a merged single-file native `mossimage.cpp` COSMOSS-TE 2B `.safetensors` file."""
     if precision not in ("bf16", "int8", "sub1g"):
         raise ValueError(f"Unknown precision={precision!r}; expected 'bf16', 'int8', or 'sub1g'")
 
@@ -311,7 +311,7 @@ def export_cpp_safetensors(
     enc_cfg = dict(cfg_doc.get("encoder", cfg_doc))
     if enc_cfg.get("arm") != "v6_interleaved_bidir4" or enc_cfg.get("backbone") != "qwen35_2b":
         raise ValueError(
-            f"Native C++ SEFT-COMB exporter expects arm='v6_interleaved_bidir4' & backbone='qwen35_2b', "
+            f"Native C++ COSMOSS-TE 2B exporter expects arm='v6_interleaved_bidir4' & backbone='qwen35_2b', "
             f"got arm={enc_cfg.get('arm')!r}, backbone={enc_cfg.get('backbone')!r}"
         )
 
@@ -440,9 +440,9 @@ def export_cpp_safetensors(
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Export SEFT-COMB v8.2 checkpoint to native mossimage.cpp single-file safetensors")
-    p.add_argument("--arm-dir", required=True, help="Trained arm dir with config.json + best_delta.safetensors")
-    p.add_argument("-o", "--output", required=True, help="Output .safetensors path (pass to `moss-infer generate --te`)")
+    p = argparse.ArgumentParser(description="Export COSMOSS-TE 2B checkpoint to native mossimage.cpp single-file safetensors")
+    p.add_argument("--arm-dir", required=True, help="Trained COSMOSS-TE 2B dir with config.json + best_delta.safetensors")
+    p.add_argument("-o", "--output", required=True, help="Output .safetensors path (pass to `moss-infer generate --te`, e.g. cosmoss-te-2b-w4a8.safetensors)")
     p.add_argument("--base-model", default="auto", help="Local Qwen3.5-2B dir or 'auto' (searches HF cache)")
     p.add_argument("--precision", choices=["sub1g", "int8", "bf16"], default="sub1g")
     p.add_argument("--w4a8-group", type=int, default=16)

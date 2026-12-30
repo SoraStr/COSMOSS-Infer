@@ -21,13 +21,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 from mlx_lm.models import gated_delta as gd
 from mlx_lm.models.qwen3_5 import GatedDeltaNet, Qwen3_5TextModel, TextModelArgs
 from tokenizers import Tokenizer
@@ -37,7 +38,166 @@ from .quant_mlx import RamWordTable, apply_quantized_modules
 # Exact MOSS-Image chat template (identical across Qwen3.5-0.8B, 2B, and 9B teacher)
 MOSS_PREFIX_STR = "<|im_start|>user\n"
 MOSS_SUFFIX_STR = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+MOSS_SUFFIX_LEN = 7
 MAX_TOKENS = 4096
+
+CARTRIDGE_FORMAT = "cosmoss-cartridge-v1"
+CARTRIDGE_KEYS = ("concept_tokens", "concept_mid", "concept_out")
+CARTRIDGE_MAX_TOKENS = 256
+
+
+def _read_safetensors_metadata(path: Path) -> dict[str, str]:
+    """Read `__metadata__` directly from a `.safetensors` header with zero PyTorch dependency."""
+    with path.open("rb") as f:
+        header_len = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(header_len).decode("utf-8"))
+    meta = header.get("__metadata__")
+    return {str(k): str(v) for k, v in meta.items()} if isinstance(meta, dict) else {}
+
+
+def load_cosmoss_cartridge_mlx(
+    path: str | Path,
+    *,
+    expected_mid_dim: int = 2048,
+    expected_out_dim: int = 4096,
+    max_tokens: int = CARTRIDGE_MAX_TOKENS,
+) -> dict[str, Any]:
+    """Load and validate a `cosmoss-cartridge-v1` `.safetensors` file in pure MLX (zero PyTorch)."""
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"COSMOSS cartridge not found: {p}")
+
+    try:
+        raw_tensors, raw_meta = mx.load(str(p), return_metadata=True)
+        meta = {str(k): str(v) for k, v in (raw_meta or {}).items()}
+    except TypeError:
+        raw_tensors = mx.load(str(p))
+        meta = _read_safetensors_metadata(p)
+
+    fmt = meta.get("format", "")
+    if fmt != CARTRIDGE_FORMAT:
+        raise ValueError(f"Invalid cartridge format in {p}: expected {CARTRIDGE_FORMAT!r}, got {fmt!r}")
+    keys = sorted(raw_tensors.keys())
+    unknown = [k for k in keys if k not in CARTRIDGE_KEYS]
+    if unknown:
+        raise ValueError(f"Unknown tensor key(s) in cartridge {p}: {unknown}")
+    if not keys:
+        raise ValueError(f"Cartridge {p} contains no tensors (expected at least one of {CARTRIDGE_KEYS})")
+
+    tensors: dict[str, mx.array] = {}
+    for k in keys:
+        t = raw_tensors[k]
+        if t.dtype not in (mx.bfloat16, mx.float32):
+            raise ValueError(f"Cartridge {p} tensor {k!r} must be BF16 or F32, got {t.dtype}")
+        if not bool(mx.isfinite(t).all().item()):
+            raise ValueError(f"Cartridge {p} tensor {k!r} contains non-finite values")
+        if k == "concept_tokens":
+            if t.ndim == 3 and t.shape[0] == 1:
+                t = t[0]
+            if t.ndim != 2 or t.shape[1] != expected_out_dim or not (1 <= t.shape[0] <= max_tokens):
+                raise ValueError(
+                    f"Cartridge {p} concept_tokens must be [R, {expected_out_dim}] (1 <= R <= {max_tokens}), "
+                    f"got {tuple(t.shape)}"
+                )
+        elif k == "concept_mid":
+            if t.ndim == 1:
+                t = t[None, :]
+            if t.ndim != 2 or t.shape[1] != expected_mid_dim or t.shape[0] < 1:
+                raise ValueError(
+                    f"Cartridge {p} concept_mid must be [{expected_mid_dim}], [1, {expected_mid_dim}], "
+                    f"or [S, {expected_mid_dim}], got {tuple(t.shape)}"
+                )
+        elif k == "concept_out":
+            if t.ndim == 1:
+                t = t[None, :]
+            if t.ndim != 2 or t.shape[1] != expected_out_dim or t.shape[0] < 1:
+                raise ValueError(
+                    f"Cartridge {p} concept_out must be [{expected_out_dim}], [1, {expected_out_dim}], "
+                    f"or [S, {expected_out_dim}], got {tuple(t.shape)}"
+                )
+        tensors[k] = t
+
+    raw_scale = meta.get("default_scale")
+    default_scale = 1.0
+    if raw_scale is not None and raw_scale.strip() != "":
+        default_scale = float(raw_scale)
+        if not math.isfinite(default_scale):
+            raise ValueError(f"Cartridge {p} has non-finite default_scale={raw_scale!r}")
+
+    return {"path": str(p), "metadata": meta, "default_scale": default_scale, "tensors": tensors}
+
+
+def _combine_cartridges_mlx(
+    cartridges: list[Any] | None,
+    *,
+    seq_len: int,
+    expected_mid_dim: int,
+    expected_out_dim: int,
+) -> tuple[mx.array | None, mx.array | None, mx.array | None]:
+    if not cartridges:
+        return None, None, None
+
+    mid_acc: mx.array | None = None
+    out_acc: mx.array | None = None
+    tok_parts: list[mx.array] = []
+
+    for item in cartridges:
+        if isinstance(item, dict):
+            if not item.get("enabled", True):
+                continue
+            loaded = item.get("loaded") or load_cosmoss_cartridge_mlx(
+                item["path"], expected_mid_dim=expected_mid_dim, expected_out_dim=expected_out_dim
+            )
+            raw_scale = item.get("scale")
+        elif isinstance(item, tuple) and len(item) == 2:
+            cpath, raw_scale = item
+            loaded = load_cosmoss_cartridge_mlx(
+                cpath, expected_mid_dim=expected_mid_dim, expected_out_dim=expected_out_dim
+            )
+        else:
+            loaded = load_cosmoss_cartridge_mlx(
+                item, expected_mid_dim=expected_mid_dim, expected_out_dim=expected_out_dim
+            )
+            raw_scale = None
+
+        scale = float(loaded["default_scale"] if raw_scale is None else raw_scale)
+        if not math.isfinite(scale):
+            raise ValueError(f"Non-finite cartridge scale: {raw_scale!r}")
+
+        tdict = loaded["tensors"]
+        if "concept_mid" in tdict:
+            cm = tdict["concept_mid"].astype(mx.float32) * scale
+            if cm.shape[0] not in (1, seq_len):
+                raise ValueError(
+                    f"Cartridge {loaded['path']} concept_mid shape {tuple(cm.shape)} incompatible with seq_len={seq_len}"
+                )
+            if mid_acc is None:
+                mid_acc = cm
+            else:
+                target_s = max(mid_acc.shape[0], cm.shape[0])
+                mid_acc = mx.broadcast_to(mid_acc, (target_s, expected_mid_dim)) + mx.broadcast_to(
+                    cm, (target_s, expected_mid_dim)
+                )
+        if "concept_out" in tdict:
+            co = tdict["concept_out"].astype(mx.float32) * scale
+            if co.shape[0] not in (1, seq_len):
+                raise ValueError(
+                    f"Cartridge {loaded['path']} concept_out shape {tuple(co.shape)} incompatible with seq_len={seq_len}"
+                )
+            if out_acc is None:
+                out_acc = co
+            else:
+                target_s = max(out_acc.shape[0], co.shape[0])
+                out_acc = mx.broadcast_to(out_acc, (target_s, expected_out_dim)) + mx.broadcast_to(
+                    co, (target_s, expected_out_dim)
+                )
+        if "concept_tokens" in tdict:
+            tok_parts.append(tdict["concept_tokens"].astype(mx.float32) * scale)
+
+    concept_tokens = mx.concatenate(tok_parts, axis=0)[None, :, :] if tok_parts else None
+    concept_mid = mid_acc[None, :, :] if mid_acc is not None else None
+    concept_out = out_acc[None, :, :] if out_acc is not None else None
+    return concept_mid, concept_out, concept_tokens
 
 VALID_ARMS = (
     "arm0_full24",
@@ -266,7 +426,7 @@ class Qwen3_5ReferenceBackbone(Qwen3_5TextModel):
         interleaved_bridges: dict[str, Any] | None = None,
     ) -> mx.array | tuple[mx.array, list[mx.array]]:
         hidden_states = self.embed_tokens(input_ids)
-        b, seq_len, _ = hidden_states.shape
+        _b, seq_len, _ = hidden_states.shape
         ssm_mask: mx.array | None = None
         fa_mask: Any = None
         valid_opt: mx.array | None = None
@@ -1270,7 +1430,7 @@ class SeftCombMLXModel(nn.Module):
     def _unsplice_pre_suffix(
         h_ext: mx.array, orig_lens: list[int], r: int, orig_s: int
     ) -> mx.array:
-        b, _, d = h_ext.shape
+        _b, _, d = h_ext.shape
         rows: list[mx.array] = []
         for i, n in enumerate(orig_lens):
             pre_len = max(n - 7, 0)
@@ -1296,6 +1456,8 @@ class SeftCombMLXModel(nn.Module):
         intervene_slots: Callable[[int, mx.array, mx.array], mx.array] | None = None,
         collect_diag: bool = False,
         emit_plan_tokens: bool = False,
+        concept_mid: mx.array | None = None,
+        concept_out: mx.array | None = None,
         concept_tokens: mx.array | None = None,
         timestep: float | None = None,
         output_dtype: mx.Dtype = mx.bfloat16,
@@ -1318,6 +1480,18 @@ class SeftCombMLXModel(nn.Module):
                 attention_mask=None if all_valid else valid,
                 interleaved_bridges=self.interleaved_bridges,
             )
+
+        if concept_mid is not None:
+            cm = concept_mid.astype(h_0.dtype)
+            if cm.ndim == 1:
+                cm = cm[None, None, :]
+            elif cm.ndim == 2:
+                cm = cm[None, :, :]
+            if cm.shape[-1] != h_0.shape[-1] or cm.shape[1] not in (1, h_0.shape[1]):
+                raise ValueError(
+                    f"concept_mid shape {tuple(concept_mid.shape)} incompatible with hidden {tuple(h_0.shape)}"
+                )
+            h_0 = h_0 + cm
 
         b, s, _ = h_0.shape
         head_dim = self.dim // self.heads
@@ -1412,13 +1586,27 @@ class SeftCombMLXModel(nn.Module):
                     diagnostics.append(diag)
 
         pred = self.readout(h, out_roles)
+        if concept_out is not None:
+            co = concept_out.astype(mx.float32)
+            if co.ndim == 1:
+                co = co[None, None, :]
+            elif co.ndim == 2:
+                co = co[None, :, :]
+            if co.shape[-1] != pred.shape[-1] or co.shape[1] not in (1, pred.shape[1]):
+                raise ValueError(
+                    f"concept_out shape {tuple(concept_out.shape)} incompatible with readout {tuple(pred.shape)}"
+                )
+            pred = pred + co
         if self.time_adapter is not None and timestep is not None:
             delta_c = self.time_adapter.compute_delta(h)
             pred = self.time_adapter.apply_timestep(pred, delta_c, timestep)
         if concept_tokens is not None:
-            pred, out_valid, _, _ = self._splice_pre_suffix(
-                pred, out_valid, out_roles, concept_tokens.astype(pred.dtype)
-            )
+            ct = concept_tokens.astype(pred.dtype)
+            if ct.ndim == 2:
+                ct = ct[None, :, :]
+            if ct.shape[0] == 1 and pred.shape[0] > 1:
+                ct = mx.broadcast_to(ct, (pred.shape[0], ct.shape[1], ct.shape[2]))
+            pred, out_valid, _, _ = self._splice_pre_suffix(pred, out_valid, out_roles, ct)
         if output_dtype != mx.float32:
             pred = pred.astype(output_dtype)
         return pred, diagnostics
@@ -1563,11 +1751,39 @@ class SeftCombMLXEncoder:
         collect_diag: bool = False,
         emit_plan_tokens: bool | None = None,
         concept_tokens: mx.array | None = None,
+        cartridges: list[Any] | None = None,
         timestep: float | None = None,
     ) -> mx.array | tuple[mx.array, list[dict[str, Any]]]:
-        if not prompt.strip() and use_cached_empty and self.empty_negative is not None and not collect_diag:
+        has_active_cart = any(
+            (not isinstance(item, dict)) or item.get("enabled", True) for item in (cartridges or [])
+        )
+        if (
+            not prompt.strip()
+            and use_cached_empty
+            and self.empty_negative is not None
+            and not collect_diag
+            and concept_tokens is None
+            and not has_active_cart
+        ):
             return self.empty_negative[None, :, :]
         ids = self.tokenize(prompt)
+        out_dim = int(self.manifest["encoder"].get("out_dim", 4096))
+        concept_mid, concept_out, cart_tokens = _combine_cartridges_mlx(
+            cartridges,
+            seq_len=len(ids),
+            expected_mid_dim=self.model.dim,
+            expected_out_dim=out_dim,
+        )
+        eff_ct = concept_tokens
+        if cart_tokens is not None:
+            if eff_ct is not None:
+                base_ct = eff_ct[None, :, :] if eff_ct.ndim == 2 else eff_ct
+                eff_ct = mx.concatenate([base_ct.astype(mx.float32), cart_tokens.astype(mx.float32)], axis=1)
+            else:
+                eff_ct = cart_tokens
+        if eff_ct is not None and len(ids) + int(eff_ct.shape[1 if eff_ct.ndim == 3 else 0]) > MAX_TOKENS:
+            raise ValueError(f"Prompt ({len(ids)}) + concept_tokens exceeds MAX_TOKENS={MAX_TOKENS}")
+
         x = mx.array(ids, dtype=mx.int32)[None, :]
         mask = mx.ones((1, len(ids)), dtype=mx.bool_)
         roles = mx.array(build_role_ids_np([len(ids)], len(ids)), dtype=mx.int32)
@@ -1579,7 +1795,9 @@ class SeftCombMLXEncoder:
             num_loops=num_loops,
             collect_diag=collect_diag,
             emit_plan_tokens=eff_emit,
-            concept_tokens=concept_tokens,
+            concept_mid=concept_mid,
+            concept_out=concept_out,
+            concept_tokens=eff_ct,
             timestep=timestep,
             output_dtype=mx.bfloat16,
         )
@@ -1596,8 +1814,9 @@ class SeftCombMLXEncoder:
         negative_prompt: str = "",
         *,
         num_loops: int | None = None,
+        cartridges: list[Any] | None = None,
     ) -> tuple[mx.array, mx.array]:
-        pos = self.encode(prompt, num_loops=num_loops, use_cached_empty=False)
-        neg = self.encode(negative_prompt, num_loops=num_loops, use_cached_empty=True)
+        pos = self.encode(prompt, num_loops=num_loops, use_cached_empty=False, cartridges=cartridges)
+        neg = self.encode(negative_prompt, num_loops=num_loops, use_cached_empty=True, cartridges=cartridges)
         mx.eval(pos, neg)
         return pos, neg
