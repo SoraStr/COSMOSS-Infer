@@ -2869,12 +2869,25 @@ class TeacherFeatureBank:
         self.train_en_indices = [i for i in self.train_indices if self.record_langs[i] == "en"]
         self.dev_zh_indices = [i for i in self.dev_indices if self.record_langs[i] == "zh"]
         self.dev_en_indices = [i for i in self.dev_indices if self.record_langs[i] == "en"]
+        # v8.2 Stratified compositional/OCR core indices (prevents 105k dense/char corpus from diluting counting/binding!)
+        self.train_comp_indices = [
+            r["idx"]
+            for r in self.records
+            if r["split"] == "train"
+            and (
+                str(r.get("id", "")).startswith(("hard_", "concept_", "q_"))
+                or str(r.get("source", "")).startswith(
+                    ("quad", "hard_", "concept", "ocr_", "comp_", "open_hard", "open_layout")
+                )
+            )
+        ]
 
     def lang_stats(self) -> dict[str, Any]:
         tq = self.quads.get("train", [])
         dq = self.quads.get("dev", [])
         return {
             "train_total": len(self.train_indices),
+            "train_comp": len(self.train_comp_indices),
             "train_zh": len(self.train_zh_indices),
             "train_en": len(self.train_en_indices),
             "dev_total": len(self.dev_indices),

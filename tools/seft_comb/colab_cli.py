@@ -963,6 +963,7 @@ def cmd_train(args) -> None:
             pyramid_taps=tuple(args.pyramid_taps) if args.pyramid_taps else None,
             length_bucketed=not args.no_length_bucket,
             balance_lang=bool(args.balance_lang and not args.no_balance_lang),
+            comp_floor=float(getattr(args, "comp_floor", 0.0)),
             qat_steps=args.qat_steps,
             qat_lr_scale=args.qat_lr_scale,
             qat_mode=args.qat_mode,
@@ -1177,20 +1178,6 @@ def cmd_distill_vel(args) -> None:
     api = load_pinned_pipeline_module()
     dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
     dit_readout = MultiDepthDiTReadout(dit, probe_layers=(0, 10, 21, 31, 41)).to("cuda").eval()
-
-    # Optional Quantized-DiT Pre-Compensation (`--student-dit-quant boundary_attn_fp8|boundary_attn_int8`):
-    # Keep gold teacher `dit` in unquantized BF16 while student encoder gradients pass through the
-    # deployed quantized P2 DiT (`v_stu(P2) -> v_tea(BF16)`), teaching the 2B encoder to pre-cancel
-    # P2's systematic quantization error at zero extra inference cost!
-    student_dit = None
-    sdit_quant = str(getattr(args, "student_dit_quant", "none") or "none")
-    if sdit_quant != "none":
-        import copy as _copy
-        from .dit_v8 import apply_dit_mixed_precision
-
-        student_dit = _copy.deepcopy(dit).eval().requires_grad_(False)
-        sq_stats = apply_dit_mixed_precision(student_dit, profile=sdit_quant)
-        print(f"STUDENT_DIT_QUANT_APPLIED ({sdit_quant}): {sq_stats}", flush=True)
 
     backbone = load_qwen_text_backbone(
         backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
@@ -1961,6 +1948,12 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--body-raw-end", type=float, default=-1.0, help="<0=auto (0.25 for v4_*/v6_*/v7_*, 0.02 for v3_*, 1.0 otherwise)")
     p3.add_argument("--grad-checkpoint", action="store_true", help="Enable backbone gradient checkpointing")
     p3.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
+    p3.add_argument(
+        "--comp-floor",
+        type=float,
+        default=0.0,
+        help="v8.2 anti-dilution sampling floor (0..1, e.g. 0.35) for compositional/SEFT/concept/OCR batches on 100k+ caches",
+    )
     p3.add_argument(
         "--balance-lang",
         action="store_true",

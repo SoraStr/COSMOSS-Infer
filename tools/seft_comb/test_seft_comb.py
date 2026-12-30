@@ -3445,10 +3445,21 @@ class TestV7AndV65(unittest.TestCase):
         self.assertEqual(ns_pc.char_top_k, 15000)
 
         ns_tr = parser.parse_args(
-            ["train", "--arms", "v8_neuro_interleaved_bidir4", "--backbone", "qwen35_2b", "--neuro-evict-frac", "0.30"]
+            [
+                "train",
+                "--arms",
+                "v6_interleaved_bidir4",
+                "--backbone",
+                "qwen35_2b",
+                "--lora-rank",
+                "64",
+                "--comp-floor",
+                "0.35",
+            ]
         )
-        self.assertEqual(ns_tr.arms, ["v8_neuro_interleaved_bidir4"])
-        self.assertAlmostEqual(ns_tr.neuro_evict_frac, 0.30)
+        self.assertEqual(ns_tr.arms, ["v6_interleaved_bidir4"])
+        self.assertEqual(ns_tr.lora_rank, 64)
+        self.assertAlmostEqual(ns_tr.comp_floor, 0.35)
 
         ns_dc = parser.parse_args(
             [

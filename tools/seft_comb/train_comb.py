@@ -113,6 +113,7 @@ class TrainConfig:
     grad_checkpoint: bool = False
     length_bucketed: bool = True
     balance_lang: bool = False  # default OFF (mixed natural bucketing); opt-in uses IN-BATCH mixing (never pure-lang steps!)
+    comp_floor: float = 0.0  # v8.2 anti-dilution floor for compositional/SEFT/concept/OCR batches on huge 100k+ caches
     # Optional end-to-end STE QAT post-training phase (saves clean sibling dir `<arm_tag><suffix>`)
     qat_steps: int = 0
     qat_lr_scale: float = 0.25
@@ -1738,7 +1739,9 @@ def train_arm(
     train_quads = bank.quads.get("train", [])
     zh_quads = [q for q in train_quads if q.get("lang") == "zh"]
     en_quads = [q for q in train_quads if q.get("lang") == "en"]
+    comp_indices = list(getattr(bank, "train_comp_indices", []))
     bucket_queue: list[list[int]] = []
+    comp_queue: list[list[int]] = []
     best_score = float("inf")
     best_step = 0
     history: list[dict[str, Any]] = []
@@ -1758,16 +1761,23 @@ def train_arm(
             indices = [idx for q in chosen for idx in q["indices"]]
             quad_ops = [int(q["op_id"]) for q in chosen]
         elif tcfg.length_bucketed:
-            if not bucket_queue:
-                if tcfg.balance_lang and bank.train_zh_indices and bank.train_en_indices:
-                    bucket_queue = build_balanced_length_bucketed_batches(
-                        bank.train_zh_indices, bank.train_en_indices, bank.lengths, tcfg.batch_size, rng
+            if tcfg.comp_floor > 0.0 and comp_indices and (rng.random() < float(tcfg.comp_floor)):
+                if not comp_queue:
+                    comp_queue = build_length_bucketed_batches(
+                        comp_indices, bank.lengths, tcfg.batch_size, rng
                     )
-                else:
-                    bucket_queue = build_length_bucketed_batches(
-                        bank.train_indices, bank.lengths, tcfg.batch_size, rng
-                    )
-            indices = bucket_queue.pop()
+                indices = comp_queue.pop()
+            else:
+                if not bucket_queue:
+                    if tcfg.balance_lang and bank.train_zh_indices and bank.train_en_indices:
+                        bucket_queue = build_balanced_length_bucketed_batches(
+                            bank.train_zh_indices, bank.train_en_indices, bank.lengths, tcfg.batch_size, rng
+                        )
+                    else:
+                        bucket_queue = build_length_bucketed_batches(
+                            bank.train_indices, bank.lengths, tcfg.batch_size, rng
+                        )
+                indices = bucket_queue.pop()
             quad_ops = None
         else:
             indices = rng.sample(bank.train_indices, min(tcfg.batch_size, len(bank.train_indices)))
