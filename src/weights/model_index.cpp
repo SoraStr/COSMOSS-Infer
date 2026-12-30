@@ -288,8 +288,9 @@ void index_text_encoder(ModelIndex& index, bool weights) {
   }
 }
 
-void index_transformer(ModelIndex& index, bool weights) {
+void index_transformer(ModelIndex& index, bool weights, bool flat_optional) {
   const fs::path cfg_path = index.bundle_dir / "transformer" / "config.json";
+  if (!weights && flat_optional && !util::file_info(cfg_path).regular()) return;
   json::Value cfg = parse_json_file(cfg_path, kMaxConfigBytes, kMaxConfigValues);
   const json::Value* nl = cfg.find("num_layers");
   if (nl == nullptr || !nl->is_int()) throw IndexError(path_utf8(cfg_path) + ": missing or non-integer num_layers");
@@ -463,8 +464,12 @@ ModelIndex build_index(const fs::path& bundle_dir, const BuildOptions& options) 
   ModelIndex index;
   index.bundle_dir = bundle_dir;
   try {
+    const bool all_skipped = options.skip.has(Component::kTextEncoder) &&
+                             options.skip.has(Component::kTransformer) &&
+                             options.skip.has(Component::kVae);
+    const bool flat_optional = all_skipped || util::file_info(bundle_dir / "cosmoss.json").regular();
     index_text_encoder(index, !options.skip.has(Component::kTextEncoder));
-    index_transformer(index, !options.skip.has(Component::kTransformer));
+    index_transformer(index, !options.skip.has(Component::kTransformer), flat_optional);
     if (!options.skip.has(Component::kVae)) index_vae(index);
     if (options.checksum) {
       for (auto& g : index.groups) g.checksum = checksum_group(index, g);

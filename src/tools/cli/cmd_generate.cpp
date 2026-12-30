@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "api/progress_model.h"
+#include "kernels/nvfp4/nvfp4.h"
 #include "models/moss_dit/distill.h"
 #include "pipeline/gguf_dit.h"
 #include "pipeline/pipeline.h"
@@ -28,8 +29,10 @@
 #include "pipeline/report_json.h"
 #include "planner/planner.h"
 #include "tools/cli/commands.h"
+#include "tools/cli/cosmoss_bundle.h"
 #include "util/json.h"
 #include "util/path.h"
+#include "util/regular_file.h"
 
 namespace mi::cli {
 namespace {
@@ -37,9 +40,10 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr const char* kUsage =
-    "usage: moss-infer generate (--params <parameters.json> | --prompt <text> | --conditioning <pair.safetensors>) --model <bundle_dir>\n"
+    "usage: moss-infer generate (--params <parameters.json> | --prompt <text> | --conditioning <pair.safetensors>) [--model <bundle_dir>]\n"
     "                           [-o <out.png>] [--latent-out <latents.npy>] [--json-report <report.json>]\n"
     "                           [--negative <text>] [--conditioning <file.safetensors>]\n"
+    "                           [--cartridge <path|name> [--cartridge-scale X]]...\n"
     "                           [--size <W>x<H>] [--width N] [--height N] [--steps N]\n"
     "                           [--cfg X] [--shift X] [--seed N|-1] [--skip-layers \"22\"] [--slg-layers \"\"]\n"
     "                           [--slg-scale X] [--slg-start X] [--slg-stop X] [--max-seq N] [--sampler <name>]\n"
@@ -50,7 +54,7 @@ constexpr const char* kUsage =
     "                           [--host-ram-budget GiB] [--cache-dir <dir>] [--then-prompt <text>]...\n"
     "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off]\n"
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
-    "                           --tier reference|high|turbo [--attention auto|exact|q8|q8_fp8|q8_fp16|...]\n"
+    "                           [--tier reference|high|turbo] [--attention auto|exact|q8|q8_fp8|q8_fp16|...]\n"
     "                           [--preview <preview.png> [--preview-every N]] [--lora <file> [--lora-scale S]]...\n"
     "                           [--lora-strict] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
     "                           [--init-image <png|jpg> [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]]\n"
@@ -350,6 +354,13 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   std::optional<double> strength;
   std::string hires;
   bool distill = false, distill_dataspace = false;
+  struct PendingDistillLora {
+    fs::path path;
+    float strength = 1.0f;
+    std::size_t insert_at = 0;
+  };
+  std::vector<PendingDistillLora> pending_distill_loras;
+  bool last_lora_was_distill = false;
   json::Value pdoc;
   const json::Value* pobj = nullptr;  // the parameters object of --params
   int distill_steps = 0;
@@ -425,10 +436,23 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--s-noise") req.s_noise = to_double(f, v);
       else if (f == "--dataspace") req.dataspace_path = path_arg(v, f);
       else if (f == "--no-metadata") req.save_metadata = false;
-      else if (f == "--lora") req.loras.push_back({path_arg(v, f), 1.0f});
+      else if (f == "--lora") {
+        req.loras.push_back({path_arg(v, f), 1.0f});
+        last_lora_was_distill = false;
+      }
       else if (f == "--lora-scale") {
-        if (req.loras.empty()) throw std::invalid_argument("--lora-scale must follow a --lora");
-        req.loras.back().strength = static_cast<float>(to_double(f, v));
+        const float s = static_cast<float>(to_double(f, v));
+        if (last_lora_was_distill && !pending_distill_loras.empty()) {
+          pending_distill_loras.back().strength = s;
+        } else {
+          if (req.loras.empty()) throw std::invalid_argument("--lora-scale must follow a --lora");
+          req.loras.back().strength = s;
+        }
+      }
+      else if (f == "--cartridge") req.cartridges.push_back({path_arg(v, f), 1.0f});
+      else if (f == "--cartridge-scale") {
+        if (req.cartridges.empty()) throw std::invalid_argument("--cartridge-scale must follow a --cartridge");
+        req.cartridges.back().scale = static_cast<float>(to_double(f, v));
       }
       else if (f == "--lora-strict") options.lora_strict = true;
       else if (f == "--control") req.control.adapter = path_arg(v, f);
@@ -459,7 +483,12 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
         }
         distill = true;
         if (!b.time_embedding.empty()) options.time_embedding_file = b.time_embedding;
-        if (!b.lora.empty()) req.loras.push_back({b.lora, 1.0f});
+        if (!b.lora.empty()) {
+          pending_distill_loras.push_back({b.lora, 1.0f, req.loras.size()});
+          last_lora_was_distill = true;
+        } else {
+          last_lora_was_distill = false;
+        }
         if (!b.dataspace.empty()) {
           req.sampler = pipeline::SamplerKind::kDataSpace;
           distill_dataspace = true;
@@ -521,25 +550,26 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   const auto given = [&](const char* flag) {
     return std::any_of(flags.begin(), flags.end(), [&](const auto& fv) { return fv.first == flag; });
   };
-  if (!given("--tier")) {
+  // COSMOSS turnkey single-folder discovery (`cosmoss.json` in --model, or in ./ when --model is omitted).
+  std::optional<CosmossBundle> cosmoss;
+  std::optional<CosmossSelection> cosmoss_sel;
+  try {
+    if (const auto manifest = find_cosmoss_manifest(req.model)) {
+      cosmoss = load_cosmoss_bundle(*manifest);
+      if (req.model.empty()) req.model = cosmoss->dir;
+    }
+  } catch (const std::invalid_argument& e) {
+    if (check) return check_refused(e.what(), quiet);
+    std::cerr << "moss-infer generate: " << e.what() << "\n" << kUsage;
+    return 2;
+  }
+  if (!given("--tier") && !cosmoss.has_value()) {
     std::cerr << "moss-infer generate: --tier is required: reference, high or turbo\n" << kUsage;
     return 2;
   }
   if (given("--direct-io") && given("--buffered-io")) {
     std::cerr << "moss-infer generate: --direct-io and --buffered-io contradict each other\n" << kUsage;
     return 2;
-  }
-  if (distill) {
-    // The bundle's defaults where the command line does not set them: no CFG, the trained number of steps.
-    if (!given("--cfg") && !in_params("cfg")) req.cfg = 1.0;
-    if (!given("--steps") && !in_params("steps") && distill_steps > 0) req.steps = distill_steps;
-  }
-  // Accelerator settings that do nothing (from flags or --params, after the distill defaults).
-  if ((given("--step-cache-threshold") || in_params("step_cache_threshold")) && !req.accel.step_cache_on()) {
-    std::fprintf(stderr, "warning: the step-cache threshold has no effect without --step-cache fbcache|taylorseer\n");
-  }
-  if ((req.accel.cfg_truncation < 1.0 || req.accel.cfg_dyn_thresh > 0.0) && req.cfg == 1.0) {
-    std::fprintf(stderr, "warning: CFG truncation has no effect without CFG (cfg 1)\n");
   }
   if ((params.empty() && !have_prompt && conditioning_file.empty()) || req.model.empty() ||
       (!check && out_png.empty() && out_latent.empty())) {
@@ -557,9 +587,6 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
     }
   }
   try {
-    if (!conditioning_file.empty()) {
-      req.conditioning = pipeline::load_conditioning_safetensors(conditioning_file);
-    }
     // Image inputs from --params (paths relative to the parameters file), unless a flag gave them.
     const auto param_string = [&](const char* key) -> std::string {
       const json::Value* v = pobj != nullptr ? pobj->find(key) : nullptr;
@@ -577,6 +604,90 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
     if (init_image.empty()) init_image = param_path("init_image");
     if (mask.empty()) mask = param_path("mask");
     if (hires.empty()) hires = param_string("hires");
+    const bool image_conditioned = !init_image.empty() || !mask.empty() || !hires.empty() || !reference_images.empty();
+
+    if (cosmoss.has_value()) {
+      if (!given("--vae")) {
+        const fs::path vp = cosmoss->dir / util::path_from_utf8(cosmoss->vae);
+        if (!util::file_info(vp).regular()) {
+          throw std::invalid_argument("cosmoss: VAE file not found: " + util::path_utf8(vp));
+        }
+        options.vae_file = vp;
+      }
+      if (!given("--te") && conditioning_file.empty()) {
+        const fs::path tp = cosmoss->dir / util::path_from_utf8(cosmoss->text_encoder);
+        if (!util::file_info(tp).regular()) {
+          throw std::invalid_argument("cosmoss: text encoder file not found: " + util::path_utf8(tp));
+        }
+        options.text_encoder_file = tp;
+      }
+      if (!given("--dit")) {
+        cosmoss_sel = select_cosmoss_dit(*cosmoss, image_conditioned, kernels::nvfp4::available());
+        options.dit_file = cosmoss_sel->dit;
+        if (cosmoss_sel->is_8step) {
+          const bool has_te =
+              !cosmoss->dmd8.time_embedding.empty() && util::file_info(cosmoss->dmd8.time_embedding).regular();
+          const bool has_ds = !cosmoss->dmd8.dataspace.empty() && util::file_info(cosmoss->dmd8.dataspace).regular();
+          if (has_te && !given("--time-embedding")) options.time_embedding_file = cosmoss->dmd8.time_embedding;
+          if (has_ds && !given("--sampler") && !given("--dataspace") && !distill_dataspace) {
+            req.sampler = pipeline::SamplerKind::kDataSpace;
+            req.dataspace_path = cosmoss->dmd8.dataspace;
+          }
+          if (has_te && has_ds && !distill && !given("--sampler")) {
+            if (!given("--steps") && !in_params("steps")) req.steps = cosmoss->dmd8.steps;
+            if (!given("--cfg") && !in_params("cfg")) req.cfg = cosmoss->dmd8.cfg;
+          }
+        } else if (!distill) {
+          if (!given("--steps") && !in_params("steps")) req.steps = cosmoss->base_defaults.steps;
+          if (!given("--cfg") && !in_params("cfg")) req.cfg = cosmoss->base_defaults.cfg;
+        }
+      }
+      if (!given("--tier")) {
+        options.tier = cosmoss_sel ? cosmoss_sel->inferred_tier : infer_tier_from_dit(options.dit_file);
+      }
+    }
+
+    // Apply --distill defaults and anti-double-apply guard for DiTs with baked DMD8 LoRA.
+    if (distill) {
+      if (!given("--cfg") && !in_params("cfg")) req.cfg = 1.0;
+      if (!given("--steps") && !in_params("steps") && distill_steps > 0) req.steps = distill_steps;
+    }
+    if (!pending_distill_loras.empty()) {
+      const bool baked_by_manifest = cosmoss.has_value() && cosmoss_sel.has_value() && cosmoss_sel->is_8step &&
+                                     cosmoss->dmd8.baked_lora;
+      const bool baked_by_header = !options.dit_file.empty() && file_has_baked_dmd_lora(options.dit_file);
+      if (baked_by_manifest || baked_by_header) {
+        for (const auto& pd : pending_distill_loras) {
+          std::fprintf(stderr,
+                       "note: skipping distill LoRA %s because the selected DiT already has baked DMD8 LoRA\n",
+                       util::path_utf8(pd.path).c_str());
+        }
+      } else {
+        std::size_t inserted = 0;
+        for (const auto& pd : pending_distill_loras) {
+          const std::size_t pos = std::min(pd.insert_at + inserted, req.loras.size());
+          req.loras.insert(req.loras.begin() + static_cast<std::ptrdiff_t>(pos), {pd.path, pd.strength});
+          ++inserted;
+        }
+      }
+    }
+
+    // Resolve `--cartridge` bare names against `<cosmoss_dir>/<cartridges_dir>/<name>[.safetensors]`.
+    for (pipeline::Request::CartridgeSpec& c : req.cartridges) {
+      c.path = resolve_cartridge_path(c.path, cosmoss ? &*cosmoss : nullptr);
+    }
+
+    // Accelerator settings that do nothing (from flags or --params, after the distill/cosmoss defaults).
+    if ((given("--step-cache-threshold") || in_params("step_cache_threshold")) && !req.accel.step_cache_on()) {
+      std::fprintf(stderr, "warning: the step-cache threshold has no effect without --step-cache fbcache|taylorseer\n");
+    }
+    if ((req.accel.cfg_truncation < 1.0 || req.accel.cfg_dyn_thresh > 0.0) && req.cfg == 1.0) {
+      std::fprintf(stderr, "warning: CFG truncation has no effect without CFG (cfg 1)\n");
+    }
+
+    if (!conditioning_file.empty()) {
+      req.conditioning = pipeline::load_conditioning_safetensors(conditioning_file);
+    }
     if (distill_dataspace && req.sampler == pipeline::SamplerKind::kDataSpace && (!init_image.empty() || !hires.empty())) {
       throw std::invalid_argument("--distill selected the bundle's dataspace sampler, which cannot start from an image "
                                   "(--init-image, --hires); pass --sampler after --distill to use another sampler");

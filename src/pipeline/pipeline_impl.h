@@ -123,13 +123,57 @@ struct Bundle {
   std::uint64_t te_hash = 0;  // embedding-cache identity of the text encoder's weights (0: not indexed)
 };
 
+// Resolves tokenizer.json for a bundle directory:
+//   1. If `dir / "cosmoss.json"` exists and has a non-empty string `"tokenizer"` field, resolve it relative to `dir`.
+//   2. Else if `dir / "tokenizer.json"` exists (flat COSMOSS layout), use it.
+//   3. Else fall back to `dir / "tokenizer" / "tokenizer.json"` (standard diffusers/HF bundle layout).
+inline std::filesystem::path resolve_bundle_tokenizer(const std::filesystem::path& dir) {
+  const std::filesystem::path manifest_path = dir / "cosmoss.json";
+  if (util::file_info(manifest_path).regular()) {
+    std::string text;
+    try {
+      const weights::FileReader in(manifest_path);
+      if (in.size() > weights::kMaxConfigBytes) {
+        throw weights::IndexError(util::path_utf8(manifest_path) + ": " + std::to_string(in.size()) +
+                                  " bytes exceeds the limit of " + std::to_string(weights::kMaxConfigBytes));
+      }
+      text.resize(static_cast<std::size_t>(in.size()));
+      in.read_at(0, text.data(), text.size());
+    } catch (const weights::IoError& e) {
+      throw weights::IndexError(e.what());
+    }
+    json::Value doc;
+    try {
+      doc = json::parse(text, {.max_values = weights::kMaxConfigValues});
+    } catch (const json::ParseError& e) {
+      throw weights::IndexError(util::path_utf8(manifest_path) + ": " + e.what());
+    }
+    if (!doc.is_object()) throw weights::IndexError(util::path_utf8(manifest_path) + ": not a JSON object");
+    if (const json::Value* tv = doc.find("tokenizer"); tv != nullptr) {
+      if (!tv->is_string() || tv->as_string().empty()) {
+        throw weights::IndexError(util::path_utf8(manifest_path) + ": 'tokenizer' must be a non-empty string");
+      }
+      const std::filesystem::path rel = util::path_from_utf8(tv->as_string());
+      const std::filesystem::path tok_path = rel.is_absolute() ? rel : dir / rel;
+      util::check_user_path(tok_path, "tokenizer");
+      if (!util::file_info(tok_path).regular()) {
+        throw weights::IndexError(util::path_utf8(manifest_path) + ": tokenizer not found: " + util::path_utf8(tok_path));
+      }
+      return tok_path;
+    }
+  }
+  const std::filesystem::path flat_tok = dir / "tokenizer.json";
+  if (util::file_info(flat_tok).regular()) return flat_tok;
+  return dir / "tokenizer" / "tokenizer.json";
+}
+
 // The bundle's index without the components in `skip` (weights::BuildOptions::skip; a .mossidx is read the same way)
 // and its tokenizer. The folder has passed check_supported_bundle.
 inline std::unique_ptr<Bundle> open_bundle(const std::filesystem::path& dir, weights::ComponentSet skip) {
   const std::filesystem::path idx = dir / "moss.mossidx";
   weights::ModelIndex index = util::file_info(idx).regular() ? weights::load_index(idx, dir, skip)
                                                              : weights::build_index(dir, {.skip = skip});
-  auto b = std::unique_ptr<Bundle>(new Bundle{dir, std::move(index), tok::Tokenizer::load(dir / "tokenizer" / "tokenizer.json"), 0});
+  auto b = std::unique_ptr<Bundle>(new Bundle{dir, std::move(index), tok::Tokenizer::load(resolve_bundle_tokenizer(dir)), 0});
   if (!skip.has(weights::Component::kTextEncoder)) b->te_hash = text_encoder_hash(b->index);
   return b;
 }
@@ -218,6 +262,7 @@ inline void check_user_paths(const PipelineOptions& o, const Request& r) {
       {&r.model, "model"}, {&r.dataspace_path, "dataspace_path"}, {&r.control.adapter, "control_adapter"}};
   for (const auto& [path, what] : paths) util::check_user_path(*path, what);
   for (const lora::LoraSpec& l : r.loras) util::check_user_path(l.path, "loras");
+  for (const Request::CartridgeSpec& c : r.cartridges) util::check_user_path(c.path, "cartridge");
 }
 
 // On a Volta or Turing device: throws NotSupportedError for what still needs sm_80+ kernels (pipeline.cpp). No-op elsewhere.
@@ -574,7 +619,10 @@ struct Pipeline::Impl {
     if (it == bundles.end()) {
       const auto t0 = Clock::now();
       if (!util::file_info(dir).directory()) throw std::invalid_argument("model bundle not found: " + util::path_utf8(dir));
-      weights::check_supported_bundle(dir, !options.skip_text_encoder);  // plain refusal of other models, before any weight file is read
+      const bool all_replaced = replaced.has(weights::Component::kTextEncoder) &&
+                                replaced.has(weights::Component::kTransformer) &&
+                                replaced.has(weights::Component::kVae);
+      weights::check_supported_bundle(dir, !options.skip_text_encoder, all_replaced);  // plain refusal of other models, before any weight file is read
       if (replaced.has(weights::Component::kTransformer)) dit_file_source(load_s);
       if (replaced.has(weights::Component::kTextEncoder) && !options.skip_text_encoder) te_file_source(load_s);
       if (replaced.has(weights::Component::kVae)) vae_file_index();

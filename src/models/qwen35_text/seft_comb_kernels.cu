@@ -229,6 +229,15 @@ __global__ void readout_apply_role_prior_kernel(const __nv_bfloat16* __restrict_
   out[idx] = __float2bfloat16_rn(fmaf(bf(pred[idx]), scale[r], mean[static_cast<std::int64_t>(r) * out_dim + c]));
 }
 
+__global__ void add_residual_f32_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ delta,
+                                        __nv_bfloat16* __restrict__ out, std::int64_t total, int cols,
+                                        bool broadcast) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const std::int64_t d_idx = broadcast ? (idx % cols) : idx;
+  out[idx] = __float2bfloat16_rn(bf(x[idx]) + delta[d_idx]);
+}
+
 }  // namespace
 
 void rms_norm_1c(const Tensor& x, const Tensor& weight, const Tensor& out, cudaStream_t stream, float eps) {
@@ -419,6 +428,23 @@ void readout_apply_role_prior(const Tensor& pred, const Tensor& role_ids, const 
   readout_apply_role_prior_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
       pred.ptr<__nv_bfloat16>(), role_ids.ptr<int>(), role_mean_f32.ptr<float>(), role_scale_f32.ptr<float>(),
       out.ptr<__nv_bfloat16>(), pred.dim(0), static_cast<int>(pred.dim(1)));
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+void add_residual_f32(const Tensor& x, const Tensor& delta_f32, const Tensor& out, bool broadcast,
+                      cudaStream_t stream) {
+  require(x.device == Device::kCUDA && delta_f32.device == Device::kCUDA && out.device == Device::kCUDA &&
+              x.dtype == DType::kBF16 && out.dtype == DType::kBF16 && delta_f32.dtype == DType::kF32 &&
+              x.rank == 2 && out.rank == 2 && x.is_contiguous() && out.is_contiguous() &&
+              delta_f32.is_contiguous() && x.dim(0) == out.dim(0) && x.dim(1) == out.dim(1) &&
+              (broadcast ? (delta_f32.numel() == x.dim(1)) : (delta_f32.numel() == x.numel())),
+          "add_residual_f32 shape/dtype mismatch");
+  const std::int64_t total = x.numel();
+  if (total == 0) return;
+  constexpr int kThreads = 256;
+  add_residual_f32_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+      x.ptr<__nv_bfloat16>(), delta_f32.ptr<float>(), out.ptr<__nv_bfloat16>(), total,
+      static_cast<int>(x.dim(1)), broadcast);
   MI_CUDA_CHECK_LAUNCH();
 }
 

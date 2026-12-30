@@ -312,8 +312,9 @@ const TeTensor* find_qwen35_text_tensor(std::string_view name) {
   return it != t.end() && it->name == name ? &*it : nullptr;
 }
 
-void check_supported_bundle(const fs::path& dir, bool require_text_encoder) {
+void check_supported_bundle(const fs::path& dir, bool require_text_encoder, bool allow_flat_cosmoss) {
   if (!util::file_info(dir).directory()) throw IndexError(path_utf8(dir) + ": not a directory");
+  const bool flat_cosmoss = allow_flat_cosmoss || util::file_info(dir / "cosmoss.json").regular();
 
   // Class names only describe what was found: a folder whose architecture fields all match is accepted whatever its
   // classes are called. model_index.json naming another pipeline does make a missing config "another model".
@@ -347,8 +348,10 @@ void check_supported_bundle(const fs::path& dir, bool require_text_encoder) {
     found.insert(found.end(), diffs.begin(), diffs.end());
   };
 
-  const json::Value dit = required("transformer/config.json");
-  {
+  const std::optional<json::Value> dit_opt = flat_cosmoss ? read_config(dir / "transformer/config.json")
+                                                          : std::optional<json::Value>(required("transformer/config.json"));
+  if (dit_opt) {
+    const json::Value& dit = *dit_opt;
     std::vector<std::string> diffs;
     compare_fields(dit, "transformer", {{"dim", 3072}, {"ffn_dim", 8192}, {"freq_dim", 256}, {"latent_channels", 128},
                                         {"num_heads", 24}, {"num_layers", 42}, {"text_dim", 4096}}, diffs);
@@ -358,33 +361,37 @@ void check_supported_bundle(const fs::path& dir, bool require_text_encoder) {
   }
 
   if (require_text_encoder) {
-    const json::Value te = required("text_encoder/config.json");
-    std::vector<std::string> diffs;
-    const json::Value* tc = te.find("text_config");
-    if (tc == nullptr || !tc->is_object()) {
-      diffs.push_back("a text encoder config without text_config");
-    } else {
-      compare_fields(*tc, "text encoder", {{"vocab_size", 248320}, {"hidden_size", 4096}, {"num_hidden_layers", 32},
-                                           {"intermediate_size", 12288}, {"num_attention_heads", 16}, {"num_key_value_heads", 4},
-                                           {"head_dim", 256}, {"linear_num_key_heads", 16}, {"linear_num_value_heads", 32},
-                                           {"linear_key_head_dim", 128}, {"linear_value_head_dim", 128}, {"linear_conv_kernel_dim", 4}},
-                     diffs);
-      // Three linear-attention layers, then one full-attention layer, eight times.
-      const json::Value* lt = tc->find("layer_types");
-      bool pattern = lt != nullptr && lt->is_array() && lt->as_array().size() == 32;
-      for (std::size_t i = 0; pattern && i < 32; ++i) {
-        const json::Value& v = lt->as_array()[i];
-        pattern = v.is_string() && v.as_string() == (i % 4 == 3 ? "full_attention" : "linear_attention");
+    const std::optional<json::Value> te_opt = flat_cosmoss ? read_config(dir / "text_encoder/config.json")
+                                                           : std::optional<json::Value>(required("text_encoder/config.json"));
+    if (te_opt) {
+      const json::Value& te = *te_opt;
+      std::vector<std::string> diffs;
+      const json::Value* tc = te.find("text_config");
+      if (tc == nullptr || !tc->is_object()) {
+        diffs.push_back("a text encoder config without text_config");
+      } else {
+        compare_fields(*tc, "text encoder", {{"vocab_size", 248320}, {"hidden_size", 4096}, {"num_hidden_layers", 32},
+                                             {"intermediate_size", 12288}, {"num_attention_heads", 16}, {"num_key_value_heads", 4},
+                                             {"head_dim", 256}, {"linear_num_key_heads", 16}, {"linear_num_value_heads", 32},
+                                             {"linear_key_head_dim", 128}, {"linear_value_head_dim", 128}, {"linear_conv_kernel_dim", 4}},
+                       diffs);
+        // Three linear-attention layers, then one full-attention layer, eight times.
+        const json::Value* lt = tc->find("layer_types");
+        bool pattern = lt != nullptr && lt->is_array() && lt->as_array().size() == 32;
+        for (std::size_t i = 0; pattern && i < 32; ++i) {
+          const json::Value& v = lt->as_array()[i];
+          pattern = v.is_string() && v.as_string() == (i % 4 == 3 ? "full_attention" : "linear_attention");
+        }
+        if (!pattern) diffs.push_back("text encoder layer_types other than MOSS-Image's (3 linear + 1 full attention, 8 times)");
       }
-      if (!pattern) diffs.push_back("text encoder layer_types other than MOSS-Image's (3 linear + 1 full attention, 8 times)");
+      std::string cls;
+      if (const std::string type = string_field(te, "model_type"); !type.empty() && type != "qwen3_5") {
+        const json::Value* arch = te.find("architectures");
+        const bool named = arch != nullptr && arch->is_array() && !arch->as_array().empty() && arch->as_array()[0].is_string();
+        cls = "text encoder " + (named ? arch->as_array()[0].as_string() : type);
+      }
+      add(cls, std::move(diffs));
     }
-    std::string cls;
-    if (const std::string type = string_field(te, "model_type"); !type.empty() && type != "qwen3_5") {
-      const json::Value* arch = te.find("architectures");
-      const bool named = arch != nullptr && arch->is_array() && !arch->as_array().empty() && arch->as_array()[0].is_string();
-      cls = "text encoder " + (named ? arch->as_array()[0].as_string() : type);
-    }
-    add(cls, std::move(diffs));
   }
 
   if (const std::optional<json::Value> vae = read_config(dir / "vae" / "config.json")) {

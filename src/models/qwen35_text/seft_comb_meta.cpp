@@ -294,12 +294,12 @@ SeftCombModel::SeftCombModel(const std::filesystem::path& path)
 
   // 1. Validate host-resident embedding table
   if (cfg_.embed_bits == 16) {
-    const auto& emb = require_exact(st_, "backbone.embed_tokens.weight", {DType::kBF16}, {cfg_.vocab_size, cfg_.dim});
+    const weights::TensorInfo emb = require_exact(st_, "backbone.embed_tokens.weight", {DType::kBF16}, {cfg_.vocab_size, cfg_.dim});
     embed_bytes_ = static_cast<std::size_t>(emb.nbytes);
   } else {
-    const auto& emb = require_exact(st_, "backbone.embed_tokens.weight", {DType::kI8}, {cfg_.vocab_size, cfg_.dim});
-    const auto& sc = require_exact(st_, "backbone.embed_tokens.scales", {DType::kF16, DType::kF32},
-                                   {cfg_.vocab_size, cfg_.dim / cfg_.embed_group_size});
+    const weights::TensorInfo emb = require_exact(st_, "backbone.embed_tokens.weight", {DType::kI8}, {cfg_.vocab_size, cfg_.dim});
+    const weights::TensorInfo sc = require_exact(st_, "backbone.embed_tokens.scales", {DType::kF16, DType::kF32},
+                                                 {cfg_.vocab_size, cfg_.dim / cfg_.embed_group_size});
     embed_bytes_ = static_cast<std::size_t>(emb.nbytes + sc.nbytes);
   }
 
@@ -432,6 +432,301 @@ const weights::TensorInfo& SeftCombModel::require_tensor(std::string_view name) 
   const weights::TensorInfo* t = st_.find(name);
   if (t == nullptr) fail("missing tensor '" + std::string(name) + "'");
   return *t;
+}
+
+namespace {
+
+std::vector<float> read_cartridge_f32(const weights::FileReader& reader, const weights::TensorInfo& info,
+                                      const std::filesystem::path& path) {
+  const std::int64_t n = info.numel();
+  if (n <= 0) {
+    throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) + ": tensor '" + info.name + "' is empty");
+  }
+  const std::size_t count = static_cast<std::size_t>(n);
+  std::vector<float> out(count);
+  if (info.dtype == weights::DType::kBF16) {
+    std::vector<std::uint16_t> tmp(count);
+    reader.read_at(info.offset, tmp.data(), count * sizeof(std::uint16_t));
+    for (std::size_t i = 0; i < count; ++i) {
+      out[i] = quant::bf16_to_float(tmp[i]);
+      if (!std::isfinite(out[i])) {
+        throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) + ": tensor '" + info.name +
+                                    "' contains non-finite values");
+      }
+    }
+  } else if (info.dtype == weights::DType::kF32) {
+    reader.read_at(info.offset, out.data(), count * sizeof(float));
+    for (std::size_t i = 0; i < count; ++i) {
+      if (!std::isfinite(out[i])) {
+        throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) + ": tensor '" + info.name +
+                                    "' contains non-finite values");
+      }
+    }
+  } else {
+    throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) + ": tensor '" + info.name +
+                                "' must be BF16 or F32, got " + weights::dtype_name(info.dtype));
+  }
+  return out;
+}
+
+}  // namespace
+
+LoadedCartridge load_concept_cartridge(const std::filesystem::path& path, float scale) {
+  if (!std::isfinite(scale)) {
+    throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) + ": scale must be finite");
+  }
+  const util::FileInfo fi = util::file_info(path);
+  if (!fi.regular()) {
+    throw std::invalid_argument("seft_comb cartridge not found: " + util::path_utf8(path));
+  }
+  const weights::SafetensorsFile st(path);
+  const auto fmt_it = st.metadata().find("format");
+  if (fmt_it == st.metadata().end() || fmt_it->second != kCartridgeFormatV1) {
+    const std::string got = fmt_it == st.metadata().end() ? "<missing>" : fmt_it->second;
+    throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) + ": expected metadata format '" +
+                                kCartridgeFormatV1 + "', got '" + got + "'");
+  }
+  if (st.tensors().empty()) {
+    throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) +
+                                ": must contain at least one of concept_tokens, concept_mid, concept_out");
+  }
+
+  const weights::FileReader reader(path);
+  LoadedCartridge out;
+  out.path = path;
+  out.scale = scale;
+
+  for (const weights::TensorInfo& t : st.tensors()) {
+    if (t.name == "concept_tokens") {
+      std::int64_t r = 0;
+      if (t.shape.size() == 2 && t.shape[1] == kCartridgeOutDim) {
+        r = t.shape[0];
+      } else if (t.shape.size() == 3 && t.shape[0] == 1 && t.shape[2] == kCartridgeOutDim) {
+        r = t.shape[1];
+      } else {
+        throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) +
+                                    ": concept_tokens must have shape [R, 4096] or [1, R, 4096], got " +
+                                    shape_str(t.shape));
+      }
+      if (r < 1 || r > kMaxCartridgeTokens) {
+        throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) +
+                                    ": concept_tokens count " + std::to_string(r) + " must be in [1, " +
+                                    std::to_string(kMaxCartridgeTokens) + "]");
+      }
+      out.num_tokens = r;
+      out.concept_tokens = read_cartridge_f32(reader, t, path);
+    } else if (t.name == "concept_mid") {
+      std::int64_t rows = 0;
+      if (t.shape.size() == 1 && t.shape[0] == kCartridgeMidDim) {
+        rows = 1;
+      } else if (t.shape.size() == 2 && t.shape[1] == kCartridgeMidDim && t.shape[0] >= 1) {
+        rows = t.shape[0];
+      } else {
+        throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) +
+                                    ": concept_mid must have shape [2048], [1, 2048], or [S, 2048], got " +
+                                    shape_str(t.shape));
+      }
+      out.mid_rows = rows;
+      out.concept_mid = read_cartridge_f32(reader, t, path);
+    } else if (t.name == "concept_out") {
+      std::int64_t rows = 0;
+      if (t.shape.size() == 1 && t.shape[0] == kCartridgeOutDim) {
+        rows = 1;
+      } else if (t.shape.size() == 2 && t.shape[1] == kCartridgeOutDim && t.shape[0] >= 1) {
+        rows = t.shape[0];
+      } else {
+        throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) +
+                                    ": concept_out must have shape [4096], [1, 4096], or [S, 4096], got " +
+                                    shape_str(t.shape));
+      }
+      out.out_rows = rows;
+      out.concept_out = read_cartridge_f32(reader, t, path);
+    } else {
+      throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(path) + ": unexpected tensor '" + t.name + "'");
+    }
+  }
+
+  Xxh64 h(0x4341525452494447ULL);
+  const std::string pkey = util::path_utf8(util::path_key(path));
+  h.update(pkey.data(), pkey.size());
+  const std::uint64_t fmeta[] = {fi.size, static_cast<std::uint64_t>(fi.mtime_ns), fi.volume, fi.id, fi.id_high};
+  h.update(fmeta, sizeof(fmeta));
+  std::uint32_t scale_bits = 0;
+  std::memcpy(&scale_bits, &scale, sizeof(scale_bits));
+  h.update(&scale_bits, sizeof(scale_bits));
+  for (const auto& [k, v] : st.metadata()) {
+    h.update(k.data(), k.size());
+    h.update(v.data(), v.size());
+  }
+  for (const weights::TensorInfo& t : st.tensors()) {
+    h.update(t.name.data(), t.name.size());
+    h.update(&t.dtype, sizeof(t.dtype));
+    h.update(t.shape.data(), t.shape.size() * sizeof(std::int64_t));
+    h.update(&t.offset, sizeof(t.offset));
+  }
+  out.identity_hash = h.digest();
+  return out;
+}
+
+ComposedCartridges compose_cartridges(std::span<const LoadedCartridge> cartridges) {
+  ComposedCartridges out;
+  if (cartridges.empty()) return out;
+
+  Xxh64 h(0x434F4D5043415254ULL);
+  for (const LoadedCartridge& c : cartridges) {
+    if (!std::isfinite(c.scale)) {
+      throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(c.path) + ": scale must be finite");
+    }
+    h.update(&c.identity_hash, sizeof(c.identity_hash));
+
+    if (c.num_tokens > 0) {
+      const std::size_t expected = static_cast<std::size_t>(c.num_tokens) * static_cast<std::size_t>(kCartridgeOutDim);
+      if (c.concept_tokens.size() != expected) {
+        throw std::invalid_argument("seft_comb cartridge: concept_tokens buffer size mismatch");
+      }
+      out.tokens_bf16.reserve(out.tokens_bf16.size() + expected);
+      for (std::size_t i = 0; i < expected; ++i) {
+        const float scaled = c.concept_tokens[i] * c.scale;
+        if (!std::isfinite(scaled)) {
+          throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(c.path) +
+                                      ": scaled concept_tokens overflows to non-finite value");
+        }
+        out.tokens_bf16.push_back(quant::float_to_bf16(scaled));
+      }
+      out.total_tokens += c.num_tokens;
+    }
+
+    if (c.mid_rows == 1) {
+      if (c.concept_mid.size() != static_cast<std::size_t>(kCartridgeMidDim)) {
+        throw std::invalid_argument("seft_comb cartridge: concept_mid buffer size mismatch");
+      }
+      if (!out.has_mid_broadcast) {
+        out.mid_broadcast.assign(static_cast<std::size_t>(kCartridgeMidDim), 0.0f);
+        out.has_mid_broadcast = true;
+      }
+      for (std::size_t i = 0; i < static_cast<std::size_t>(kCartridgeMidDim); ++i) {
+        const float v = out.mid_broadcast[i] + c.concept_mid[i] * c.scale;
+        if (!std::isfinite(v)) {
+          throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(c.path) +
+                                      ": accumulated concept_mid overflows to non-finite value");
+        }
+        out.mid_broadcast[i] = v;
+      }
+    } else if (c.mid_rows > 1) {
+      const std::size_t expected = static_cast<std::size_t>(c.mid_rows) * static_cast<std::size_t>(kCartridgeMidDim);
+      if (c.concept_mid.size() != expected) {
+        throw std::invalid_argument("seft_comb cartridge: concept_mid buffer size mismatch");
+      }
+      if (out.mid_seq_len == 0) {
+        out.mid_seq_len = c.mid_rows;
+        out.mid_seq.assign(expected, 0.0f);
+      } else if (out.mid_seq_len != c.mid_rows) {
+        throw std::invalid_argument("seft_comb cartridge: conflicting concept_mid sequence lengths (" +
+                                    std::to_string(out.mid_seq_len) + " vs " + std::to_string(c.mid_rows) + ")");
+      }
+      for (std::size_t i = 0; i < expected; ++i) {
+        const float v = out.mid_seq[i] + c.concept_mid[i] * c.scale;
+        if (!std::isfinite(v)) {
+          throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(c.path) +
+                                      ": accumulated concept_mid overflows to non-finite value");
+        }
+        out.mid_seq[i] = v;
+      }
+    }
+
+    if (c.out_rows == 1) {
+      if (c.concept_out.size() != static_cast<std::size_t>(kCartridgeOutDim)) {
+        throw std::invalid_argument("seft_comb cartridge: concept_out buffer size mismatch");
+      }
+      if (!out.has_out_broadcast) {
+        out.out_broadcast.assign(static_cast<std::size_t>(kCartridgeOutDim), 0.0f);
+        out.has_out_broadcast = true;
+      }
+      for (std::size_t i = 0; i < static_cast<std::size_t>(kCartridgeOutDim); ++i) {
+        const float v = out.out_broadcast[i] + c.concept_out[i] * c.scale;
+        if (!std::isfinite(v)) {
+          throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(c.path) +
+                                      ": accumulated concept_out overflows to non-finite value");
+        }
+        out.out_broadcast[i] = v;
+      }
+    } else if (c.out_rows > 1) {
+      const std::size_t expected = static_cast<std::size_t>(c.out_rows) * static_cast<std::size_t>(kCartridgeOutDim);
+      if (c.concept_out.size() != expected) {
+        throw std::invalid_argument("seft_comb cartridge: concept_out buffer size mismatch");
+      }
+      if (out.out_seq_len == 0) {
+        out.out_seq_len = c.out_rows;
+        out.out_seq.assign(expected, 0.0f);
+      } else if (out.out_seq_len != c.out_rows) {
+        throw std::invalid_argument("seft_comb cartridge: conflicting concept_out sequence lengths (" +
+                                    std::to_string(out.out_seq_len) + " vs " + std::to_string(c.out_rows) + ")");
+      }
+      for (std::size_t i = 0; i < expected; ++i) {
+        const float v = out.out_seq[i] + c.concept_out[i] * c.scale;
+        if (!std::isfinite(v)) {
+          throw std::invalid_argument("seft_comb cartridge " + util::path_utf8(c.path) +
+                                      ": accumulated concept_out overflows to non-finite value");
+        }
+        out.out_seq[i] = v;
+      }
+    }
+  }
+  out.identity_hash = h.digest();
+  return out;
+}
+
+ComposedCartridges load_and_compose_cartridges(std::span<const CartridgeInput> specs) {
+  std::vector<LoadedCartridge> loaded;
+  loaded.reserve(specs.size());
+  for (const CartridgeInput& s : specs) loaded.push_back(load_concept_cartridge(s.path, s.scale));
+  return compose_cartridges(loaded);
+}
+
+std::vector<std::uint16_t> splice_pre_suffix_bf16(std::span<const std::uint16_t> orig_tokens,
+                                                  std::span<const std::uint16_t> insert_tokens, std::int64_t dim) {
+  if (dim <= 0) throw std::invalid_argument("seft_comb::splice_pre_suffix_bf16: dim must be positive");
+  const std::size_t d = static_cast<std::size_t>(dim);
+  if (orig_tokens.size() % d != 0 || insert_tokens.size() % d != 0) {
+    throw std::invalid_argument("seft_comb::splice_pre_suffix_bf16: buffer size must be a multiple of dim");
+  }
+  const std::int64_t orig_len = static_cast<std::int64_t>(orig_tokens.size() / d);
+  const std::int64_t r = static_cast<std::int64_t>(insert_tokens.size() / d);
+  if (r == 0) return std::vector<std::uint16_t>(orig_tokens.begin(), orig_tokens.end());
+  if (orig_len < 7) {
+    throw std::invalid_argument("seft_comb::splice_pre_suffix_bf16: MOSS sequence must have >= 7 suffix tokens, got " +
+                                std::to_string(orig_len));
+  }
+  const std::int64_t pre_len = orig_len - 7;
+  const std::int64_t suf_len = 7;
+  std::vector<std::uint16_t> out(static_cast<std::size_t>(orig_len + r) * d);
+  const std::size_t pre_elems = static_cast<std::size_t>(pre_len) * d;
+  const std::size_t ins_elems = static_cast<std::size_t>(r) * d;
+  const std::size_t suf_elems = static_cast<std::size_t>(suf_len) * d;
+  if (pre_elems > 0) {
+    std::memcpy(out.data(), orig_tokens.data(), pre_elems * sizeof(std::uint16_t));
+  }
+  std::memcpy(out.data() + pre_elems, insert_tokens.data(), ins_elems * sizeof(std::uint16_t));
+  std::memcpy(out.data() + pre_elems + ins_elems, orig_tokens.data() + pre_elems, suf_elems * sizeof(std::uint16_t));
+  return out;
+}
+
+std::vector<std::int64_t> expand_cu_seqlens(std::span<const std::int64_t> cu_seqlens, std::int64_t added_per_seq) {
+  if (cu_seqlens.size() < 2 || cu_seqlens.front() != 0) {
+    throw std::invalid_argument("seft_comb::expand_cu_seqlens: cu_seqlens must start at 0 with >= 1 sequence");
+  }
+  if (added_per_seq < 0) {
+    throw std::invalid_argument("seft_comb::expand_cu_seqlens: added_per_seq must be non-negative");
+  }
+  std::vector<std::int64_t> out;
+  out.reserve(cu_seqlens.size());
+  out.push_back(0);
+  for (std::size_t i = 1; i < cu_seqlens.size(); ++i) {
+    const std::int64_t len = cu_seqlens[i] - cu_seqlens[i - 1];
+    if (len < 0) throw std::invalid_argument("seft_comb::expand_cu_seqlens: cu_seqlens must be non-decreasing");
+    out.push_back(out.back() + len + added_per_seq);
+  }
+  return out;
 }
 
 }  // namespace mi::qwen35_text

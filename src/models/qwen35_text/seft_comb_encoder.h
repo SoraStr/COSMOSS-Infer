@@ -43,6 +43,50 @@ namespace mi::qwen35_text {
 
 inline constexpr const char* kSeftCombArchV6_2B = "seft_comb_v6_2b";
 inline constexpr std::uint32_t kSeftCombNumericsVersion = 1;
+inline constexpr const char* kCartridgeFormatV1 = "cosmoss-cartridge-v1";
+inline constexpr std::int64_t kMaxCartridgeTokens = 256;
+inline constexpr std::int64_t kCartridgeMidDim = 2048;
+inline constexpr std::int64_t kCartridgeOutDim = 4096;
+
+// Pure-host Concept Cartridge specification and payload (format: "cosmoss-cartridge-v1").
+// Tensors (all optional, at least one required, BF16 or F32, validated finite):
+//   - concept_tokens: [R, 4096] or [1, R, 4096] (1 <= R <= 256) -> spliced right before the 7 chat suffix tokens.
+//   - concept_mid:    [2048], [1, 2048], or [S, 2048] -> added to h_0 right after pyramid_tap.
+//   - concept_out:    [4096], [1, 4096], or [S, 4096] -> added to pred right after readout.
+struct CartridgeInput {
+  std::filesystem::path path;
+  float scale = 1.0f;
+};
+
+struct LoadedCartridge {
+  std::filesystem::path path;
+  float scale = 1.0f;
+  std::int64_t num_tokens = 0;
+  std::vector<float> concept_tokens;  // [num_tokens, 4096] unscaled F32
+  std::int64_t mid_rows = 0;          // 0 if absent, 1 for broadcast, or S
+  std::vector<float> concept_mid;     // [mid_rows, 2048] unscaled F32
+  std::int64_t out_rows = 0;          // 0 if absent, 1 for broadcast, or S
+  std::vector<float> concept_out;     // [out_rows, 4096] unscaled F32
+  std::uint64_t identity_hash = 0;    // file stamp + scale + header metadata
+};
+
+struct ComposedCartridges {
+  std::int64_t total_tokens = 0;
+  std::vector<std::uint16_t> tokens_bf16;  // [total_tokens, 4096] scaled and concatenated in CLI order
+  bool has_mid_broadcast = false;
+  std::vector<float> mid_broadcast;        // [2048] accumulated scaled broadcast
+  std::int64_t mid_seq_len = 0;            // 0 if no per-token concept_mid
+  std::vector<float> mid_seq;              // [mid_seq_len, 2048] accumulated scaled per-token
+  bool has_out_broadcast = false;
+  std::vector<float> out_broadcast;        // [4096] accumulated scaled broadcast
+  std::int64_t out_seq_len = 0;            // 0 if no per-token concept_out
+  std::vector<float> out_seq;              // [out_seq_len, 4096] accumulated scaled per-token
+  std::uint64_t identity_hash = 0;
+
+  bool has_mid() const { return has_mid_broadcast || mid_seq_len > 0; }
+  bool has_out() const { return has_out_broadcast || out_seq_len > 0; }
+  bool has_any() const { return total_tokens > 0 || has_mid() || has_out(); }
+};
 
 struct SeftCombConfig {
   std::string arch = kSeftCombArchV6_2B;
@@ -90,6 +134,20 @@ SeftCombConfig parse_and_validate_seft_comb(const weights::SafetensorsFile& st);
 //   0 = body tokens, 1..3 = 3 prefix tokens, 4..10 = 7 chat suffix tokens.
 // cu_seqlens must satisfy cu[0] == 0 and each sequence length >= 10 (throws std::invalid_argument otherwise).
 std::vector<std::int32_t> build_moss_role_ids(std::span<const std::int64_t> cu_seqlens);
+
+// Pure-host Concept Cartridge loader, composer, and pre-suffix splicer (no CUDA dependency):
+LoadedCartridge load_concept_cartridge(const std::filesystem::path& path, float scale = 1.0f);
+ComposedCartridges compose_cartridges(std::span<const LoadedCartridge> cartridges);
+ComposedCartridges load_and_compose_cartridges(std::span<const CartridgeInput> specs);
+
+// Pure-host mirror of tools/seft_comb/comb_encoder.py::_splice_pre_suffix:
+// Inserts `insert_tokens` right before the last 7 MOSS chat suffix tokens of `orig_tokens`.
+std::vector<std::uint16_t> splice_pre_suffix_bf16(std::span<const std::uint16_t> orig_tokens,
+                                                  std::span<const std::uint16_t> insert_tokens,
+                                                  std::int64_t dim = kCartridgeOutDim);
+
+// Expands each sequence interval in `cu_seqlens` by `added_per_seq` tokens (e.g. concept_tokens count).
+std::vector<std::int64_t> expand_cu_seqlens(std::span<const std::int64_t> cu_seqlens, std::int64_t added_per_seq);
 
 // Host-side linear layout record for a SEFT-COMB file (supports BF16, INT8 ConvRot256, and W4A8 ConvRot256).
 struct SeftLinearDesc {
@@ -160,8 +218,11 @@ class SeftCombEncoder {
   SeftCombEncoder& operator=(const SeftCombEncoder&) = delete;
 
   // Encodes MOSS-formatted token sequences -> host BF16 [S_i * 4096] vectors (matching TextEncoder::encode_to_host).
+  // When `cartridges` is non-null, applies concept_mid after pyramid_tap, concept_out after readout, and splices
+  // scaled concept_tokens right before the 7 chat suffix tokens (expanding each output length by total_tokens).
   std::vector<std::vector<std::uint16_t>> encode_to_host(const std::vector<std::vector<std::int32_t>>& sequences,
-                                                         const std::atomic<bool>* cancel = nullptr);
+                                                         const std::atomic<bool>* cancel = nullptr,
+                                                         const ComposedCartridges* cartridges = nullptr);
 
   double last_compute_s() const { return last_compute_s_; }
   double last_load_s() const { return last_load_s_; }

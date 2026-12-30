@@ -227,6 +227,14 @@ struct Request {
     // The run needs the prompt without the images too.
     bool guided() const { return enabled() && (weight != 1.0f || start > 0.0 || stop < 1.0); }
   } vision;
+
+  // Native Concept Cartridge hot-plugging (`--cartridge` / `--cartridge-scale`, format "cosmoss-cartridge-v1").
+  // Applied in order by SEFT-COMB text encoders (rejected cleanly if a non-SEFT-COMB 9B text encoder is active).
+  struct CartridgeSpec {
+    std::filesystem::path path;
+    float scale = 1.0f;
+  };
+  std::vector<CartridgeSpec> cartridges;
 };
 
 inline constexpr int kMaxVisionImages = 4;

@@ -427,6 +427,9 @@ Request::ExternalConditioning load_conditioning_safetensors(const std::filesyste
 
 void validate(const Request& r) {
   if (r.conditioning.enabled()) {
+    if (!r.cartridges.empty()) {
+      throw std::invalid_argument("Concept cartridges (--cartridge) cannot be combined with external conditioning (--conditioning).");
+    }
     if (r.conditioning.positive.size() % static_cast<std::size_t>(moss_dit::kTextDim) != 0) {
       throw std::invalid_argument("External positive conditioning size must be a multiple of 4096.");
     }
@@ -614,6 +617,11 @@ void validate(const Request& r) {
                                   (r.hires.enabled() ? " and hires strength " + json_number(r.hires.strength) : std::string()) +
                                   " (raise the strength or drop the reference images).");
     }
+  }
+  for (std::size_t i = 0; i < r.cartridges.size(); ++i) {
+    const Request::CartridgeSpec& c = r.cartridges[i];
+    if (c.path.empty()) throw std::invalid_argument("Concept cartridge path must not be empty.");
+    if (!std::isfinite(c.scale)) throw std::invalid_argument("Concept cartridge scale must be finite.");
   }
   accel::validate(r.accel);
 }
@@ -811,6 +819,13 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
     m.extra.emplace_back("conditioning", q.conditioning.source_path.empty()
                                              ? std::string("external")
                                              : name(util::path_utf8(q.conditioning.source_path)));
+  }
+  if (!q.cartridges.empty()) {
+    std::string carts;
+    for (const Request::CartridgeSpec& c : q.cartridges) {
+      carts += (carts.empty() ? "" : "; ") + name(util::path_utf8(c.path)) + ":" + num(c.scale);
+    }
+    m.extra.emplace_back("cartridges", carts);
   }
   return m;
 }
@@ -1839,6 +1854,20 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   std::vector<EmbeddingKey> keys;
   std::vector<std::shared_ptr<const Embedding>> embeds;
   std::vector<std::size_t> missing;
+  qwen35_text::ComposedCartridges composed_cartridges;
+  if (!req.cartridges.empty()) {
+    if (!tes.seft_comb) {
+      throw std::invalid_argument(
+          "Concept cartridges (--cartridge) require a native SEFT-COMB text encoder (--te cosmoss-te-2b-*.safetensors); "
+          "active text encoder is " + (tes.disabled ? std::string("none") : r.te_precision) + ".");
+    }
+    std::vector<qwen35_text::CartridgeInput> inputs;
+    inputs.reserve(req.cartridges.size());
+    for (const Request::CartridgeSpec& c : req.cartridges) inputs.push_back({c.path, c.scale});
+    composed_cartridges = qwen35_text::load_and_compose_cartridges(inputs);
+  }
+  const qwen35_text::ComposedCartridges* cart_ptr = composed_cartridges.has_any() ? &composed_cartridges : nullptr;
+  const std::int64_t cart_tokens = composed_cartridges.total_tokens;
 
   if (req.conditioning.enabled()) {
     sc = req.conditioning.positive_tokens();
@@ -1894,14 +1923,39 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
       vision_prompts.emplace_back();
     }
     tm.tokenize_s = since(t0);
-    sc = static_cast<std::int64_t>(seqs[0].size());
-    su = g.do_cfg() ? static_cast<std::int64_t>(seqs[1].size()) : 0;
-    sp = plain_index != 0 ? static_cast<std::int64_t>(seqs[plain_index].size()) : 0;
+    const std::int64_t sc_te = static_cast<std::int64_t>(seqs[0].size());
+    const std::int64_t su_te = g.do_cfg() ? static_cast<std::int64_t>(seqs[1].size()) : 0;
+    const std::int64_t sp_te = plain_index != 0 ? static_cast<std::int64_t>(seqs[plain_index].size()) : 0;
+    if (cart_ptr != nullptr) {
+      for (std::size_t i = 0; i < seqs.size(); ++i) {
+        const std::int64_t slen = static_cast<std::int64_t>(seqs[i].size());
+        if (cart_ptr->mid_seq_len > 0 && slen != cart_ptr->mid_seq_len) {
+          throw std::invalid_argument("seft_comb cartridge: concept_mid sequence length " +
+                                      std::to_string(cart_ptr->mid_seq_len) + " does not match prompt length " +
+                                      std::to_string(slen));
+        }
+        if (cart_ptr->out_seq_len > 0 && slen != cart_ptr->out_seq_len) {
+          throw std::invalid_argument("seft_comb cartridge: concept_out sequence length " +
+                                      std::to_string(cart_ptr->out_seq_len) + " does not match prompt length " +
+                                      std::to_string(slen));
+        }
+        if (slen + cart_tokens > 4096) {
+          throw std::invalid_argument("Prompt length (" + std::to_string(slen) + ") plus concept cartridge tokens (" +
+                                      std::to_string(cart_tokens) + ") exceeds the 4096-token limit.");
+        }
+      }
+    }
+    sc = sc_te + cart_tokens;
+    su = g.do_cfg() ? su_te + cart_tokens : 0;
+    sp = plain_index != 0 ? sp_te + cart_tokens : 0;
     r.cond_tokens = static_cast<int>(sc);
     r.uncond_tokens = static_cast<int>(su);
 
     // Embedding cache: sequences it serves skip the text encoder. Without a sampling step (denoise strength 0) nothing
     // needs the embeddings: the text encoder does not run.
+    // Note: EmbeddingCache enforces value.data.size() == key.tokens.size() * hidden, so when concept_tokens expands
+    // sequence length we bypass cache lookup/insert while still mixing cartridge identity into keys[i].model_hash.
+    const bool use_cache = m.cache && cart_tokens == 0;
     t0 = Clock::now();
     keys.resize(seqs.size());
     embeds.resize(seqs.size());
@@ -1912,7 +1966,13 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
         // patches: pixels, size and weight), so each set of images has its own entries (the tokens must stay the sequence's).
         keys[i].model_hash = qwen35_vision::images_hash(vision_images, keys[i].model_hash);
       }
-      if (m.cache && need_dit && !preload) embeds[i] = m.cache->find(keys[i]);  // a preload plans for a new prompt
+      if (cart_ptr != nullptr) {
+        Xxh64 h(keys[i].model_hash);
+        const std::uint64_t ch = cart_ptr->identity_hash;
+        h.update(&ch, sizeof(ch));
+        keys[i].model_hash = h.digest();
+      }
+      if (use_cache && need_dit && !preload) embeds[i] = m.cache->find(keys[i]);  // a preload plans for a new prompt
       if (embeds[i]) {
         ++r.te_cache_hits;
       } else if (need_dit) {
@@ -2196,7 +2256,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     std::vector<std::vector<std::uint16_t>> out;
     try {
       if (tes.seft_comb) {
-        out = m.seft_te->encode_to_host(todo, eo.cancel);
+        out = m.seft_te->encode_to_host(todo, eo.cancel, cart_ptr);
       } else {
         // A host-resident copy not loaded yet: loaded here, cancellable between layer groups (encode() would load it
         // without the flag). A pinned copy that cannot be allocated falls back to streaming from the files.
@@ -2228,7 +2288,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
       e->hidden = qwen35_text::kHidden;
       e->data = std::move(out[k]);
       // The negative prompt (row 1) is kept: the usual empty one then never costs a pass again.
-      if (m.cache) m.cache->insert(keys[missing[k]], *e, missing[k] == 1 && g.do_cfg());
+      if (m.cache && cart_tokens == 0) m.cache->insert(keys[missing[k]], *e, missing[k] == 1 && g.do_cfg());
       embeds[missing[k]] = std::move(e);
     }
   }

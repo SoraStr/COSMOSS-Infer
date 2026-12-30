@@ -61,4 +61,10 @@ void readout_add_role_emb(const Tensor& h, const Tensor& role_ids, const Tensor&
 void readout_apply_role_prior(const Tensor& pred, const Tensor& role_ids, const Tensor& role_mean_f32,
                               const Tensor& role_scale_f32, const Tensor& out, cudaStream_t stream);
 
+// Concept Cartridge residual injection:
+//   out[t, c] = bf16(float(x[t, c]) + delta[(broadcast ? 0 : t * C) + c]).
+// x, out: contiguous bf16 [T, C] (out may alias x); delta_f32: contiguous f32 [C] (broadcast) or [T, C].
+void add_residual_f32(const Tensor& x, const Tensor& delta_f32, const Tensor& out, bool broadcast,
+                      cudaStream_t stream);
+
 }  // namespace mi::qwen35_text::seft_kernels

@@ -24,10 +24,12 @@ struct UnsupportedModelError : IndexError {
 
 // A bundle folder: the architecture fields of transformer/config.json, text_encoder/config.json and vae/config.json
 // (when present) must be MOSS-Image's. Class names (model_index.json, `_class_name`, `model_type`) only describe what
-// was found: a folder whose fields all match is accepted whatever its classes are called. Throws UnsupportedModelError,
-// or IndexError for a missing folder, a missing config (unless model_index.json names another pipeline) or an
-// unreadable or malformed config.
-void check_supported_bundle(const std::filesystem::path& dir, bool require_text_encoder = true);
+// was found: a folder whose fields all match is accepted whatever its classes are called. When `allow_flat_cosmoss`
+// is true or `dir / "cosmoss.json"` exists, missing component config JSONs are skipped (still validated when present).
+// Throws UnsupportedModelError, or IndexError for a missing folder, a missing config (unless model_index.json names
+// another pipeline) or an unreadable or malformed config.
+void check_supported_bundle(const std::filesystem::path& dir, bool require_text_encoder = true,
+                            bool allow_flat_cosmoss = false);
 
 // A single-file DiT (dit_file), from its safetensors header: the MOSS-Image tensors that every supported format keeps
 // in bf16 (embedders, time embedding, final layer, head norms) with MOSS-Image shapes, and blocks 0..41.

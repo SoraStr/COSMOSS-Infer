@@ -521,31 +521,47 @@ std::size_t SeftCombEncoder::workspace_bytes(const SeftCombModel& model, std::sp
       rows(3 * c.dim, 2) + rows(c.dim, 2) + align_up(attention::flash_fwd_workspace_bytes(t, c.bidir_heads));
   const std::size_t bidir_ffn = rows(2 * c.bidir_mlp_dim, 2) + rows(c.bidir_mlp_dim, 2);
   const std::size_t readout_ws = rows(2 * c.readout_hidden, 2) + rows(c.readout_hidden, 2) + rows(c.out_dim, 2);
+  const std::size_t cartridge_broadcast_ws = align_up(static_cast<std::size_t>(c.out_dim) * sizeof(float));
 
-  return fixed + std::max({full_attn, gdn_ws, mlp_ws, bridge_ws, pyramid_ws, bidir_attn, bidir_ffn, readout_ws});
+  return fixed + cartridge_broadcast_ws +
+         std::max({full_attn, gdn_ws, mlp_ws, bridge_ws, pyramid_ws, bidir_attn, bidir_ffn, readout_ws});
 }
 
 std::vector<std::vector<std::uint16_t>> SeftCombEncoder::encode_to_host(
-    const std::vector<std::vector<std::int32_t>>& sequences, const std::atomic<bool>* cancel) {
+    const std::vector<std::vector<std::int32_t>>& sequences, const std::atomic<bool>* cancel,
+    const ComposedCartridges* cartridges) {
   Impl& m = *impl_;
   const SeftCombConfig& c = m.cfg;
   if (sequences.empty()) throw std::invalid_argument("seft_comb::encode: no sequences");
   Batch b;
   b.cu.push_back(0);
   for (const auto& s : sequences) {
-    if (s.size() < 10) {
+    const std::int64_t slen = static_cast<std::int64_t>(s.size());
+    if (slen < 10) {
       throw std::invalid_argument("seft_comb::encode: MOSS prompt must have >= 10 tokens, got " +
-                                  std::to_string(s.size()));
+                                  std::to_string(slen));
+    }
+    if (cartridges != nullptr && cartridges->mid_seq_len > 0 && slen != cartridges->mid_seq_len) {
+      throw std::invalid_argument("seft_comb cartridge: concept_mid sequence length " +
+                                  std::to_string(cartridges->mid_seq_len) + " does not match prompt length " +
+                                  std::to_string(slen));
+    }
+    if (cartridges != nullptr && cartridges->out_seq_len > 0 && slen != cartridges->out_seq_len) {
+      throw std::invalid_argument("seft_comb cartridge: concept_out sequence length " +
+                                  std::to_string(cartridges->out_seq_len) + " does not match prompt length " +
+                                  std::to_string(slen));
     }
     for (std::int32_t id : s) {
       if (id < 0 || id >= c.vocab_size) {
         throw std::invalid_argument("seft_comb::encode: token id " + std::to_string(id) + " outside vocabulary");
       }
     }
-    b.cu.push_back(b.cu.back() + static_cast<std::int64_t>(s.size()));
-    b.max_len = std::max(b.max_len, static_cast<int>(s.size()));
+    b.cu.push_back(b.cu.back() + slen);
+    b.max_len = std::max(b.max_len, static_cast<int>(slen));
   }
   b.tokens = b.cu.back();
+  const std::vector<std::int64_t> out_cu =
+      (cartridges != nullptr && cartridges->total_tokens > 0) ? expand_cu_seqlens(b.cu, cartridges->total_tokens) : b.cu;
   const std::vector<std::int32_t> roles_host = build_moss_role_ids(b.cu);
 
   last_load_s_ = 0.0;
@@ -676,6 +692,36 @@ std::vector<std::vector<std::uint16_t>> SeftCombEncoder::encode_to_host(
     seft_kernels::gated_tanh_residual_add(x, y, hw.at("pyramid_tap.pyramid_gate"), x, m.stream);
   }
 
+  // Optional Concept Cartridge mid-space injection right after pyramid_tap (before 4L bidir blocks).
+  if (cartridges != nullptr && cartridges->has_mid()) {
+    runtime::StackScope scope(m.arena);
+    const std::size_t d = static_cast<std::size_t>(c.dim);
+    if (cartridges->mid_seq_len == 0) {
+      Tensor mid_dev = m.arena.alloc_tensor(DType::kF32, {c.dim});
+      MI_CUDA_CHECK(cudaMemcpyAsync(mid_dev.data, cartridges->mid_broadcast.data(), d * sizeof(float),
+                                    cudaMemcpyHostToDevice, m.stream));
+      seft_kernels::add_residual_f32(x, mid_dev, x, /*broadcast=*/true, m.stream);
+    } else {
+      std::vector<float> packed(static_cast<std::size_t>(b.tokens) * d);
+      b.for_each_sequence([&](std::int64_t s, std::int64_t e) {
+        const std::int64_t slen = e - s;
+        float* dst = packed.data() + static_cast<std::size_t>(s) * d;
+        std::memcpy(dst, cartridges->mid_seq.data(), static_cast<std::size_t>(slen) * d * sizeof(float));
+        if (cartridges->has_mid_broadcast) {
+          for (std::int64_t row = 0; row < slen; ++row) {
+            for (std::size_t col = 0; col < d; ++col) {
+              dst[static_cast<std::size_t>(row) * d + col] += cartridges->mid_broadcast[col];
+            }
+          }
+        }
+      });
+      Tensor mid_dev = m.arena.alloc_tensor(DType::kF32, {b.tokens, c.dim});
+      MI_CUDA_CHECK(cudaMemcpyAsync(mid_dev.data, packed.data(), packed.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, m.stream));
+      seft_kernels::add_residual_f32(x, mid_dev, x, /*broadcast=*/false, m.stream);
+    }
+  }
+
   // 3. Bidirectional Head Blocks (4 layers)
   for (int blk = 0; blk < c.bidir_depth; ++blk) {
     if (cancel != nullptr && cancel->load()) throw Cancelled();
@@ -699,6 +745,36 @@ std::vector<std::vector<std::uint16_t>> SeftCombEncoder::encode_to_host(
     seft_kernels::readout_apply_role_prior(pred, role_ids_dev, hw.at("readout.role_mean"), scale_1d, out_dev, m.stream);
   }
 
+  // Optional Concept Cartridge readout injection right after readout (before concept_tokens splicing).
+  if (cartridges != nullptr && cartridges->has_out()) {
+    runtime::StackScope scope(m.arena);
+    const std::size_t d = static_cast<std::size_t>(c.out_dim);
+    if (cartridges->out_seq_len == 0) {
+      Tensor out_d_dev = m.arena.alloc_tensor(DType::kF32, {c.out_dim});
+      MI_CUDA_CHECK(cudaMemcpyAsync(out_d_dev.data, cartridges->out_broadcast.data(), d * sizeof(float),
+                                    cudaMemcpyHostToDevice, m.stream));
+      seft_kernels::add_residual_f32(out_dev, out_d_dev, out_dev, /*broadcast=*/true, m.stream);
+    } else {
+      std::vector<float> packed(static_cast<std::size_t>(b.tokens) * d);
+      b.for_each_sequence([&](std::int64_t s, std::int64_t e) {
+        const std::int64_t slen = e - s;
+        float* dst = packed.data() + static_cast<std::size_t>(s) * d;
+        std::memcpy(dst, cartridges->out_seq.data(), static_cast<std::size_t>(slen) * d * sizeof(float));
+        if (cartridges->has_out_broadcast) {
+          for (std::int64_t row = 0; row < slen; ++row) {
+            for (std::size_t col = 0; col < d; ++col) {
+              dst[static_cast<std::size_t>(row) * d + col] += cartridges->out_broadcast[col];
+            }
+          }
+        }
+      });
+      Tensor out_d_dev = m.arena.alloc_tensor(DType::kF32, {b.tokens, c.out_dim});
+      MI_CUDA_CHECK(cudaMemcpyAsync(out_d_dev.data, packed.data(), packed.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, m.stream));
+      seft_kernels::add_residual_f32(out_dev, out_d_dev, out_dev, /*broadcast=*/false, m.stream);
+    }
+  }
+
   MI_CUDA_CHECK(cudaStreamSynchronize(m.stream));
   last_compute_s_ += seconds_since(t0);
 
@@ -715,6 +791,15 @@ std::vector<std::vector<std::uint16_t>> SeftCombEncoder::encode_to_host(
     MI_CUDA_CHECK(cudaMemcpyAsync(host_out.back().data(), slice.data, slice.nbytes(), cudaMemcpyDeviceToHost, m.stream));
   });
   MI_CUDA_CHECK(cudaStreamSynchronize(m.stream));
+  if (cartridges != nullptr && cartridges->total_tokens > 0) {
+    for (std::size_t i = 0; i < host_out.size(); ++i) {
+      host_out[i] = splice_pre_suffix_bf16(host_out[i], cartridges->tokens_bf16, c.out_dim);
+      const std::int64_t got_len = static_cast<std::int64_t>(host_out[i].size() / static_cast<std::size_t>(c.out_dim));
+      if (got_len != out_cu[i + 1] - out_cu[i]) {
+        fail("internal: spliced sequence length mismatch");
+      }
+    }
+  }
   return host_out;
 }
 
