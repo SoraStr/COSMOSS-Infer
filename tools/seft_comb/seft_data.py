@@ -2165,32 +2165,54 @@ def generate_canonical_super_pairs(
             ("一盏小巧黄铜蜡烛台", "a small brass candle holder"),
         ]
         if extra_kind == 0:
-            n_items = rng.choice([4, 5])
+            n_items = rng.choice([3, 4])
             oz, oe = rng.choice(chain_objs)
             cols = rng.sample(chain_cols, k=n_items)
+            surfs = [
+                ("浅灰色石面俯拍", "Overhead flat lay on plain matte stone"),
+                ("浅木色桌面俯拍", "Overhead flat lay on a pale wood tabletop"),
+                ("米白色亚麻布俯拍", "Overhead flat lay on cream linen fabric"),
+                ("哑光浅蓝桌面俯拍", "Overhead flat lay on a soft matte slate surface"),
+            ]
+            sz, se = rng.choice(surfs)
             if lang == "zh":
-                ord_zh = ("第一颗", "第二颗", "第三颗", "第四颗", "第五颗")
+                ord_zh = ("第一个", "第二个", "第三个", "第四个")
                 canon_list = "，".join(f"{ord_zh[i]}是{cols[i][0]}" for i in range(n_items))
-                rev_list = "、".join(cols[i][0] for i in reversed(range(n_items)))
+                if n_items == 3:
+                    hard_desc = f"最左侧是{cols[0][0]}，最右侧是{cols[2][0]}，夹在中间的是{cols[1][0]}"
+                else:
+                    hard_desc = (
+                        f"两端分别是左边的{cols[0][0]}和右边的{cols[3][0]}，"
+                        f"中间两个从左到右依次是{cols[1][0]}和{cols[2][0]}"
+                    )
                 p_canon = (
-                    f"浅灰色石面俯拍，画面中恰好有{n_items}个{oz}排成一条水平直线，从左到右依次为：{canon_list}。"
+                    f"{sz}，画面中恰好有{n_items}个{oz}排成一条水平直线，从左到右依次为：{canon_list}。"
                     "彼此间隔均匀清晰，无任何文字。"
                 )
                 p_hard = (
-                    f"浅灰色石面俯拍，恰好有{n_items}个{oz}排成一横排，如果从右往左看颜色顺序分别是{rev_list}，"
+                    f"{sz}，恰好有{n_items}个{oz}排成一横排，{hard_desc}，"
                     "彼此分离清楚，不要出现任何文字。"
                 )
             else:
-                ord_en = ("first", "second", "third", "fourth", "fifth")
+                ord_en = ("first", "second", "third", "fourth")
                 canon_list = ", ".join(f"{ord_en[i]} {cols[i][1]}" for i in range(n_items))
-                rev_list = ", ".join(cols[i][1] for i in reversed(range(n_items)))
+                if n_items == 3:
+                    hard_desc = (
+                        f"with a {cols[0][1]} one on the far left, a {cols[2][1]} one on the far right, "
+                        f"and a {cols[1][1]} one in the middle"
+                    )
+                else:
+                    hard_desc = (
+                        f"with {cols[0][1]} on the far left and {cols[3][1]} on the far right, "
+                        f"while the inner two from left to right are {cols[1][1]} and {cols[2][1]}"
+                    )
                 p_canon = (
-                    f"Overhead flat lay on plain matte stone: exactly {n_items} {oe} in one straight horizontal line "
+                    f"{se}: exactly {n_items} {oe} in one straight horizontal line "
                     f"from left to right: {canon_list}. Evenly spaced, zero text."
                 )
                 p_hard = (
-                    f"Overhead flat lay on plain matte stone: exactly {n_items} {oe} in one horizontal row, "
-                    f"whose colors listed from right to left are {rev_list}. Clearly separated, zero text."
+                    f"{se}: exactly {n_items} {oe} arranged in one horizontal row, {hard_desc}. "
+                    "Clearly separated, zero text."
                 )
             return p_hard, p_canon, "v8_ordered_chain"
         elif extra_kind == 1:
@@ -2219,11 +2241,32 @@ def generate_canonical_super_pairs(
                 )
             return p_hard, p_canon, "v8_nested_space"
         else:
-            zh_titles = ("晴山茶社", "云溪画廊", "秋林书店", "海岚市集", "松风陶瓷", "清露咖啡")
-            en_titles = ("PINE GALLERY", "HARBOR CAFE", "SOLAR BOOKS", "CEDAR MARKET", "VALLEY PRESS")
+            zh_p1 = ("晴山", "云溪", "秋林", "海岚", "松风", "清露", "南岸", "晨雾", "竹影", "月湾", "春野", "霜叶")
+            zh_p2 = ("茶社", "画廊", "书店", "市集", "陶瓷", "咖啡", "工坊", "剧场", "花房", "烘培", "印社", "展馆")
+            en_p1 = ("PINE", "HARBOR", "SOLAR", "CEDAR", "VALLEY", "AMBER", "NORTH", "MEADOW", "RIVER", "OCHRE", "STONE", "MAPLE")
+            en_p2 = ("GALLERY", "CAFE", "BOOKS", "MARKET", "PRESS", "STUDIO", "BAKERY", "ROAST", "HOUSE", "CRAFT", "ATELIER", "LOUNGE")
+            poster_objs = [
+                ("一只深青色陶瓷花瓶", "a deep teal ceramic vase"),
+                ("一只橙色搪瓷水壶", "an orange enamel kettle"),
+                ("一盏复古黄铜台灯", "a vintage brass desk lamp"),
+                ("一杯手冲玻璃咖啡壶", "a glass pour-over coffee carafe"),
+                ("一盆翠绿龟背竹盆栽", "a potted green monstera plant"),
+                ("一台胶片旁轴相机", "a retro rangefinder film camera"),
+                ("一只手工编织藤篮", "a woven rattan basket"),
+                ("一摞丝带捆扎的精装书", "a ribbon-tied stack of hardcover books"),
+            ]
+            poster_bgs = [
+                ("米白色", "cream"),
+                ("浅雾蓝", "pale mist-blue"),
+                ("暖杏色", "warm apricot"),
+                ("淡灰绿", "soft sage"),
+                ("柔和浅沙色", "soft sand"),
+            ]
+            pz, pe = rng.choice(poster_objs)
+            bz, be = rng.choice(poster_bgs)
             if lang == "zh":
-                zt = rng.choice(zh_titles)
-                p_canon = f"极简米白色平面海报：上半部分画一只深青色陶瓷花瓶，下方正中央单行黑色粗体大字写着「{zt}」，没有其他任何文字。"
+                zt = rng.choice(zh_p1) + rng.choice(zh_p2)
+                p_canon = f"极简{bz}平面海报：上半部分居中画{pz}，下方正中央单行黑色粗体大字写着「{zt}」，没有其他任何文字。"
                 spec = {
                     "summary": {"meta": ["poster"], "canvas": "single", "caption": p_canon},
                     "layout": "two_tier_vertical",
@@ -2231,8 +2274,8 @@ def generate_canonical_super_pairs(
                 }
                 p_hard = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
             else:
-                et = rng.choice(en_titles)
-                p_canon = f"Minimalist cream poster: an orange ceramic kettle centered above, and bold black uppercase headline \"{et}\" centered below. No other text anywhere."
+                et = f"{rng.choice(en_p1)} {rng.choice(en_p2)}"
+                p_canon = f"Minimalist {be} poster: {pe} centered above, and bold black uppercase headline \"{et}\" centered below. No other text anywhere."
                 spec = {
                     "summary": {"meta": ["poster"], "canvas": "single", "caption": p_canon},
                     "layout": "vertical_centered",
@@ -2251,11 +2294,15 @@ def generate_canonical_super_pairs(
         while count < target_n and attempts < target_n * 15:
             attempts += 1
             lang = "zh" if (count % 2 == 0) else "en"
-            if v8_multimode and (count % 2 == 1):
-                extra_kind = (count // 2) % 3
+            pair_slot = count // 2
+            # Strictly decouple lang (count % 2) from pair family (pair_slot % 5):
+            # 60% classic bilingual two-row (50/50 ZH/EN) + 40% v8 multimode (50/50 ZH/EN)!
+            if v8_multimode and (pair_slot % 5 >= 3):
+                extra_idx = (pair_slot // 5) * 2 + (pair_slot % 5 - 3)
+                extra_kind = extra_idx % 3
                 p_hard, p_canon, vname = _make_v8_extra_pair(c_pool, lang, extra_kind)
             else:
-                variant = (count // 2) % 3
+                variant = pair_slot % 3
                 p_hard, p_canon, vname = _make_pair(f_pool, c_pool, lang, variant)
             fp_h, fp_c = fingerprint(p_hard), fingerprint(p_canon)
             if (
@@ -2302,7 +2349,7 @@ def build_or_load_canonical_pair_cache(
     feat_path = canon_cache_dir / "canon_teacher_y.safetensors"
 
     spec = {
-        "version": "seft-comb-canon-v8" if v8_multimode else "seft-comb-canon-v6",
+        "version": "seft-comb-canon-v8.1" if v8_multimode else "seft-comb-canon-v6",
         "moss_rev": MOSS_REVISION,
         "num_train_pairs": num_train_pairs,
         "num_dev_pairs": num_dev_pairs,

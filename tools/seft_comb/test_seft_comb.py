@@ -3368,12 +3368,37 @@ class TestV7AndV65(unittest.TestCase):
                 json_checked += 1
         self.assertGreater(json_checked, 0)
 
-        # 2. v8 Multi-Mode Canonical Pairs (all 3 new families present!)
-        tr_c, dv_c = generate_canonical_super_pairs(num_train_pairs=48, num_dev_pairs=12, v8_multimode=True)
+        # 2. v8 Multi-Mode Canonical Pairs: BOTH ZH & EN present in BOTH classic two-row AND all 3 v8 families!
+        tr_c, dv_c = generate_canonical_super_pairs(num_train_pairs=120, num_dev_pairs=24, v8_multimode=True)
         variants = {r["variant"] for r in tr_c}
         self.assertIn("v8_ordered_chain", variants)
         self.assertIn("v8_nested_space", variants)
         self.assertIn("v8_json_poster", variants)
+        zh_v8 = [r for r in tr_c if r["lang"] == "zh" and r["variant"].startswith("v8_")]
+        en_v8 = [r for r in tr_c if r["lang"] == "en" and r["variant"].startswith("v8_")]
+        zh_classic = [r for r in tr_c if r["lang"] == "zh" and not r["variant"].startswith("v8_")]
+        en_classic = [r for r in tr_c if r["lang"] == "en" and not r["variant"].startswith("v8_")]
+        self.assertGreater(len(zh_v8), 10)
+        self.assertGreater(len(en_v8), 10)
+        self.assertGreater(len(zh_classic), 20)
+        self.assertGreater(len(en_classic), 20)
+        # Verify Stage-2 `_build_adamw_param_groups(..., reborn_lr=0.0)` excludes `reborn_*` params!
+        from seft_comb.train_comb import _build_adamw_param_groups
+
+        class _FakeRebornModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.head = nn.Linear(8, 8)
+                self.backbone = nn.Module()
+                self.backbone.lora_A = nn.Parameter(torch.zeros(4, 8))
+                self.backbone.reborn_down = nn.Parameter(torch.zeros(8, 4))
+
+        fm = _FakeRebornModel()
+        gs_s1 = _build_adamw_param_groups(fm, head_lr=3e-4, backbone_lr=8e-5, weight_decay=0.01)
+        gs_s2 = _build_adamw_param_groups(fm, head_lr=9e-6, backbone_lr=2.4e-6, weight_decay=0.01, reborn_lr=0.0)
+        n_s1 = sum(p.numel() for g in gs_s1 for p in g["params"])
+        n_s2 = sum(p.numel() for g in gs_s2 for p in g["params"])
+        self.assertEqual(n_s1 - n_s2, fm.backbone.reborn_down.numel())
 
         # 3. CLI parser round-trips for ALL v8 + DiT P1-P4 subcommands
         parser = build_parser()

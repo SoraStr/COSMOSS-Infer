@@ -1240,10 +1240,12 @@ def _build_adamw_param_groups(
     head_lr: float,
     backbone_lr: float,
     weight_decay: float,
+    reborn_lr: float | None = None,
 ) -> list[dict[str, Any]]:
     """Build differential-LR AdamW groups with zero weight decay on 1D/norm/bias/GDN decay params."""
     head_decay, head_nodecay = [], []
     bb_decay, bb_nodecay = [], []
+    reb_decay, reb_nodecay = [], []
     for n, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -1255,7 +1257,10 @@ def _build_adamw_param_groups(
             or "embed" in clean
         )
         is_reborn = clean.endswith((".reborn_gate", ".reborn_up", ".reborn_down"))
-        if clean.startswith("backbone.") and not is_reborn:
+        if is_reborn and reborn_lr is not None:
+            if reborn_lr > 0.0:
+                (reb_nodecay if no_decay else reb_decay).append(p)
+        elif clean.startswith("backbone.") and not is_reborn:
             (bb_nodecay if no_decay else bb_decay).append(p)
         else:
             (head_nodecay if no_decay else head_decay).append(p)
@@ -1269,6 +1274,10 @@ def _build_adamw_param_groups(
         groups.append({"params": bb_decay, "lr": backbone_lr, "base_lr": backbone_lr, "weight_decay": weight_decay})
     if bb_nodecay:
         groups.append({"params": bb_nodecay, "lr": backbone_lr, "base_lr": backbone_lr, "weight_decay": 0.0})
+    if reb_decay and reborn_lr is not None:
+        groups.append({"params": reb_decay, "lr": reborn_lr, "base_lr": reborn_lr, "weight_decay": weight_decay})
+    if reb_nodecay and reborn_lr is not None:
+        groups.append({"params": reb_nodecay, "lr": reborn_lr, "base_lr": reborn_lr, "weight_decay": 0.0})
     return groups
 
 
@@ -2714,9 +2723,21 @@ def run_canonical_super_distillation(
         if is_dmd and dmd_bundle is not None
         else ""
     )
+    # CRITICAL v8 FIX: Freeze the 272M Stage-1 `reborn_*` MLP visual-knowledge neurons during
+    # Stage-2 canonical/DMD8 distillation! Putting 272M full-rank MLP weights into `head_lr` on
+    # only 600 canonical pairs causes immediate memorization (train c_vel->0.03 while dev climbs!).
+    # Freezing `reborn_*` lets head + 5 bridges + pyramid + readout + LoRA-64 align the DMD8/canon
+    # manifold cleanly (identical to v6.5) while keeping `reborn_*` preserved in best_delta.safetensors.
+    reborn_frozen_params = 0
+    for n, p in model.named_parameters():
+        if n.replace("._orig_mod.", ".").endswith((".reborn_gate", ".reborn_up", ".reborn_down")):
+            p.requires_grad_(False)
+            reborn_frozen_params += p.numel()
+
+    reb_info = f" reborn_frozen={reborn_frozen_params/1e6:.1f}M" if reborn_frozen_params > 0 else ""
     print(
         f"CANON_DISTILL_MODE {canon_tag}: cfg_delta={distiller.neg_ref is not None} "
-        f"slg_skip={sorted(distiller.skip_negative)} emit_plan={eff_emit_plan} time_adapter={eff_time_adp}{dmd_info} "
+        f"slg_skip={sorted(distiller.skip_negative)} emit_plan={eff_emit_plan} time_adapter={eff_time_adp}{dmd_info}{reb_info} "
         f"(pairs={len(canon_bank.train_indices)}/{len(canon_bank.dev_indices)}, res={canon_resolution}, "
         f"lr_scale={canon_lr_scale}, w_vel={w_canon_vel}, w_suf={w_canon_suf}, "
         f"w_anchor_ref={w_anchor_ref}, clip={canon_grad_clip})",
@@ -2728,6 +2749,7 @@ def run_canonical_super_distillation(
         head_lr=tcfg.head_lr * canon_lr_scale,
         backbone_lr=tcfg.backbone_lr * canon_lr_scale,
         weight_decay=tcfg.weight_decay,
+        reborn_lr=0.0,
     )
     optim = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), fused=(dev.type == "cuda"))
 
