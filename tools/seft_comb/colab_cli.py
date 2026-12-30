@@ -1178,6 +1178,20 @@ def cmd_distill_vel(args) -> None:
     dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
     dit_readout = MultiDepthDiTReadout(dit, probe_layers=(0, 10, 21, 31, 41)).to("cuda").eval()
 
+    # Optional Quantized-DiT Pre-Compensation (`--student-dit-quant boundary_attn_fp8|boundary_attn_int8`):
+    # Keep gold teacher `dit` in unquantized BF16 while student encoder gradients pass through the
+    # deployed quantized P2 DiT (`v_stu(P2) -> v_tea(BF16)`), teaching the 2B encoder to pre-cancel
+    # P2's systematic quantization error at zero extra inference cost!
+    student_dit = None
+    sdit_quant = str(getattr(args, "student_dit_quant", "none") or "none")
+    if sdit_quant != "none":
+        import copy as _copy
+        from .dit_v8 import apply_dit_mixed_precision
+
+        student_dit = _copy.deepcopy(dit).eval().requires_grad_(False)
+        sq_stats = apply_dit_mixed_precision(student_dit, profile=sdit_quant)
+        print(f"STUDENT_DIT_QUANT_APPLIED ({sdit_quant}): {sq_stats}", flush=True)
+
     backbone = load_qwen_text_backbone(
         backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
     )
@@ -1354,6 +1368,20 @@ def cmd_distill_canon(args) -> None:
         )
     dit_readout = MultiDepthDiTReadout(dit, probe_layers=(0, 10, 21, 31, 41)).to("cuda").eval()
 
+    # Optional Quantized-DiT Pre-Compensation (`--student-dit-quant boundary_attn_fp8|boundary_attn_int8`):
+    # Keep gold teacher `dit` in unquantized BF16 while student encoder gradients pass through the
+    # deployed quantized P2 DiT (`v_stu(P2) -> v_tea(BF16)`), teaching the 2B encoder to pre-cancel
+    # P2's systematic quantization error at zero extra inference cost!
+    student_dit = None
+    sdit_quant = str(getattr(args, "student_dit_quant", "none") or "none")
+    if sdit_quant != "none":
+        import copy as _copy
+        from .dit_v8 import apply_dit_mixed_precision
+
+        student_dit = _copy.deepcopy(dit).eval().requires_grad_(False)
+        sq_stats = apply_dit_mixed_precision(student_dit, profile=sdit_quant)
+        print(f"STUDENT_DIT_QUANT_APPLIED ({sdit_quant}): {sq_stats}", flush=True)
+
     backbone = load_qwen_text_backbone(
         backbone=ecfg.backbone, keep_layers=ecfg.keep_layers, device="cuda"
     )
@@ -1390,10 +1418,17 @@ def cmd_distill_canon(args) -> None:
     emit_plan = bool((args.emit_plan_tokens or ecfg.is_v7) and not args.no_emit_plan_tokens)
     use_time_adp = bool((args.use_time_adapter or ecfg.is_v7) and not args.no_time_adapter)
 
-    # Smart default suffix in DMD mode so `--arm ..._canon --dmd-repo base8` writes `..._canon_dmd8`
+    # Smart default suffix in DMD / P2-quant mode so sibling runs never collide
     eff_suffix = str(args.canon_tag_suffix)
-    if dmd_bundle is not None and eff_suffix == "_canon":
-        eff_suffix = "_dmd8" if str(args.arm).endswith("_canon") else "_canon_dmd8"
+    if eff_suffix == "_canon":
+        if dmd_bundle is not None:
+            eff_suffix = "_dmd8" if str(args.arm).endswith("_canon") else "_canon_dmd8"
+        if sdit_quant != "none":
+            q_tag = "_p2fp8" if sdit_quant == "boundary_attn_fp8" else "_p2int8"
+            if dmd_bundle is not None and str(args.arm).endswith("_dmd8"):
+                eff_suffix = q_tag
+            else:
+                eff_suffix = f"{eff_suffix}{q_tag}"
 
     out_dir = Path(args.work_dir) / "trained_arms"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1410,6 +1445,9 @@ def cmd_distill_canon(args) -> None:
         emit_plan_tokens=emit_plan,
         use_time_adapter=use_time_adp,
         dmd_bundle=dmd_bundle,
+        student_dit=student_dit,
+        student_dit_quant_name=sdit_quant,
+        student_dit_quant_prob=float(getattr(args, "student_dit_quant_prob", 0.75)),
         w_nat_vel=float(getattr(args, "w_nat_vel", -1.0)),
         device="cuda",
         arm_tag=args.arm,
@@ -2044,6 +2082,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional 8-step DataSpace DMD repo/dir or alias ('base8'/'sft8') for CFG=1 DMD8 manifold alignment",
     )
     p3c.add_argument("--dmd-lora-strength", type=float, default=1.0, help="Strength for 8-step DMD lora.safetensors")
+    p3c.add_argument(
+        "--student-dit-quant",
+        choices=["none", "boundary_attn_int8", "boundary_attn_fp8"],
+        default="none",
+        help="Quantized-DiT Pre-Compensation: route student velocity through P2 quantized DiT while gold teacher stays BF16",
+    )
+    p3c.add_argument(
+        "--student-dit-quant-prob",
+        type=float,
+        default=0.75,
+        help="Probability of using quantized student DiT per train step (0.75 balances P2 pre-compensation + BF16 cross-compat; 1.0 = pure P2)",
+    )
     p3c.add_argument(
         "--w-nat-vel",
         type=float,

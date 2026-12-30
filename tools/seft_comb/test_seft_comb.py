@@ -3229,13 +3229,23 @@ class TestV7AndV65(unittest.TestCase):
         dit_fp8 = copy.deepcopy(dit)
         fp8_st = apply_dit_fp8_w8a8(dit_fp8, keep_boundary_bf16=True, boundary_layers=1)
         self.assertGreater(fp8_st["fp8_linears"], 0)
-        # Verify rowwise FP8 preserves high cosine even with 20x token-row outliers!
+        # Verify rowwise FP8 preserves high cosine even with 20x token-row outliers AND STE backward wrt x!
+        x_fp8 = torch.randn(2, 17, 32)
+        x_fp8[0, 3] *= 20.0
         with torch.no_grad():
-            x_fp8 = torch.randn(2, 17, 32)
-            x_fp8[0, 3] *= 20.0
             ref_fp8_y = dit.layers[2].proj["q"](x_fp8)
             got_fp8_y = dit_fp8.layers[2].proj["q"](x_fp8)
             self.assertGreater(float(F.cosine_similarity(ref_fp8_y.flatten(), got_fp8_y.flatten(), dim=0)), 0.995)
+
+        # STE backward through FP8DynamicLinear!
+        x_ref = x_fp8.clone().requires_grad_(True)
+        x_ste = x_fp8.clone().requires_grad_(True)
+        dit.layers[2].proj["q"](x_ref).square().mean().backward()
+        dit.zero_grad(set_to_none=True)
+        dit_fp8.layers[2].proj["q"](x_ste).square().mean().backward()
+        self.assertIsNotNone(x_ste.grad)
+        self.assertTrue(torch.isfinite(x_ste.grad).all())
+        self.assertGreater(float(F.cosine_similarity(x_ref.grad.flatten(), x_ste.grad.flatten(), dim=0)), 0.995)
 
         dit_mix_i8 = copy.deepcopy(dit)
         m_i8 = apply_dit_mixed_precision(dit_mix_i8, profile="boundary_attn_int8", boundary_layers=1, hadamard_block=16, group_size=16)
@@ -3246,6 +3256,31 @@ class TestV7AndV65(unittest.TestCase):
         m_fp8 = apply_dit_mixed_precision(dit_mix_fp8, profile="boundary_attn_fp8", boundary_layers=1, hadamard_block=16, group_size=16)
         self.assertEqual(m_fp8["int4_ffn_linears"], 6)
         self.assertGreater(m_fp8["fp8_linears"], 0)
+
+        # Asymmetric P2 student_dit pre-compensation in CanonicalVelocitySuperDistiller!
+        from seft_comb.train_comb import CanonicalVelocitySuperDistiller, MultiDepthDiTReadout
+
+        ro_p2 = MultiDepthDiTReadout(dit, probe_layers=(0, 2, 4)).eval()
+        dist_p2 = CanonicalVelocitySuperDistiller(
+            dit,
+            ro_p2,
+            neg_4096=torch.randn(4, 32),
+            resolution=32,
+            checkpoint_layers=True,
+            student_dit=dit_mix_fp8,
+        )
+        ph_p2 = torch.randn(2, 8, 32, requires_grad=True)
+        mh_p2 = torch.ones(2, 8, dtype=torch.bool)
+        lh_p2 = torch.tensor([8, 8])
+        vl_p2, sl_p2, _ = dist_p2.compute_canonical_loss(
+            ph_p2, mh_p2, lh_p2, torch.randn(2, 8, 32), mh_p2, lh_p2, t_val=740.0, use_student_dit=True
+        )
+        (vl_p2 + 0.5 * sl_p2).backward()
+        self.assertTrue(torch.isfinite(vl_p2) and torch.isfinite(sl_p2))
+        self.assertIsNotNone(ph_p2.grad)
+        self.assertGreater(float(ph_p2.grad.abs().sum()), 0.0)
+        self.assertTrue(all(p.grad is None for p in dit.parameters()))
+        self.assertTrue(all(p.grad is None for p in dit_mix_fp8.parameters()))
 
         # Priority 3: Local 2D-window + Global Text + Strided Anchor Sparse Attention
         smask, density = build_local_window_sparse_mask(8, 8, 6, window=1, stride=4, device="cpu")
@@ -3416,10 +3451,23 @@ class TestV7AndV65(unittest.TestCase):
         self.assertAlmostEqual(ns_tr.neuro_evict_frac, 0.30)
 
         ns_dc = parser.parse_args(
-            ["distill-canon", "--arm", "v8_2b_v8_neuro_interleaved_bidir4", "--canon-v8", "--dmd-repo", "base8"]
+            [
+                "distill-canon",
+                "--arm",
+                "v8_2b_v8_neuro_interleaved_bidir4",
+                "--canon-v8",
+                "--dmd-repo",
+                "base8",
+                "--student-dit-quant",
+                "boundary_attn_fp8",
+                "--student-dit-quant-prob",
+                "0.75",
+            ]
         )
         self.assertTrue(ns_dc.canon_v8)
         self.assertEqual(ns_dc.dmd_repo, "base8")
+        self.assertEqual(ns_dc.student_dit_quant, "boundary_attn_fp8")
+        self.assertAlmostEqual(ns_dc.student_dit_quant_prob, 0.75)
 
         ns_ev = parser.parse_args(
             [

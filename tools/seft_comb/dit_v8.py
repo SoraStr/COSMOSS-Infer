@@ -130,12 +130,85 @@ def _supports_hw_fp8_scaled_mm(device: torch.device) -> bool:
     return (major, minor) >= (8, 9)
 
 
+class _FP8DynamicSTE(torch.autograd.Function):
+    """Exact hardware FP8 E4M3 forward + BF16/FP32 STE input-gradient backward for quantized-DiT co-adaptation."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight_fp8: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_scale_col: torch.Tensor,
+        bias: torch.Tensor | None,
+        hw_rowwise: bool,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        orig_shape = x.shape[:-1]
+        in_f = int(weight_fp8.shape[1])
+        out_f = int(weight_fp8.shape[0])
+        x2d = x.reshape(-1, in_f)
+        x_row_scale = x2d.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-8) / _FP8_MAX
+        y: torch.Tensor | None = None
+        if hw_rowwise and x2d.is_cuda:
+            m_orig = int(x2d.shape[0])
+            pad_m = (16 - (m_orig % 16)) % 16
+            inv_s = (1.0 / x_row_scale).to(x2d.dtype)
+            x_q = (x2d * inv_s).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+            scale_a = x_row_scale
+            if pad_m:
+                x_q = F.pad(x_q, (0, 0, 0, pad_m))
+                scale_a = F.pad(scale_a, (0, 0, 0, pad_m), value=1.0)
+            try:
+                y_hw = torch._scaled_mm(
+                    x_q.contiguous(),
+                    weight_fp8.t(),
+                    scale_a=scale_a.contiguous(),
+                    scale_b=w_scale_col,
+                    out_dtype=out_dtype if out_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16,
+                )
+                if isinstance(y_hw, tuple):
+                    y_hw = y_hw[0]
+                if pad_m:
+                    y_hw = y_hw[:m_orig]
+                if bias is not None:
+                    y_hw = y_hw + bias.to(y_hw.dtype)
+                y = y_hw.reshape(*orig_shape, out_f).to(x.dtype)
+            except RuntimeError:
+                y = None
+        if y is None:
+            x_f32 = x2d.float()
+            if hasattr(torch, "float8_e4m3fn") and weight_fp8.dtype == torch.float8_e4m3fn:
+                x_dq = (x_f32 / x_row_scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn).float() * x_row_scale
+            else:
+                x_dq = (x_f32 / x_row_scale).clamp(-_FP8_MAX, _FP8_MAX) * x_row_scale
+            w_dq = weight_fp8.float() * w_scale
+            y = F.linear(
+                x_dq.to(x.dtype),
+                w_dq.to(x.dtype),
+                bias.to(x.dtype) if bias is not None else None,
+            ).reshape(*orig_shape, out_f)
+        ctx.save_for_backward(weight_fp8, w_scale)
+        ctx.in_dtype = x.dtype
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        weight_fp8, w_scale = ctx.saved_tensors
+        # Exact STE backward wrt activation x (frozen DiT needs only dL/dx -> zero extra weight VRAM!)
+        w_dq = (weight_fp8.float() * w_scale).to(grad_output.dtype)
+        grad_x = torch.matmul(grad_output, w_dq).to(ctx.in_dtype)
+        return grad_x, None, None, None, None, None, None
+
+
 class FP8DynamicLinear(nn.Module):
     """W8A8 FP8 E4M3 dynamic linear layer using native `torch._scaled_mm` on Ada/Hopper/Blackwell.
 
     Uses per-output-channel weight scales + dynamic per-token-row activation scales (rowwise FP8
     eliminates cross-token outlier squashing in MOSS DiT!) with automatic fallback to per-tensor
-    `_scaled_mm` or bit-faithful software E4M3 emulation on CPU / pre-Ada GPUs.
+    `_scaled_mm` or bit-faithful software E4M3 emulation on CPU / pre-Ada GPUs. Also supports
+    exact STE input gradients when called under `torch.is_grad_enabled()` for quantized-DiT
+    encoder pre-compensation distillation (`--student-dit-quant`).
     """
 
     def __init__(self, linear: nn.Linear):
@@ -180,6 +253,17 @@ class FP8DynamicLinear(nn.Module):
         return self.weight_fp8
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if torch.is_grad_enabled() and x.requires_grad:
+            return _FP8DynamicSTE.apply(
+                x,
+                self.weight_fp8,
+                self.w_scale,
+                self.w_scale_col,
+                self.bias,
+                self._rowwise_ok,
+                self.out_dtype,
+            )
+
         orig_shape = x.shape[:-1]
         x2d = x.reshape(-1, self.in_features)
         # Keep amax & scaling in x2d.dtype (BF16 on CUDA) to avoid multi-GiB FP32 copies!

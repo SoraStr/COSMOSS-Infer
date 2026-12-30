@@ -2387,6 +2387,7 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
         shift: float = 5.0,
         checkpoint_layers: bool = True,
         dmd_bundle: dict[str, Any] | None = None,
+        student_dit=None,
     ):
         super().__init__(
             dit,
@@ -2398,6 +2399,9 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
             shift=shift,
             checkpoint_layers=checkpoint_layers,
         )
+        self.student_dit = student_dit
+        if self.student_dit is not None:
+            self.student_dit.eval().requires_grad_(False)
         self.dmd_time_emb: dict[str, torch.Tensor] | None = (
             dmd_bundle.get("time_embedding") if dmd_bundle else None
         )
@@ -2427,6 +2431,7 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
         t_val: float,
         noise: torch.Tensor | None = None,
         dmd_step_idx: int | None = None,
+        use_student_dit: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         dev = pred_hard_4096.device
         v_dtype = self.dit.video_embedder.weight.dtype
@@ -2524,10 +2529,12 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
                         skip_layers=self.skip_negative,
                     )
 
-        # Differentiable student forward on `p_hard`
+        # Differentiable student forward on `p_hard` (optionally through quantized P2 student_dit
+        # while teacher target stays on gold unquantized BF16 `self.dit` -> pre-compensates P2 error!)
         s_ref_h = self.dit_readout.refine(pred_hard_4096, valid_mask=hard_mask)
+        active_stu_dit = self.student_dit if (self.student_dit is not None and use_student_dit) else self.dit
         v_stu = dit_velocity_batch_differentiable(
-            self.dit,
+            active_stu_dit,
             x_t,
             s_ref_h,
             rope_h,
@@ -2669,6 +2676,9 @@ def run_canonical_super_distillation(
     emit_plan_tokens: bool = False,
     use_time_adapter: bool = False,
     dmd_bundle: dict[str, Any] | None = None,
+    student_dit=None,
+    student_dit_quant_name: str = "none",
+    student_dit_quant_prob: float = 0.75,
     w_nat_vel: float = -1.0,
     device: str = "cuda",
     arm_tag: str | None = None,
@@ -2717,10 +2727,16 @@ def run_canonical_super_distillation(
         resolution=canon_resolution,
         checkpoint_layers=True,
         dmd_bundle=dmd_bundle,
+        student_dit=student_dit,
     )
     dmd_info = (
         f" dmd={dmd_bundle.get('dmd_spec', 'custom')}(steps={len(distiller.dmd_step_codes)},w_nat_vel={eff_w_nat_vel})"
         if is_dmd and dmd_bundle is not None
+        else ""
+    )
+    sdit_info = (
+        f" student_dit={student_dit_quant_name}(p={student_dit_quant_prob:.2f})"
+        if student_dit is not None
         else ""
     )
     # CRITICAL v8 FIX: Freeze the 272M Stage-1 `reborn_*` MLP visual-knowledge neurons during
@@ -2737,7 +2753,7 @@ def run_canonical_super_distillation(
     reb_info = f" reborn_frozen={reborn_frozen_params/1e6:.1f}M" if reborn_frozen_params > 0 else ""
     print(
         f"CANON_DISTILL_MODE {canon_tag}: cfg_delta={distiller.neg_ref is not None} "
-        f"slg_skip={sorted(distiller.skip_negative)} emit_plan={eff_emit_plan} time_adapter={eff_time_adp}{dmd_info}{reb_info} "
+        f"slg_skip={sorted(distiller.skip_negative)} emit_plan={eff_emit_plan} time_adapter={eff_time_adp}{dmd_info}{sdit_info}{reb_info} "
         f"(pairs={len(canon_bank.train_indices)}/{len(canon_bank.dev_indices)}, res={canon_resolution}, "
         f"lr_scale={canon_lr_scale}, w_vel={w_canon_vel}, w_suf={w_canon_suf}, "
         f"w_anchor_ref={w_anchor_ref}, clip={canon_grad_clip})",
@@ -2773,6 +2789,8 @@ def run_canonical_super_distillation(
         "emit_plan_tokens": eff_emit_plan,
         "use_time_adapter": eff_time_adp,
         "dmd_spec": str(dmd_bundle.get("dmd_spec", "")) if (is_dmd and dmd_bundle is not None) else "",
+        "student_dit_quant": student_dit_quant_name if student_dit is not None else "none",
+        "student_dit_quant_prob": float(student_dit_quant_prob) if student_dit is not None else 0.0,
         "source_arm": base_tag,
     }
     write_json(
@@ -2849,6 +2867,7 @@ def run_canonical_super_distillation(
             )
         c_ids = canon_queue.pop()
         cb = canon_bank.collate(c_ids, dev)
+        use_q_sdit = bool(student_dit is not None and (rng.random() < float(student_dit_quant_prob)))
 
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
             out_h = model(
@@ -2868,6 +2887,7 @@ def run_canonical_super_distillation(
                 cb["canon_lengths"],
                 t_val=t_val,
                 dmd_step_idx=dmd_step_idx,
+                use_student_dit=use_q_sdit,
             )
             loss_canon = 0.5 * (w_canon_vel * c_vel_loss + w_canon_suf * c_suf_loss)
         loss_canon.backward()
@@ -2956,6 +2976,7 @@ def run_canonical_super_distillation(
                         ab["lengths"][:nv_b],
                         t_val=t_val,
                         dmd_step_idx=nat_dmd_step,
+                        use_student_dit=use_q_sdit,
                     )
                     nat_vel_rmse_val = nat_vmet["canon_vel_rmse"]
                     anchor_total = anchor_total + eff_w_nat_vel * nat_vel_loss
