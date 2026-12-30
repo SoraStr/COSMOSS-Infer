@@ -650,7 +650,7 @@ def _add_render_accel_args(sp: argparse.ArgumentParser, *, with_speed_bench: boo
     )
     sp.add_argument("--taylor-order", type=int, choices=[1, 2], default=2, help="TaylorSeer extrapolation order (1 or 2)")
     sp.add_argument("--taylor-max-skip", type=int, default=0, help="Max consecutive cached steps (0 -> auto: 2 for <=25 steps, 3 otherwise)")
-    sp.add_argument("--taylor-warmup", type=int, default=3, help="Initial full DiT steps before TaylorSeer may skip")
+    sp.add_argument("--taylor-warmup", type=int, default=0, help="Initial full DiT steps before TaylorSeer may skip (0 -> auto: 5 for <=25 steps, 3 otherwise)")
     # DiT Priorities 1-4 (stack cleanly on BOTH 20-step Stock AND 8-step DataSpace DMD!)
     sp.add_argument("--dit-fp8", action="store_true", help="DiT P1: Blackwell/Ada FP8 W8A8 dynamic GEMMs (torch._scaled_mm)")
     sp.add_argument("--dit-sage-attn", action="store_true", help="DiT P1: SageAttention2 INT8 QK^T attention w/ K-mean smoothing")
@@ -1534,6 +1534,8 @@ def cmd_prune_dit(args) -> None:
     )
 
     out_dir = Path(args.work_dir) / "dit_lite" / args.lite_name
+    neg_4096 = _load_or_extract_negative_state(cache_dir, Path(args.work_dir), Path(args.drive_root))
+    res_tuple = tuple(int(r) for r in args.resolutions) if getattr(args, "resolutions", None) else None
     summary = run_dit_lite_distillation(
         teacher_dit,
         student_dit,
@@ -1541,11 +1543,14 @@ def cmd_prune_dit(args) -> None:
         bank,
         out_dir,
         dmd_bundle=dmd_bundle,
+        neg_4096=neg_4096,
         steps=args.steps,
         batch_size=args.batch_size,
         resolution=args.resolution,
+        resolutions=res_tuple,
         lr=args.lr,
         w_vel=args.w_vel,
+        w_delta=args.w_delta,
         w_hidden=args.w_hidden,
         eval_every=args.eval_every,
         seed=args.seed,
@@ -2104,18 +2109,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="DiT Priority 4: Profile, prune (42->32L, FFN 8192->6144), and self-distill MOSS-DiT-Lite",
     )
     add_common(p5)
-    p5.add_argument("--lite-name", default="moss_dit_lite_32l_6144_dmd8", help="Output folder name under work_dir/dit_lite/")
-    p5.add_argument("--target-layers", type=int, default=32, help="Number of DiT blocks to keep (out of 42; boundary 0..2 & 39..41 protected)")
-    p5.add_argument("--target-ffn-dim", type=int, default=6144, help="Pruned FFN hidden dim (multiple of 256, out of 8192)")
+    p5.add_argument("--lite-name", default="moss_dit_lite_34l_dmd8", help="Output folder name under work_dir/dit_lite/")
+    p5.add_argument("--target-layers", type=int, default=34, help="Number of DiT blocks to keep (out of 42; 34 recommended for 8-step DMD)")
+    p5.add_argument("--target-ffn-dim", type=int, default=8192, help="Pruned FFN hidden dim (8192 keeps full FFN; 6144 prunes 25%% FFN)")
     p5.add_argument("--protect-first", type=int, default=3)
     p5.add_argument("--protect-last", type=int, default=3)
     p5.add_argument("--dmd-repo", default="", help="Optional 8-step DMD repo/alias ('base8'/'sft8') to build an 8-step DMD Lite DiT in one shot")
     p5.add_argument("--dmd-lora-strength", type=float, default=1.0)
-    p5.add_argument("--steps", type=int, default=2000, help="Self-distillation recovery steps (2000-4000 recommended on 96G Blackwell G4)")
+    p5.add_argument("--steps", type=int, default=2000, help="Self-distillation recovery steps (FP32 master weights on 96G Blackwell G4)")
     p5.add_argument("--batch-size", type=int, default=4)
-    p5.add_argument("--resolution", type=int, default=384)
-    p5.add_argument("--lr", type=float, default=1e-4)
+    p5.add_argument("--resolution", type=int, default=512, help="Dev eval spatial resolution")
+    p5.add_argument("--resolutions", type=int, nargs="+", default=[384, 512, 768], help="Multi-resolution training schedule (prevents 384->1024 shift)")
+    p5.add_argument("--lr", type=float, default=5e-5)
     p5.add_argument("--w-vel", type=float, default=1.0)
+    p5.add_argument("--w-delta", type=float, default=0.5, help="Conditional delta (v - v_uncond) weight protecting counting/color/placement")
     p5.add_argument("--w-hidden", type=float, default=0.5)
     p5.add_argument("--eval-every", type=int, default=250)
     p5.add_argument("--auto-anchor-size", type=int, default=2048)

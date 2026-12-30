@@ -2958,14 +2958,14 @@ class TestV7AndV65(unittest.TestCase):
         from seft_comb.colab_cli import build_parser
         from seft_comb.train_comb import CanonicalVelocitySuperDistiller, MultiDepthDiTReadout
 
-        # 1. Step-adaptive threshold scaling: bit-identical at 50 steps, 2.5x scaled at 20 steps
+        # 1. Step-adaptive threshold scaling: bit-identical at 50 steps, 1.65x cap at 20 steps (p25_diff ≈ 0.075)
         self.assertAlmostEqual(scale_step_cache_threshold(0.045, 50), 0.045, places=6)
-        self.assertAlmostEqual(scale_step_cache_threshold(0.045, 20), 0.1125, places=6)
-        self.assertAlmostEqual(scale_step_cache_threshold(0.025, 20), 0.0625, places=6)
-        self.assertAlmostEqual(scale_step_cache_threshold(0.045, 10), 0.1125, places=6)
+        self.assertAlmostEqual(scale_step_cache_threshold(0.045, 20), 0.07425, places=6)
+        self.assertAlmostEqual(scale_step_cache_threshold(0.025, 20), 0.04125, places=6)
+        self.assertAlmostEqual(scale_step_cache_threshold(0.045, 10), 0.07425, places=6)
         c20 = BatchedStepCache(mode="taylorseer", threshold=0.0, total_steps=20)
         c50 = BatchedStepCache(mode="taylorseer", threshold=0.0, total_steps=50)
-        self.assertAlmostEqual(c20.threshold, 0.1125, places=6)
+        self.assertAlmostEqual(c20.threshold, 0.07425, places=6)
         self.assertAlmostEqual(c50.threshold, 0.045, places=6)
 
         # 2. CanonicalVelocitySuperDistiller in 8-step DataSpace DMD mode (Q-mix rollout + x0-space delta)
@@ -3224,11 +3224,18 @@ class TestV7AndV65(unittest.TestCase):
         cos_sage = float(F.cosine_similarity(ref_attn.flatten(), sage_out.flatten(), dim=0))
         self.assertGreater(cos_sage, 0.99)
 
-        # Priority 1b & 2: FP8 W8A8 + Sensitivity-Guided Mixed-Precision DiT
+        # Priority 1b & 2: Rowwise FP8 W8A8 + Sensitivity-Guided Mixed-Precision DiT
         dit = _MiniMOSSDiT(dim=32, ffn_dim=64, heads=2, layers=5, text_dim=32, freq_dim=16, latent_c=8).eval()
         dit_fp8 = copy.deepcopy(dit)
         fp8_st = apply_dit_fp8_w8a8(dit_fp8, keep_boundary_bf16=True, boundary_layers=1)
         self.assertGreater(fp8_st["fp8_linears"], 0)
+        # Verify rowwise FP8 preserves high cosine even with 20x token-row outliers!
+        with torch.no_grad():
+            x_fp8 = torch.randn(2, 17, 32)
+            x_fp8[0, 3] *= 20.0
+            ref_fp8_y = dit.layers[2].proj["q"](x_fp8)
+            got_fp8_y = dit_fp8.layers[2].proj["q"](x_fp8)
+            self.assertGreater(float(F.cosine_similarity(ref_fp8_y.flatten(), got_fp8_y.flatten(), dim=0)), 0.995)
 
         dit_mix_i8 = copy.deepcopy(dit)
         m_i8 = apply_dit_mixed_precision(dit_mix_i8, profile="boundary_attn_int8", boundary_layers=1, hadamard_block=16, group_size=16)
@@ -3306,20 +3313,34 @@ class TestV7AndV65(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             lite_dir = Path(td) / "lite"
+            # Regression test for BF16 AdamW half-ULP underflow bug:
+            # start from a bfloat16 student and verify FP32 master promotion + real weight movement at lr=5e-5!
+            lite_bf16 = copy.deepcopy(lite).to(torch.bfloat16)
+            w0_before = lite_bf16.layers[1].proj["q"].weight.detach().float().clone()
             summ = run_dit_lite_distillation(
                 dit,
-                lite,
+                lite_bf16,
                 manifest,
                 _ToyBank(),
                 lite_dir,
+                neg_4096=torch.randn(4, 32),
                 steps=2,
                 batch_size=2,
                 resolution=32,
-                lr=1e-4,
+                resolutions=(32, 48),
+                lr=5e-5,
+                w_delta=0.5,
                 eval_every=2,
                 device="cpu",
             )
             self.assertTrue(Path(summ["checkpoint"]).is_file())
+            self.assertTrue(summ["manifest"]["fp32_master"])
+            self.assertTrue(summ["manifest"]["conditional_delta"])
+            self.assertEqual(summ["manifest"]["distill_resolutions"], [32, 48])
+            # Trainable weights MUST be promoted to FP32 and actually move (delta > 0 at lr=5e-5!)
+            self.assertEqual(lite_bf16.layers[1].proj["q"].weight.dtype, torch.float32)
+            w0_delta = float((lite_bf16.layers[1].proj["q"].weight.detach() - w0_before).abs().max())
+            self.assertGreater(w0_delta, 1e-6, "BF16 AdamW underflow regression: student weights did not move!")
             reloaded, m2 = load_dit_lite_checkpoint(copy.deepcopy(dit), lite_dir)
             self.assertEqual(len(reloaded.layers), 3)
             self.assertEqual(m2["target_ffn_dim"], 32)
@@ -3396,6 +3417,13 @@ class TestV7AndV65(unittest.TestCase):
         self.assertEqual(cfg_ev["dit_mixed_quant"], "boundary_attn_fp8")
         self.assertEqual(cfg_ev["dit_sparse_window"], 12)
         self.assertEqual(cfg_ev["dit_lite_dir"], "/tmp/lite")
+
+        ns_pd_def = parser.parse_args(["prune-dit"])
+        self.assertEqual(ns_pd_def.target_layers, 34)
+        self.assertEqual(ns_pd_def.target_ffn_dim, 8192)
+        self.assertEqual(ns_pd_def.resolutions, [384, 512, 768])
+        self.assertAlmostEqual(ns_pd_def.lr, 5e-5)
+        self.assertAlmostEqual(ns_pd_def.w_delta, 0.5)
 
         ns_pd = parser.parse_args(
             ["prune-dit", "--target-layers", "32", "--target-ffn-dim", "6144", "--dmd-repo", "base8", "--steps", "2000"]

@@ -90,7 +90,7 @@ std::string never_engaged_warning(const Stats& stats) {
 
 double scale_step_cache_threshold(double base_threshold, int num_steps) {
   if (num_steps <= 0 || num_steps >= kReferenceStepCount) return base_threshold;
-  const double scale = std::min(2.5, static_cast<double>(kReferenceStepCount) / static_cast<double>(num_steps));
+  const double scale = std::min(1.65, static_cast<double>(kReferenceStepCount) / static_cast<double>(num_steps));
   return std::min(0.5, base_threshold * scale);
 }
 

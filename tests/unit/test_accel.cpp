@@ -130,11 +130,11 @@ TEST(Accel, OptionsParseValidateDescribe) {
             accel::kBaseModelTaylorSeerThreshold);
   EXPECT_EQ(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "sft"),
             accel::kDefaultTaylorSeerThreshold);
-  // Step-count scaling: identity at >=50 steps, 2.5x cap at 20 steps (matching 20-step shift=5 |Δσ|).
+  // Step-count scaling: identity at >=50 steps, 1.65x cap at 20 steps (empirical p25_diff ≈ 0.075 sweet spot).
   EXPECT_NEAR(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "base", 50), 0.045, 1e-9);
-  EXPECT_NEAR(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "base", 20), 0.1125, 1e-9);
-  EXPECT_NEAR(accel::default_step_cache_threshold(accel::StepCacheKind::kFbCache, "base", 20), 0.05, 1e-9);
-  EXPECT_NEAR(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "sft", 10), 0.15, 1e-9);
+  EXPECT_NEAR(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "base", 20), 0.07425, 1e-9);
+  EXPECT_NEAR(accel::default_step_cache_threshold(accel::StepCacheKind::kFbCache, "base", 20), 0.033, 1e-9);
+  EXPECT_NEAR(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "sft", 10), 0.099, 1e-9);
 }
 
 TEST(Accel, TaylorSeerExactQuadraticWeightsAndWorkspace) {

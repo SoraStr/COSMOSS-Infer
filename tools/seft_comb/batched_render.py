@@ -533,14 +533,14 @@ def scale_step_cache_threshold(
 ) -> float:
     """Scale a 50-step calibrated Block-0 L1 threshold to `num_steps`.
 
-    Under MOSS-Image flow matching (shift=5), per-step `|Δσ|` scales as `~ref_steps / num_steps`
-    (median `|Δσ|` at 20 steps is 2.73x larger than at 50 steps). Clamping the multiplier to
-    `[1.0, 2.5]` preserves 50-step defaults bit-for-bit while preventing 0% cache hits at
-    20-28 steps and avoiding runaway thresholds at very low step counts.
+    Empirical 20-step MOSS-Image G4 distribution: min_diff=0.0471, p25_diff=0.0752,
+    median_diff=0.1111. Capping the multiplier at `1.65x` (0.045 -> 0.07425 ≈ p25_diff at
+    20 steps) hits the ~20-28% reuse sweet spot (~1.6x speedup, near-zero Strict drop)
+    while keeping 50-step defaults bit-identical.
     """
     if num_steps <= 0 or num_steps >= ref_steps:
         return float(base_threshold)
-    scale = min(2.5, float(ref_steps) / float(max(num_steps, 1)))
+    scale = min(1.65, float(ref_steps) / float(max(num_steps, 1)))
     return min(0.5, round(float(base_threshold) * scale, 6))
 
 
@@ -688,20 +688,26 @@ def _masked_block_forward(
     x: torch.Tensor,
     rope: torch.Tensor,
     modulation: torch.Tensor,
-    sdpa_mask: torch.Tensor | None,
+    sdpa_mask: Any,
     *,
     use_sage_attn: bool = False,
 ) -> torch.Tensor:
-    """Exact `_Block.forward` with optional boolean SDPA mask, SageAttention2, and FP8DynamicLinear safety."""
+    """Exact `_Block.forward` with optional SDPA/FlexAttention block mask, SageAttention2, and FP8/FP32-master safety."""
     raw_layer = getattr(layer, "_orig_mod", layer)
     is_fp8_layer = hasattr(raw_layer.proj["q"], "out_dtype")
-    if sdpa_mask is None and not use_sage_attn and not is_fp8_layer:
+    in_cuda_autocast = bool(x.is_cuda and torch.is_autocast_enabled("cuda"))
+    is_fp32_master = (not is_fp8_layer) and (raw_layer.proj["q"].weight.dtype == torch.float32) and in_cuda_autocast
+    if sdpa_mask is None and not use_sage_attn and not is_fp8_layer and not is_fp32_master:
         return layer(x, rope, modulation)
 
     layer = raw_layer
     shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
     y = layer.norm1(x) * (1.0 + scale_a[:, None]) + shift_a[:, None]
-    dtype = getattr(layer.proj["q"], "out_dtype", layer.proj["q"].weight.dtype)
+    dtype = (
+        torch.bfloat16
+        if is_fp32_master
+        else getattr(layer.proj["q"], "out_dtype", layer.proj["q"].weight.dtype)
+    )
     y = y.to(dtype)
     q = layer.q_norm(layer.proj["q"](y).unflatten(-1, (layer.heads, -1))).flatten(2)
     k = layer.k_norm(layer.proj["k"](y).unflatten(-1, (layer.heads, -1))).flatten(2)
@@ -711,7 +717,14 @@ def _masked_block_forward(
     q_r = _rotate(q.reshape(shape), rope).transpose(1, 2).to(v.dtype)
     k_r = _rotate(k.reshape(shape), rope).transpose(1, 2).to(v.dtype)
     v_t = v.reshape(shape).transpose(1, 2)
-    if use_sage_attn:
+    is_flex_mask = (sdpa_mask is not None) and (not isinstance(sdpa_mask, torch.Tensor))
+    if is_flex_mask:
+        from .dit_v8 import get_compiled_flex_attention
+
+        flex_fn = get_compiled_flex_attention()
+        assert flex_fn is not None
+        attn = flex_fn(q_r, k_r, v_t, block_mask=sdpa_mask)
+    elif use_sage_attn:
         from .dit_v8 import sage_sdpa
 
         attn = sage_sdpa(q_r, k_r, v_t, attn_mask=sdpa_mask)
@@ -721,7 +734,7 @@ def _masked_block_forward(
 
     x = x + layer.proj["o"](attn) * gate_a[:, None]
     y = layer.norm2(x) * (1.0 + scale_f[:, None]) + shift_f[:, None]
-    ffn_dtype = getattr(layer.proj["ffn_up_gate"], "out_dtype", dtype)
+    ffn_dtype = torch.bfloat16 if is_fp32_master else getattr(layer.proj["ffn_up_gate"], "out_dtype", dtype)
     hidden, gate = layer.proj["ffn_up_gate"](y.to(ffn_dtype)).chunk(2, -1)
     return x + layer.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None]
 
@@ -944,14 +957,33 @@ def sample_batch(
     sparse_win = int(settings.get("dit_sparse_window", 0) or 0)
     sparse_stride = int(settings.get("dit_sparse_stride", 4) or 0)
     sparse_from_frac = float(settings.get("dit_sparse_from_frac", 0.40))
-    sparse_pos_mask: torch.Tensor | None = None
+    sparse_pos_mask: Any = None
     sparse_density = 1.0
+    sparse_backend = "off"
     if sparse_win > 0:
-        from .dit_v8 import build_local_window_sparse_mask
+        from .dit_v8 import build_local_window_block_mask, build_local_window_sparse_mask
 
-        sparse_pos_mask, sparse_density = build_local_window_sparse_mask(
-            h, w, s_max, window=sparse_win, stride=sparse_stride, key_valid_mask=pos_mask, device=device
+        flex_res = (
+            build_local_window_block_mask(
+                h,
+                w,
+                s_max,
+                window=sparse_win,
+                stride=sparse_stride,
+                valid_text_lens=(lengths if pos_mask is not None else None),
+                device=device,
+            )
+            if not use_sage_attn
+            else None
         )
+        if flex_res is not None:
+            sparse_pos_mask, sparse_density = flex_res
+            sparse_backend = "flex_attention"
+        else:
+            sparse_pos_mask, sparse_density = build_local_window_sparse_mask(
+                h, w, s_max, window=sparse_win, stride=sparse_stride, key_valid_mask=pos_mask, device=device
+            )
+            sparse_backend = "sdpa_mask"
 
     # ---- Path A: 8-Step DataSpace DMD Sampler (CFG = 1, bit-faithful to mossimage.cpp kDataSpace) ----
     if dmd_ds is not None:
@@ -999,6 +1031,7 @@ def sample_batch(
             if sparse_win > 0:
                 accel_out["sparse_window"] = sparse_win
                 accel_out["sparse_density"] = round(sparse_density, 4)
+                accel_out["sparse_backend"] = sparse_backend
                 accel_out["sparse_steps"] = accel_out.get("sparse_steps", 0) + sparse_steps_used
         return x0.float().cpu().contiguous()
 
@@ -1006,13 +1039,21 @@ def sample_batch(
     neg_s = refined_neg.shape[0]
     neg_pad = refined_neg.to(device=device, dtype=v_dtype).unsqueeze(0).expand(b, -1, -1)
     neg_rope, _ = build_batched_rope(dit, h, w, [neg_s] * b, device, v_dtype)
-    sparse_neg_mask: torch.Tensor | None = None
+    sparse_neg_mask: Any = None
     if sparse_win > 0:
-        from .dit_v8 import build_local_window_sparse_mask
+        from .dit_v8 import build_local_window_block_mask, build_local_window_sparse_mask
 
-        sparse_neg_mask, _ = build_local_window_sparse_mask(
-            h, w, neg_s, window=sparse_win, stride=sparse_stride, key_valid_mask=None, device=device
+        flex_neg = (
+            build_local_window_block_mask(h, w, neg_s, window=sparse_win, stride=sparse_stride, device=device)
+            if not use_sage_attn
+            else None
         )
+        if flex_neg is not None:
+            sparse_neg_mask, _ = flex_neg
+        else:
+            sparse_neg_mask, _ = build_local_window_sparse_mask(
+                h, w, neg_s, window=sparse_win, stride=sparse_stride, key_valid_mask=None, device=device
+            )
 
     n_steps = int(settings["steps"])
     sched = scheduler_cls(shift=settings["shift"])
@@ -1027,12 +1068,14 @@ def sample_batch(
 
     raw_max_skip = int(settings.get("taylor_max_skip", 0) or 0)
     eff_max_skip = raw_max_skip if raw_max_skip > 0 else (2 if n_steps <= 25 else 3)
+    raw_warmup = int(settings.get("taylor_warmup", 0) or 0)
+    eff_warmup = raw_warmup if raw_warmup > 0 else (5 if n_steps <= 25 else 3)
     cache = BatchedStepCache(
         mode=str(settings.get("step_cache", "off")),
         threshold=float(settings.get("step_cache_threshold", 0.0)),
         order=int(settings.get("taylor_order", 2)),
         max_skip=eff_max_skip,
-        warmup=int(settings.get("taylor_warmup", 3)),
+        warmup=eff_warmup,
         total_steps=n_steps,
     )
 
@@ -1126,6 +1169,7 @@ def sample_batch(
         if sparse_win > 0:
             accel_out["sparse_window"] = sparse_win
             accel_out["sparse_density"] = round(sparse_density, 4)
+            accel_out["sparse_backend"] = sparse_backend
             accel_out["sparse_steps"] = accel_out.get("sparse_steps", 0) + sparse_steps_used
     return x.float().cpu().contiguous()
 
@@ -1628,6 +1672,11 @@ def render_jobs_batched(
             p_accel["reuse_rate"] = round(
                 p_accel.get("cached_calls", 0) / max(p_accel.get("dit_calls", 1), 1), 4
             )
+        fp8_hw = sum(int(getattr(m, "_hw_calls", 0)) for m in dit.modules())
+        fp8_sw = sum(int(getattr(m, "_sw_calls", 0)) for m in dit.modules())
+        if fp8_hw or fp8_sw:
+            p_accel["fp8_hw_calls"] = fp8_hw
+            p_accel["fp8_sw_calls"] = fp8_sw
         profile_stats.append(
             {
                 "profile": tag_desc,

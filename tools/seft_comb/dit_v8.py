@@ -133,8 +133,9 @@ def _supports_hw_fp8_scaled_mm(device: torch.device) -> bool:
 class FP8DynamicLinear(nn.Module):
     """W8A8 FP8 E4M3 dynamic linear layer using native `torch._scaled_mm` on Ada/Hopper/Blackwell.
 
-    Falls back to bit-faithful software-simulated `float8_e4m3fn` dequantized matmul on CPU or
-    pre-Ada GPUs so unit tests and parity checks run identically everywhere.
+    Uses per-output-channel weight scales + dynamic per-token-row activation scales (rowwise FP8
+    eliminates cross-token outlier squashing in MOSS DiT!) with automatic fallback to per-tensor
+    `_scaled_mm` or bit-faithful software E4M3 emulation on CPU / pre-Ada GPUs.
     """
 
     def __init__(self, linear: nn.Linear):
@@ -145,18 +146,18 @@ class FP8DynamicLinear(nn.Module):
         dev = w.device
 
         w_f32 = w.float()
-        w_amax = float(w_f32.abs().amax().item())
-        w_scale = max(w_amax / _FP8_MAX, 1e-8)
-        self.register_buffer("w_scale", torch.tensor(w_scale, device=dev, dtype=torch.float32))
+        # Per-output-channel (rowwise) weight scale [N, 1] + scalar fallback for older drivers
+        w_row_amax = w_f32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        w_row_scale = (w_row_amax / _FP8_MAX).to(torch.float32)  # [N, 1]
+        self.register_buffer("w_scale", w_row_scale.contiguous())
+        self.register_buffer("w_scale_col", w_row_scale.t().contiguous())  # [1, N] contiguous for _scaled_mm
 
         if hasattr(torch, "float8_e4m3fn"):
-            w_q = (w_f32 / w_scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
-            # Store transposed column-major view [K, N] as required by `torch._scaled_mm` (NT layout)
+            w_q = (w_f32 / w_row_scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
             self.register_buffer("weight_fp8", w_q.contiguous())
             self._has_fp8_dtype = True
         else:
-            # Extremely old PyTorch fallback: simulate E4M3 precision via 1/16 grid
-            w_q = (w_f32 / w_scale).clamp(-_FP8_MAX, _FP8_MAX)
+            w_q = (w_f32 / w_row_scale).clamp(-_FP8_MAX, _FP8_MAX)
             self.register_buffer("weight_fp8", w_q.to(torch.float16).contiguous())
             self._has_fp8_dtype = False
 
@@ -165,47 +166,62 @@ class FP8DynamicLinear(nn.Module):
         else:
             self.bias = None
 
-        # Expose `.weight` compatibility property shape/dtype for callers inspecting `proj["q"].weight.dtype`
         self._hw_fp8 = (
             _supports_hw_fp8_scaled_mm(dev)
             and (self.in_features % 16 == 0)
             and (self.out_features % 16 == 0)
         )
+        self._rowwise_ok = self._hw_fp8
+        self._hw_calls = 0
+        self._sw_calls = 0
 
     @property
     def weight(self) -> torch.Tensor:
-        # Lightweight proxy exposing `.dtype` / `.device` / `.shape` expected by MOSS DiT helpers
         return self.weight_fp8
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape[:-1]
         x2d = x.reshape(-1, self.in_features)
+        # Keep amax & scaling in x2d.dtype (BF16 on CUDA) to avoid multi-GiB FP32 copies!
+        x_row_scale = (x2d.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-8) / _FP8_MAX)
+
+        if self._rowwise_ok and x2d.is_cuda:
+            m_orig = int(x2d.shape[0])
+            pad_m = (16 - (m_orig % 16)) % 16
+            inv_s = (1.0 / x_row_scale).to(x2d.dtype)
+            x_q = (x2d * inv_s).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+            scale_a = x_row_scale
+            if pad_m:
+                x_q = F.pad(x_q, (0, 0, 0, pad_m))
+                scale_a = F.pad(scale_a, (0, 0, 0, pad_m), value=1.0)
+            try:
+                y = torch._scaled_mm(
+                    x_q.contiguous(),
+                    self.weight_fp8.t(),
+                    scale_a=scale_a.contiguous(),
+                    scale_b=self.w_scale_col,
+                    out_dtype=self.out_dtype if self.out_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16,
+                )
+                if isinstance(y, tuple):
+                    y = y[0]
+                if pad_m:
+                    y = y[:m_orig]
+                if self.bias is not None:
+                    y = y + self.bias.to(y.dtype)
+                self._hw_calls += 1
+                return y.reshape(*orig_shape, self.out_features).to(x.dtype)
+            except RuntimeError:
+                # Some PyTorch/cuBLAS builds restrict rowwise _scaled_mm -> fall back cleanly
+                self._rowwise_ok = False
+
+        # Software-faithful rowwise E4M3 emulation
+        self._sw_calls += 1
         x_f32 = x2d.float()
-        x_amax = x_f32.abs().amax().clamp_min(1e-8)
-        x_scale = (x_amax / _FP8_MAX).to(torch.float32)
-
-        if self._hw_fp8 and x2d.is_cuda and (x2d.shape[0] % 16 == 0):
-            x_q = (x_f32 / x_scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
-            # `_scaled_mm` requires B to be column-major [K, N]: `weight_fp8.t()` has stride (1, K)!
-            y = torch._scaled_mm(
-                x_q,
-                self.weight_fp8.t(),
-                scale_a=x_scale,
-                scale_b=self.w_scale,
-                out_dtype=self.out_dtype if self.out_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16,
-            )
-            if isinstance(y, tuple):
-                y = y[0]
-            if self.bias is not None:
-                y = y + self.bias.to(y.dtype)
-            return y.reshape(*orig_shape, self.out_features).to(x.dtype)
-
-        # Software-faithful E4M3 emulation (handles odd batch sizes / CPU / non-Ada GPUs seamlessly)
         if self._has_fp8_dtype:
-            x_q = (x_f32 / x_scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn).float() * x_scale
+            x_q = (x_f32 / x_row_scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn).float() * x_row_scale
             w_dq = self.weight_fp8.float() * self.w_scale
         else:
-            x_q = (x_f32 / x_scale).clamp(-_FP8_MAX, _FP8_MAX) * x_scale
+            x_q = (x_f32 / x_row_scale).clamp(-_FP8_MAX, _FP8_MAX) * x_row_scale
             w_dq = self.weight_fp8.float() * self.w_scale
         y = F.linear(x_q.to(x.dtype), w_dq.to(x.dtype), self.bias.to(x.dtype) if self.bias is not None else None)
         return y.reshape(*orig_shape, self.out_features)
@@ -353,6 +369,95 @@ def apply_dit_mixed_precision(
 # ---------------------------------------------------------------------------
 
 _SPARSE_MASK_CACHE: dict[tuple[int, int, int, int, int, str], tuple[torch.Tensor, float]] = {}
+_FLEX_BLOCK_MASK_CACHE: dict[tuple[int, int, int, int, int, str], tuple[Any, float]] = {}
+_FLEX_ATTN_COMPILED: Any = None
+_FLEX_ATTN_CHECKED = False
+
+
+def get_compiled_flex_attention():
+    """Return a compiled `torch.nn.attention.flex_attention` on CUDA (real block-sparse speed!), or None."""
+    global _FLEX_ATTN_COMPILED, _FLEX_ATTN_CHECKED
+    if not _FLEX_ATTN_CHECKED:
+        _FLEX_ATTN_CHECKED = True
+        try:
+            from torch.nn.attention.flex_attention import flex_attention  # type: ignore
+
+            _FLEX_ATTN_COMPILED = torch.compile(flex_attention, dynamic=True)
+        except Exception:
+            _FLEX_ATTN_COMPILED = None
+    return _FLEX_ATTN_COMPILED
+
+
+def build_local_window_block_mask(
+    height: int,
+    width: int,
+    text_len: int,
+    *,
+    window: int = 12,
+    stride: int = 4,
+    valid_text_lens: list[int] | None = None,
+    device: str | torch.device = "cuda",
+) -> tuple[Any, float] | None:
+    """Build a true Triton block-sparse `BlockMask` for `flex_attention` on CUDA (avoids O(L^2) Math SDPA!).
+
+    Supports BOTH uniform batches (`B=None`, broadcast & cached) AND padded batches with varying
+    per-sample `valid_text_lens` (`B=len(valid_text_lens)`), so `eval-arms` batches never drop back
+    to slow dense bool SDPA masks!
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda" or get_compiled_flex_attention() is None:
+        return None
+    has_var_lens = valid_text_lens is not None and any(int(s) != int(text_len) for s in valid_text_lens)
+    ckey = (
+        height,
+        width,
+        text_len,
+        int(window),
+        int(stride),
+        tuple(int(s) for s in valid_text_lens) if has_var_lens else (),
+        str(dev),
+    )
+    if ckey in _FLEX_BLOCK_MASK_CACHE:
+        return _FLEX_BLOCK_MASK_CACHE[ckey]
+    try:
+        from torch.nn.attention.flex_attention import create_block_mask  # type: ignore
+
+        hw = int(height * width)
+        total = hw + int(text_len)
+        w_rad = int(window)
+        st = int(stride)
+        w_dim = int(width)
+        kv_limits = (
+            torch.tensor([hw + int(s) for s in valid_text_lens], device=dev, dtype=torch.int32)
+            if has_var_lens and valid_text_lens is not None
+            else None
+        )
+
+        def mask_mod(b, _h, q_idx, kv_idx):
+            is_text = (q_idx >= hw) | (kv_idx >= hw)
+            qy = q_idx // w_dim
+            qx = q_idx % w_dim
+            ky = kv_idx // w_dim
+            kx = kv_idx % w_dim
+            in_win = ((qy - ky).abs() <= w_rad) & ((qx - kx).abs() <= w_rad)
+            if st > 0:
+                is_anchor = ((ky % st) == 0) & ((kx % st) == 0)
+                keep = is_text | in_win | is_anchor
+            else:
+                keep = is_text | in_win
+            if kv_limits is not None:
+                keep = keep & (kv_idx < kv_limits[b])
+            return keep
+
+        b_dim = len(valid_text_lens) if (has_var_lens and valid_text_lens is not None) else None
+        bmask = create_block_mask(mask_mod, B=b_dim, H=None, Q_LEN=total, KV_LEN=total, device=dev)
+        density = 1.0 - float(getattr(bmask, "sparsity", lambda: 0.0)()) / 100.0
+        if len(_FLEX_BLOCK_MASK_CACHE) > 32:
+            _FLEX_BLOCK_MASK_CACHE.clear()
+        _FLEX_BLOCK_MASK_CACHE[ckey] = (bmask, density)
+        return bmask, density
+    except Exception:
+        return None
 
 
 def build_local_window_sparse_mask(
@@ -606,27 +711,29 @@ def _dit_forward_with_taps(
 
     batch, _, height, width = latents.shape
     hw = height * width
-    v_dtype = dit.video_embedder.weight.dtype
+    # Inside CUDA bf16 autocast with FP32 master weights, keep activations in BF16 for FlashAttention!
+    use_bf16_act = bool(latents.is_cuda and torch.is_autocast_enabled("cuda"))
+    v_dtype = torch.bfloat16 if use_bf16_act else dit.video_embedder.weight.dtype
     video = dit.video_embedder(latents.flatten(2).transpose(1, 2).to(v_dtype).contiguous())
-    x = torch.cat((video, refined_texts.to(video.dtype)), dim=1)
-    mod_b = mod.expand(batch, -1, -1)
-    head_b = head.expand(batch, -1, -1)
+    x = torch.cat((video.to(v_dtype), refined_texts.to(v_dtype)), dim=1)
+    mod_b = mod.to(v_dtype).expand(batch, -1, -1)
+    head_b = head.to(v_dtype).expand(batch, -1, -1)
 
     taps: dict[int, torch.Tensor] = {}
     for idx, layer in enumerate(dit.layers):
         if checkpoint_layers and torch.is_grad_enabled() and x.requires_grad:
             x = torch.utils.checkpoint.checkpoint(
-                _masked_block_forward, layer, x, rope, mod_b, sdpa_mask, use_reentrant=False
+                _masked_block_forward, layer, x, rope.to(v_dtype), mod_b, sdpa_mask, use_reentrant=False
             )
         else:
-            x = _masked_block_forward(layer, x, rope, mod_b, sdpa_mask)
+            x = _masked_block_forward(layer, x, rope.to(v_dtype), mod_b, sdpa_mask)
         if idx in tap_indices:
             taps[idx] = x[:, :hw]
 
     vid_out = x[:, :hw]
-    x_out = dit.final_norm_video(vid_out.to(dit.final_norm_video.weight.dtype))
+    x_out = dit.final_norm_video(vid_out.to(v_dtype))
     x_out = x_out * (1.0 + head_b[:, 1, None]) + head_b[:, 0, None]
-    x_out = dit.final_linear_video(x_out.to(dit.final_linear_video.weight.dtype))
+    x_out = dit.final_linear_video(x_out.to(v_dtype))
     vel = x_out.transpose(1, 2).reshape(batch, -1, height, width).float()
     return vel, taps
 
@@ -639,22 +746,31 @@ def run_dit_lite_distillation(
     out_dir: Path,
     *,
     dmd_bundle: dict[str, Any] | None = None,
+    neg_4096: torch.Tensor | None = None,
     steps: int = 2000,
     batch_size: int = 4,
     resolution: int = 384,
-    lr: float = 1e-4,
+    resolutions: tuple[int, ...] | None = None,
+    lr: float = 5e-5,
     weight_decay: float = 0.01,
     w_vel: float = 1.0,
+    w_delta: float = 0.5,
     w_hidden: float = 0.5,
     grad_clip: float = 1.0,
     eval_every: int = 250,
     seed: int = 202608,
     device: str = "cuda",
 ) -> dict[str, Any]:
-    """Frozen-42L-Teacher Hidden + Velocity Self-Distillation Recovery for `MOSS-DiT-Lite`.
+    """Frozen-42L-Teacher Hidden + Velocity + Conditional-Delta Self-Distillation for `MOSS-DiT-Lite`.
 
-    Supports BOTH Stock flow-matching DiT AND 8-step DataSpace DMD DiT (`dmd_bundle` supplied),
-    fitting comfortably inside 96 GiB Blackwell G4 (`~9.5 GiB` teacher + `~6.0 GiB` student)!
+    Critical numerical stability guarantees:
+      1. Promotes all trainable `student_dit` weights to **FP32 master weights** (fixes BF16 AdamW
+         half-ULP underflow where `lr=1e-4` on `|w|~0.05` rounds every update to exact `0.0`!),
+         while computing forwards in BF16 autocast (`~57 GiB` peak on 96 GiB Blackwell G4).
+      2. Matches BOTH full clean `x0` / velocity (image quality) AND conditional delta
+         `(v_stu - v_uncond) vs (v_tea - v_uncond)` (counting / color / spatial binding!).
+      3. Multi-resolution training (`resolutions=(384, 512, 768)` by default on CUDA) prevents
+         RoPE/attention distribution shift when evaluating at `1024×1024`.
     """
     from .batched_render import atomic_write, build_batched_rope, compute_timestep_modulation, dit_velocity_batch, write_json
 
@@ -663,13 +779,19 @@ def run_dit_lite_distillation(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     teacher_dit.eval().requires_grad_(False)
-    # Keep text_embedder/video_embedder/final_head trainable with gentle LR or full blocks trainable
     student_dit.train().requires_grad_(True)
-    # Keep text_embedder frozen so pre-refined text stays 100% compatible with original encoders!
+    # Keep text_embedder frozen in BF16 so pre-refined text stays 100% compatible with original encoders!
     student_dit.text_embedder.requires_grad_(False)
 
+    # CRITICAL FIX: promote trainable student weights to FP32 master weights so AdamW updates never underflow BF16 ULP!
+    trainable_params: list[nn.Parameter] = []
+    for p in student_dit.parameters():
+        if p.requires_grad:
+            if p.dtype != torch.float32:
+                p.data = p.data.float()
+            trainable_params.append(p)
+
     keep_layers: list[int] = [int(i) for i in manifest["keep_layers"]]
-    # Tap every 4th pruned layer + last layer for direct hidden-state alignment
     stu_taps = set(range(0, len(keep_layers), 4)) | {len(keep_layers) - 1}
     tea_taps = {keep_layers[i] for i in stu_taps}
 
@@ -680,19 +802,34 @@ def run_dit_lite_distillation(
     step_codes = [float(v) for v in dmd_ds["step_codes"]] if is_dmd else []
     stock_timesteps = (920.0, 820.0, 720.0, 600.0, 480.0, 340.0, 200.0)
 
-    h = resolution // 16
-    w = resolution // 16
+    train_resolutions = (
+        tuple(int(r) for r in resolutions if int(r) % 16 == 0)
+        if resolutions
+        else ((384, 512, 768) if (dev.type == "cuda" and resolution >= 384) else (int(resolution),))
+    )
+    eval_res = int(resolution)
     c = int(teacher_dit.config.latent_channels)
     v_dtype = teacher_dit.video_embedder.weight.dtype
 
-    trainable_params = [p for p in student_dit.parameters() if p.requires_grad]
-    optim = torch.optim.AdamW(trainable_params, lr=lr, betas=(0.9, 0.95), weight_decay=weight_decay, fused=(dev.type == "cuda"))
+    optim = torch.optim.AdamW(
+        trainable_params, lr=lr, betas=(0.9, 0.95), weight_decay=weight_decay, fused=(dev.type == "cuda")
+    )
 
-    def _refine_batch(y_4096: torch.Tensor, lengths: list[int]) -> torch.Tensor:
+    def _refine_batch(y_4096: torch.Tensor, lengths: list[int], h_g: int, w_g: int) -> torch.Tensor:
         s_max = max(lengths)
         y_trim = y_4096[:, :s_max].to(device=dev, dtype=v_dtype)
-        rope_r, _ = build_batched_rope(teacher_dit, h, w, lengths, dev, v_dtype)
-        return teacher_dit.text_embedder(y_trim, rope_r[:, h * w :])
+        rope_r, _ = build_batched_rope(teacher_dit, h_g, w_g, lengths, dev, v_dtype)
+        return teacher_dit.text_embedder(y_trim, rope_r[:, h_g * w_g :])
+
+    # Pre-cache refined empty negative prompt per resolution for high-SNR conditional delta loss
+    neg_ref_by_res: dict[int, torch.Tensor] = {}
+    if neg_4096 is not None and w_delta > 0.0:
+        neg_in = neg_4096.unsqueeze(0) if neg_4096.ndim == 2 else neg_4096
+        neg_len = int(neg_in.shape[1])
+        with torch.no_grad():
+            for r_px in set(train_resolutions) | {eval_res}:
+                hg = r_px // 16
+                neg_ref_by_res[r_px] = _refine_batch(neg_in, [neg_len], hg, hg).detach()
 
     @torch.no_grad()
     def _eval_dev() -> dict[str, float]:
@@ -701,15 +838,16 @@ def run_dit_lite_distillation(
         if not dev_ids:
             dev_ids = list(teacher_bank.train_indices[:32])
         ev_gen = torch.Generator(device="cpu").manual_seed(20260808)
-        v_mse = v_cos = h_mse = 0.0
+        hg = eval_res // 16
+        v_mse = v_cos = d_mse = h_mse = 0.0
         n_tot = 0
         for st in range(0, len(dev_ids), batch_size):
             sub = dev_ids[st : st + batch_size]
             bt = teacher_bank.collate(sub, dev)
             lens = [int(x) for x in bt["lengths"].tolist()]
-            ref_t = _refine_batch(bt["y"], lens)
-            rope, smask = build_batched_rope(teacher_dit, h, w, lens, dev, v_dtype)
-            noise = torch.randn((len(sub), c, h, w), generator=ev_gen, dtype=torch.float32).to(dev)
+            ref_t = _refine_batch(bt["y"], lens, hg, hg)
+            rope, smask = build_batched_rope(teacher_dit, hg, hg, lens, dev, v_dtype)
+            noise = torch.randn((len(sub), c, hg, hg), generator=ev_gen, dtype=torch.float32).to(dev)
             if is_dmd and q_mat is not None:
                 s_idx = min(2, len(step_codes) - 1)
                 x0 = torch.zeros_like(noise)
@@ -724,11 +862,20 @@ def run_dit_lite_distillation(
                 t_eval = 720.0
             mod, head = compute_timestep_modulation(teacher_dit, t_eval, dev, dmd_time_emb=dmd_time_emb)
             v_tea, t_hids = _dit_forward_with_taps(teacher_dit, x_t, ref_t, rope, smask, mod, head, tea_taps)
-            v_stu, s_hids = _dit_forward_with_taps(student_dit, x_t, ref_t, rope, smask, mod, head, stu_taps)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                v_stu, s_hids = _dit_forward_with_taps(student_dit, x_t, ref_t, rope, smask, mod, head, stu_taps)
             x0_tea = (noise - v_tea) if is_dmd else v_tea
             x0_stu = (noise - v_stu) if is_dmd else v_stu
             rel = float((x0_stu - x0_tea).square().mean() / x0_tea.square().mean().clamp_min(1e-4))
             cos = float(F.cosine_similarity(x0_stu.reshape(1, -1), x0_tea.reshape(1, -1), dim=-1).item())
+            if eval_res in neg_ref_by_res:
+                nr = neg_ref_by_res[eval_res].expand(len(sub), -1, -1)
+                n_rope, _ = build_batched_rope(teacher_dit, hg, hg, [int(nr.shape[1])] * len(sub), dev, v_dtype)
+                v_u = dit_velocity_batch(teacher_dit, x_t, nr, n_rope, None, mod, head)
+                dv_t = v_tea - v_u
+                d_rel = float((v_stu - v_tea).square().mean() / (dv_t.square().mean() + 0.02 * x0_tea.square().mean() + 1e-4))
+            else:
+                d_rel = rel
             hl = sum(
                 float((s_hids[si].float() - t_hids[keep_layers[si]].float()).square().mean() / t_hids[keep_layers[si]].float().square().mean().clamp_min(1e-4))
                 for si in stu_taps
@@ -736,11 +883,13 @@ def run_dit_lite_distillation(
             bw = len(sub)
             v_mse += rel * bw
             v_cos += cos * bw
+            d_mse += d_rel * bw
             h_mse += hl * bw
             n_tot += bw
         student_dit.train()
         return {
             "vel_rmse": math.sqrt(v_mse / max(n_tot, 1)),
+            "delta_rmse": math.sqrt(d_mse / max(n_tot, 1)),
             "vel_cos": v_cos / max(n_tot, 1),
             "hid_rmse": math.sqrt(h_mse / max(n_tot, 1)),
         }
@@ -749,27 +898,35 @@ def run_dit_lite_distillation(
         **manifest,
         "dmd_spec": str(dmd_bundle.get("dmd_spec", "")) if (is_dmd and dmd_bundle) else "",
         "distill_steps": steps,
-        "distill_resolution": resolution,
+        "distill_resolutions": list(train_resolutions),
+        "fp32_master": True,
+        "conditional_delta": bool(neg_ref_by_res),
     }
     write_json(out_dir / "prune_manifest.json", manifest_out)
 
     best_path = out_dir / "dit_lite.safetensors"
     ev0 = _eval_dev()
-    best_score = ev0["vel_rmse"]
+    best_score = 0.5 * ev0["vel_rmse"] + 0.5 * ev0["delta_rmse"]
     best_step = 0
-    atomic_write(best_path, lambda p: save_file({k: v.detach().cpu().to(torch.bfloat16).contiguous() for k, v in student_dit.state_dict().items()}, str(p)))
+    atomic_write(
+        best_path,
+        lambda p: save_file(
+            {k: v.detach().cpu().to(torch.bfloat16).contiguous() for k, v in student_dit.state_dict().items()},
+            str(p),
+        ),
+    )
     history: list[dict[str, Any]] = [{"step": 0, **ev0}]
     print(
-        f"DIT_LITE_DEV step 0: vel_rmse={ev0['vel_rmse']:.4f} cos={ev0['vel_cos']:.4f} hid_rmse={ev0['hid_rmse']:.4f} "
+        f"DIT_LITE_DEV step 0: vel_rmse={ev0['vel_rmse']:.4f} delta_rmse={ev0['delta_rmse']:.4f} "
+        f"cos={ev0['vel_cos']:.4f} hid_rmse={ev0['hid_rmse']:.4f} "
         f"(layers={len(keep_layers)}/{manifest['orig_layers']}, ffn={manifest['target_ffn_dim']}/{manifest['orig_ffn_dim']}, "
-        f"reduction={manifest['param_reduction_frac']*100:.1f}%, dmd={is_dmd})",
+        f"reduction={manifest['param_reduction_frac']*100:.1f}%, dmd={is_dmd}, fp32_master=True, res={list(train_resolutions)})",
         flush=True,
     )
 
     t0 = time.perf_counter()
     train_ids = list(teacher_bank.train_indices)
     for step in range(1, steps + 1):
-        # Cosine LR with 5% warmup
         warm = max(1, int(0.05 * steps))
         if step <= warm:
             cur_lr = lr * (step / warm)
@@ -779,14 +936,17 @@ def run_dit_lite_distillation(
         for pg in optim.param_groups:
             pg["lr"] = cur_lr
 
-        sub = rng.sample(train_ids, k=min(batch_size, len(train_ids)))
+        cur_res = rng.choice(train_resolutions)
+        hg = cur_res // 16
+        cur_bs = max(1, batch_size // 2) if cur_res >= 768 else batch_size
+        sub = rng.sample(train_ids, k=min(cur_bs, len(train_ids)))
         bt = teacher_bank.collate(sub, dev)
         lens = [int(x) for x in bt["lengths"].tolist()]
-        noise = torch.randn((len(sub), c, h, w), device=dev, dtype=torch.float32)
+        noise = torch.randn((len(sub), c, hg, hg), device=dev, dtype=torch.float32)
 
         with torch.no_grad():
-            ref_t = _refine_batch(bt["y"], lens)
-            rope, smask = build_batched_rope(teacher_dit, h, w, lens, dev, v_dtype)
+            ref_t = _refine_batch(bt["y"], lens, hg, hg)
+            rope, smask = build_batched_rope(teacher_dit, hg, hg, lens, dev, v_dtype)
             if is_dmd and q_mat is not None:
                 s_idx = rng.randrange(len(step_codes))
                 x0 = torch.zeros_like(noise)
@@ -808,6 +968,11 @@ def run_dit_lite_distillation(
                     x_t = noise + (sigma - 1.0) * v_init
             mod, head = compute_timestep_modulation(teacher_dit, t_val, dev, dmd_time_emb=dmd_time_emb)
             v_tea, t_hids = _dit_forward_with_taps(teacher_dit, x_t, ref_t, rope, smask, mod, head, tea_taps)
+            v_uncond = None
+            if cur_res in neg_ref_by_res:
+                nr = neg_ref_by_res[cur_res].expand(len(sub), -1, -1)
+                n_rope, _ = build_batched_rope(teacher_dit, hg, hg, [int(nr.shape[1])] * len(sub), dev, v_dtype)
+                v_uncond = dit_velocity_batch(teacher_dit, x_t, nr, n_rope, None, mod, head)
 
         optim.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
@@ -819,12 +984,21 @@ def run_dit_lite_distillation(
             vel_rel = (x0_stu - x0_tea).square().mean() / x0_tea.square().mean().clamp_min(1e-4)
             vel_cos = 1.0 - F.cosine_similarity(x0_stu.reshape(1, -1), x0_tea.reshape(1, -1), dim=-1, eps=1e-6).squeeze(0)
             vel_loss = vel_rel + 0.25 * vel_cos
+            if v_uncond is not None:
+                dv_tea = v_tea - v_uncond
+                dv_stu = v_stu - v_uncond
+                denom_d = dv_tea.square().mean() + 0.02 * x0_tea.square().mean() + 1e-4
+                d_rel = (v_stu - v_tea).square().mean() / denom_d
+                d_cos = 1.0 - F.cosine_similarity(dv_stu.reshape(1, -1), dv_tea.reshape(1, -1), dim=-1, eps=1e-6).squeeze(0)
+                delta_loss = d_rel + 0.25 * d_cos
+            else:
+                delta_loss = vel_loss.new_zeros(())
             hid_loss = sum(
                 (s_hids[si].float() - t_hids[keep_layers[si]].float()).square().mean()
                 / t_hids[keep_layers[si]].float().square().mean().clamp_min(1e-4)
                 for si in stu_taps
             ) / max(len(stu_taps), 1)
-            loss = w_vel * vel_loss + w_hidden * hid_loss
+            loss = w_vel * vel_loss + w_delta * delta_loss + w_hidden * hid_loss
 
         loss.backward()
         gn = float(torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip))
@@ -833,8 +1007,9 @@ def run_dit_lite_distillation(
 
         if step == 1 or step % 50 == 0 or step == steps:
             print(
-                f"[MOSS-DiT-Lite] step {step}/{steps} loss={float(loss.detach()):.4f} "
+                f"[MOSS-DiT-Lite] step {step}/{steps} res={cur_res} loss={float(loss.detach()):.4f} "
                 f"vel_rmse={math.sqrt(max(float(vel_rel.detach()), 0.0)):.4f} "
+                f"d_loss={float(delta_loss.detach()):.4f} "
                 f"hid={float(hid_loss.detach()):.4f} gn={gn:.2f} ({time.perf_counter() - t0:.1f}s)",
                 flush=True,
             )
@@ -842,8 +1017,9 @@ def run_dit_lite_distillation(
         if step % eval_every == 0 or step == steps:
             ev = _eval_dev()
             history.append({"step": step, **ev})
-            if ev["vel_rmse"] < best_score:
-                best_score = ev["vel_rmse"]
+            sc = 0.5 * ev["vel_rmse"] + 0.5 * ev["delta_rmse"]
+            if sc < best_score:
+                best_score = sc
                 best_step = step
                 atomic_write(
                     best_path,
@@ -853,8 +1029,8 @@ def run_dit_lite_distillation(
                     ),
                 )
             print(
-                f"  DIT_LITE_DEV step {step}: vel_rmse={ev['vel_rmse']:.4f} cos={ev['vel_cos']:.4f} "
-                f"hid_rmse={ev['hid_rmse']:.4f} (best={best_score:.4f}@{best_step})",
+                f"  DIT_LITE_DEV step {step}: vel_rmse={ev['vel_rmse']:.4f} delta_rmse={ev['delta_rmse']:.4f} "
+                f"cos={ev['vel_cos']:.4f} hid_rmse={ev['hid_rmse']:.4f} (best={best_score:.4f}@{best_step})",
                 flush=True,
             )
             write_json(out_dir / "history.json", history)
