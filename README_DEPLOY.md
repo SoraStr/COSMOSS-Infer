@@ -148,19 +148,23 @@
 
 ---
 
-### 方式 D：Apple Silicon Mac 原生 MLX
+### 方式 D：Apple Silicon Mac 原生 MLX（完整 5 GiB 8 步端到端）
 
-```bash
-python -m tools.seft_comb_deploy.run_local \
-  --bundle ./v82_mlx_sub1g \
-  --size 1024 --steps 20 --seed 42 \
-  "夜晚的石巷，暖黄色的路灯，蓝色自行车靠在砖墙边。" \
-  -o mac_out.png
-```
-或仅导出 conditioning 给局域网里的 NVIDIA GPU 机器：
-```bash
-python -m tools.seft_comb_deploy.run_local \
-  --bundle ./v82_mlx_sub1g \
-  --condition ./pair.safetensors \
-  "A red ceramic mug on the left of a blue glass vase."
-```
+1. **一键把原版 DiT + `base8` DMD LoRA 转成 MLX 原生 P2 混合精度**（首尾 6 层 + Attention 8-bit、中段 36 层 FFN Hadamard-256 4-bit，FP32 DMD `time_embedding`，约 `4.01 GiB`，Apple Silicon GPU 上 ~10 秒完成）：
+   ```bash
+   python tools/seft_comb_deploy/export_dit_mlx.py \
+     --base OpenMOSS-Team/MOSS-Image-Base \
+     --dmd base8 \
+     --profile p2_hadamard \
+     -o ./releases/moss-dit-base-dmd8-mlx-p2
+   ```
+2. **原生 MLX 端到端 8 步出图**（`v8.2` `<1 GiB` + P2 DiT `4.01 GiB` + DataSpace 8 步 `CFG=1.0` + Flux2 VAE，零 PyTorch / diffusers / Pillow 依赖）：
+   ```bash
+   python tools/seft_comb_deploy/mlx_generate.py \
+     --te ./releases/v82-2b-canon-dmd8-mlx-sub1g-cpuemb \
+     --dit ./releases/moss-dit-base-dmd8-mlx-p2 \
+     --prompt "一只戴着复古飞行员护目镜的橘猫坐在霓虹雨夜的东京街角咖啡馆窗边，暖黄色台灯，电影级景深，摄影写实" \
+     --size 1024x1024 --steps 8 --seed 42 \
+     -o mac_out.png
+   ```
+   （若仅需 20 步原版流匹配，或导出 conditioning 给局域网 NVIDIA GPU 机器，仍可使用 `python -m tools.seft_comb_deploy.run_local`。）

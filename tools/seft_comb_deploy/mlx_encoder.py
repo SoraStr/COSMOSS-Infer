@@ -170,7 +170,12 @@ class ReferenceGatedDeltaNet(GatedDeltaNet):
                 [self.head_k_dim, self.head_k_dim, self.head_v_dim],
             )
         ]
-        q, k = gd.normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
+        if hasattr(gd, "normalize_qk"):
+            q, k = gd.normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
+        else:
+            inv_scale = self.head_k_dim**-0.5
+            q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * inv_scale
+            k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
         beta = mx.sigmoid(b_gate).astype(f32)
         log_decay = -mx.exp(self.A_log.astype(f32)) * nn.softplus(
             a_gate.astype(f32) + self.dt_bias.astype(f32)
