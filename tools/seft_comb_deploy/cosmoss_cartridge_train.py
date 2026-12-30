@@ -219,14 +219,17 @@ def run_cartridge_flow_training(
     grad_accum: int = 4,
     lr: float = 2e-2,
     warmup_steps: int = 20,
-    anchor_reg: float = 1e-3,
+    anchor_reg: float = 1e-2,
+    max_norm_ratio: float = 1.05,
     caption_drop_prob: float = 0.20,
     shift: float = 5.0,
     ema_decay: float = 0.985,
     grad_clip: float = 1.0,
     checkpoint_layers: bool = True,
     seed: int = 42,
-    log_every: int = 25,
+    log_every: int = 20,
+    save_every: int = 0,
+    save_callback=None,
     dit_velocity_fn=None,
     timestep_mod_fn=None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -250,6 +253,10 @@ def run_cartridge_flow_training(
     dit.eval().requires_grad_(False)
 
     anchor = init_tokens.detach().to(device=device, dtype=torch.float32).clone()
+    # Record natural per-token L2 norm ceiling so tokens stay inside MOSS DiT's text manifold
+    # (prevents high-norm OCR/typography hallucination on clothes & ribbons!).
+    anchor_tok_norms = anchor.norm(dim=-1, keepdim=True).clamp_min(1e-4)
+    max_tok_norms = anchor_tok_norms * float(max(0.5, max_norm_ratio))
     tokens = torch.nn.Parameter(anchor.clone())
     ema_tokens = anchor.clone()
 
@@ -321,7 +328,17 @@ def run_cartridge_flow_training(
         opt.step()
 
         with torch.no_grad():
+            if max_norm_ratio > 0.0:
+                cur_norms = tokens.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                scale_down = (max_tok_norms / cur_norms).clamp(max=1.0)
+                tokens.mul_(scale_down)
             ema_tokens.mul_(float(ema_decay)).add_(tokens.detach(), alpha=1.0 - float(ema_decay))
+            if max_norm_ratio > 0.0:
+                ema_norms = ema_tokens.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                ema_tokens.mul_((max_tok_norms / ema_norms).clamp(max=1.0))
+
+        if save_every > 0 and save_callback is not None and step % int(save_every) == 0 and step < int(steps):
+            save_callback(step, ema_tokens.detach().cpu().contiguous())
 
         losses.append(step_loss)
         grad_norms.append(gn)
@@ -427,6 +444,22 @@ def train_images_cli(args) -> dict[str, Any]:
 
     # 3. Load frozen MOSS-Image-Base DiT (BF16) and optimize concept_tokens via Rectified Flow Matching
     dit = load_moss_component(api, "transformer", device=device)
+
+    def _save_step_ckpt(step_idx: int, tok_cpu: torch.Tensor) -> None:
+        out_p = Path(args.output).expanduser().resolve()
+        ckpt_p = out_p.with_name(f"{out_p.stem}_step{step_idx}{out_p.suffix}")
+        save_cartridge(
+            ckpt_p,
+            name=f"{args.name} (step {step_idx})",
+            source="few_shot_opt",
+            tensors={"concept_tokens": tok_cpu},
+            default_scale=float(args.default_scale),
+            trigger=args.trigger,
+            extra_meta={"train_steps": str(step_idx), "train_views": str(len(samples))},
+            dtype=args.dtype,
+        )
+        print(f"Saved intermediate cartridge checkpoint: {ckpt_p}", flush=True)
+
     final_tokens, train_stats = run_cartridge_flow_training(
         dit=dit,
         samples=samples,
@@ -438,6 +471,7 @@ def train_images_cli(args) -> dict[str, Any]:
         lr=float(args.lr),
         warmup_steps=int(args.warmup_steps),
         anchor_reg=float(args.anchor_reg),
+        max_norm_ratio=float(getattr(args, "max_norm_ratio", 1.05)),
         caption_drop_prob=float(args.caption_drop_prob),
         shift=float(args.shift),
         ema_decay=float(args.ema_decay),
@@ -445,6 +479,8 @@ def train_images_cli(args) -> dict[str, Any]:
         checkpoint_layers=not bool(args.no_grad_checkpoint),
         seed=int(args.seed),
         log_every=int(args.log_every),
+        save_every=int(getattr(args, "save_every", 0)),
+        save_callback=_save_step_ckpt if int(getattr(args, "save_every", 0)) > 0 else None,
     )
 
     report = save_cartridge(
