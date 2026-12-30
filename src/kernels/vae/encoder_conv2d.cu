@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include "core/cuda_check.h"
+#include "kernels/sm70/sm70.h"
 #include "kernels/sm75/sm75.h"
 #include "kernels/vae/encoder_kernels.h"
 
@@ -200,9 +201,18 @@ std::size_t conv2d_down_workspace_bytes(const Tensor& x, const Tensor& w, const 
 
 void conv2d_down(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor& y, void* workspace,
                  std::size_t workspace_bytes, ConvMath math, cudaStream_t stream) {
-  if (kernels::sm75::turing()) {  // sm_7x: fp32 SIMT (kernels/sm75/vae_sm75.cu, also built for sm_70)
+  if (kernels::sm75::turing()) {  // sm_75: fp16 Tensor Core implicit-GEMM (sm_70 Volta falls back to fp32 SIMT)
     check_operands("conv2d_down", check("conv2d_down", x, w, y, 2), x, w, bias, nullptr, y);
-    kernels::sm75::vae_conv2d_down(x, w, bias, y, stream);
+#if MOSSINFER_HAVE_SM70
+    const bool is_volta = kernels::sm70::volta();
+#else
+    const bool is_volta = false;
+#endif
+    if (!is_volta && kernels::sm75::vae_use_fp16tc(x, w)) {
+      kernels::sm75::vae_conv2d_down_fp16tc(x, w, bias, y, stream);
+    } else {
+      kernels::sm75::vae_conv2d_down(x, w, bias, y, stream);
+    }
     return;
   }
   const Shape s = check("conv2d_down", x, w, y, 2);

@@ -558,6 +558,7 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
   switch (p.step_cache) {
     case MI_STEP_CACHE_OFF: q.accel.step_cache = pipeline::accel::StepCacheKind::kOff; break;
     case MI_STEP_CACHE_FBCACHE: q.accel.step_cache = pipeline::accel::StepCacheKind::kFbCache; break;
+    case MI_STEP_CACHE_TAYLORSEER: q.accel.step_cache = pipeline::accel::StepCacheKind::kTaylorSeer; break;
     default: unknown("step_cache", static_cast<int>(p.step_cache));
   }
   if (!std::isfinite(p.step_cache_threshold) || p.step_cache_threshold < 0 || p.step_cache_threshold > 1) {

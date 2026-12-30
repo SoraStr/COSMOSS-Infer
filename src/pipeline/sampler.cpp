@@ -7,6 +7,7 @@
 #include <string>
 
 #include "core/cuda_check.h"
+#include "pipeline/accel/accel_kernels.h"
 
 namespace mi::pipeline {
 namespace {
@@ -57,8 +58,12 @@ std::size_t denoise_loop_bytes(std::int64_t height, std::int64_t width, std::int
   const std::size_t rows = denoise_row_lengths(cond_tokens, uncond_tokens, guidance, plain_tokens).size();
   const std::int64_t numel = moss_dit::kLatentChannels * height * width;
   const std::size_t latent = runtime::align_up(static_cast<std::size_t>(numel) * sizeof(float));
-  // One velocity per row, plus the driver's prediction and state.
-  return rows * latent +
+  // One velocity per row, plus the driver's prediction and state, plus tiny reduction buffer for dynamic CFG.
+  const std::size_t dyn_bytes =
+      (guidance.do_cfg() && guidance.cfg_dyn_thresh > 0.0)
+          ? runtime::align_up(static_cast<std::size_t>(accel_kernels::kDiffBlocks) * 2 * sizeof(double))
+          : 0;
+  return rows * latent + dyn_bytes +
          SamplerDriver::workspace_bytes(sampler, numel, kMaxDenoiseSteps, static_cast<int>(moss_dit::kLatentChannels));
 }
 
@@ -99,11 +104,23 @@ int denoise(moss_dit::MossDit& dit, runtime::DeviceArena& arena, const Tensor& c
   const Tensor v_uncond = do_cfg ? latent_tensor() : Tensor{};
   const Tensor v_slg = slg_enabled ? latent_tensor() : Tensor{};
   const Tensor v_plain = guidance.vision_two_rows() ? latent_tensor() : Tensor{};
+  const bool dyn_cfg_enabled = do_cfg && guidance.cfg_dyn_thresh > 0.0;
+  double* dyn_partials =
+      dyn_cfg_enabled
+          ? static_cast<double*>(arena.alloc_stack(static_cast<std::size_t>(accel_kernels::kDiffBlocks) * 2 * sizeof(double)))
+          : nullptr;
+  std::vector<double> dyn_host(dyn_cfg_enabled ? static_cast<std::size_t>(accel_kernels::kDiffBlocks) * 2 : 0);
+  bool dyn_cfg_cut = false;
+  int last_trunc_step = -1;
 
   const ModelFn model = [&](const Tensor& x, const ModelCall& call, const Tensor& out, cudaStream_t s) {
     const bool skip = guidance.skip_active(call.step, num_steps);
-    // CFG truncation: past it the cond row runs alone (cfg_active is do_cfg when it is off).
-    const bool cfg = guidance.cfg_active(call.step, num_steps);
+    // CFG truncation (static + dynamic convergence latch): past it the cond row runs alone.
+    const bool cfg = guidance.cfg_active(call.step, num_steps) && !dyn_cfg_cut;
+    if (do_cfg && !cfg && guidance.cfg_truncated_steps_out != nullptr && call.step != last_trunc_step) {
+      ++(*guidance.cfg_truncated_steps_out);
+      last_trunc_step = call.step;
+    }
     // Vision guidance: w 0 runs the plain prompt as the cond row, w 1 the cond prompt, else both, blended below.
     const double wv = guidance.vision_weight_at(call.step, num_steps);
     const bool both = wv != 0.0 && wv != 1.0;
@@ -127,6 +144,20 @@ int denoise(moss_dit::MossDit& dit, runtime::DeviceArena& arena, const Tensor& c
     }
     dit.forward(x, call.timestep, std::span<const moss_dit::Row>(rows, n), std::span<const Tensor>(outs, n), s);
     if (both) cfg_combine(v_cond, v_plain, static_cast<float>(wv), v_cond, s);  // plain + w * (cond - plain)
+
+    if (dyn_cfg_enabled && cfg &&
+        static_cast<double>(call.step) / static_cast<double>(num_steps) >= guidance.cfg_dyn_min_frac) {
+      accel_kernels::cfg_delta_norm_partials(v_cond.ptr<float>(), v_uncond.ptr<float>(), v_cond.numel(), dyn_partials, s);
+      MI_CUDA_CHECK(cudaMemcpyAsync(dyn_host.data(), dyn_partials, dyn_host.size() * sizeof(double), cudaMemcpyDeviceToHost, s));
+      MI_CUDA_CHECK(cudaStreamSynchronize(s));
+      double num = 0.0, den = 0.0;
+      for (std::size_t i = 0; i < dyn_host.size(); i += 2) {
+        num += dyn_host[i];
+        den += dyn_host[i + 1];
+      }
+      const double ratio = den > 1e-16 ? std::sqrt(num / den) : 0.0;
+      if (ratio < guidance.cfg_dyn_thresh) dyn_cfg_cut = true;
+    }
 
     guide_prediction(driver.prediction(), x, call.sigma, v_cond, v_uncond, v_slg, cfg, static_cast<float>(guidance.cfg),
                      slg, static_cast<float>(guidance.slg_scale), out, s);

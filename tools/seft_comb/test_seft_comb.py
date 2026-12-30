@@ -2725,6 +2725,231 @@ class TestV7AndV65(unittest.TestCase):
             self.assertGreater(q_stats["int4_layers"], 0)
             self.assertGreater(q_stats["int8_layers"], 0)
 
+    def test_taylorseer_second_order_exact_quadratic_and_cache_gating(self):
+        from seft_comb.batched_render import BatchedStepCache
+
+        # Non-uniform knots k = 0, 2, 5 on an exact quadratic trajectory R(k) = A + B*k + C*k^2
+        torch.manual_seed(2026)
+        a = torch.randn(2, 16, 32, dtype=torch.float32)
+        b = torch.randn(2, 16, 32, dtype=torch.float32) * 0.25
+        c = torch.randn(2, 16, 32, dtype=torch.float32) * 0.05
+
+        def quad(k: int) -> torch.Tensor:
+            return a + b * float(k) + c * float(k * k)
+
+        cache = BatchedStepCache(mode="taylorseer", threshold=0.1, order=2, max_skip=2, warmup=3)
+        r0_ref = torch.ones(2, 16, 32)
+        for k in (0, 2, 5):
+            cache.record_full("pos", k, r0_ref, quad(k))
+
+        # Order-2 Newton divided difference MUST recover quadratic trajectories exactly at k=6, 7!
+        for k_pred in (6, 7):
+            pred = cache.predict_residual("pos", k_pred, torch.float32)
+            exact = quad(k_pred)
+            self.assertLess(float((pred - exact).abs().max()), 1e-4)
+
+        # Warmup / final-step / max_skip gating checks
+        reused_warm, _ = cache.should_reuse("pos", 2, 20, r0_ref)
+        self.assertFalse(reused_warm)
+        reused_last, _ = cache.should_reuse("pos", 19, 20, r0_ref)
+        self.assertFalse(reused_last)
+        reused_1, d1 = cache.should_reuse("pos", 6, 20, r0_ref * 1.02)
+        self.assertTrue(reused_1)
+        self.assertLess(d1, 0.03)
+        reused_2, _ = cache.should_reuse("pos", 7, 20, r0_ref * 1.02)
+        self.assertTrue(reused_2)
+        # 3rd consecutive skip blocked by max_skip=2!
+        reused_3, _ = cache.should_reuse("pos", 8, 20, r0_ref * 1.02)
+        self.assertFalse(reused_3)
+        # Large block-0 jump (> threshold) also forces full eval
+        cache.record_full("pos", 8, r0_ref, quad(8))
+        reused_jump, d_jump = cache.should_reuse("pos", 9, 20, r0_ref * 1.35)
+        self.assertFalse(reused_jump)
+        self.assertGreater(d_jump, 0.30)
+
+    def test_dmd8_bundle_loader_fp32_time_emb_lora_merge_and_dataspace_sampler(self):
+        import copy
+        import tempfile
+        from pathlib import Path
+        from safetensors.torch import save_file
+        from seft_comb.batched_render import (
+            compute_timestep_modulation,
+            dit_velocity_batch,
+            load_and_apply_dmd_bundle,
+            sample_batch,
+        )
+
+        torch.manual_seed(888)
+        mini = _MiniMOSSDiT(dim=32, ffn_dim=64, heads=4, layers=2, text_dim=32, freq_dim=16, latent_c=8).eval()
+        mini_ref = copy.deepcopy(mini).eval()
+
+        with tempfile.TemporaryDirectory() as td:
+            dmd_dir = Path(td)
+            # 1. FP32 time_embedding.safetensors (with diffusion_model. prefix)
+            w0 = torch.randn(32, 16) * 0.1
+            b0 = torch.randn(32) * 0.1
+            w2 = torch.randn(32, 32) * 0.1
+            b2 = torch.randn(32) * 0.1
+            mod_b = torch.randn(6 * 32) * 0.1
+            head_b = torch.randn(2 * 32) * 0.1
+            save_file(
+                {
+                    "diffusion_model.time_embedding.0.weight": w0,
+                    "diffusion_model.time_embedding.0.bias": b0,
+                    "diffusion_model.time_embedding.2.weight": w2,
+                    "diffusion_model.time_embedding.2.bias": b2,
+                    "diffusion_model.shared_block_modulation.bias": mod_b,
+                    "diffusion_model.video_head_modulation.bias": head_b,
+                },
+                str(dmd_dir / "time_embedding.safetensors"),
+            )
+            # 2. lora.safetensors: fused qkv on layer 0 + Kohya underscore ffn_down on layer 1
+            qkv_down = torch.randn(4, 32) * 0.1
+            qkv_up = torch.randn(96, 4) * 0.1
+            down_a = torch.randn(4, 64) * 0.1
+            down_b = torch.randn(32, 4) * 0.1
+            save_file(
+                {
+                    "model.diffusion_model.layers.0.proj.qkv.lora_down.weight": qkv_down,
+                    "model.diffusion_model.layers.0.proj.qkv.lora_up.weight": qkv_up,
+                    "model.diffusion_model.layers.0.proj.qkv.alpha": torch.tensor(8.0),
+                    "lora_unet_layers_1_proj_ffn_down.lora_A.weight": down_a,
+                    "lora_unet_layers_1_proj_ffn_down.lora_B.weight": down_b,
+                    "lora_unet_layers_1_proj_ffn_down.alpha": torch.tensor(4.0),
+                },
+                str(dmd_dir / "lora.safetensors"),
+            )
+            # 3. dataspace.safetensors (Q [8, 8], 4 step codes)
+            q_mix = torch.randn(8, 8) * 0.2
+            step_codes = torch.tensor([1000.0, 750.0, 500.0, 250.0], dtype=torch.float32)
+            save_file({"latent_mix.Q": q_mix, "step_codes": step_codes}, str(dmd_dir / "dataspace.safetensors"))
+
+            bundle = load_and_apply_dmd_bundle(mini, str(dmd_dir), lora_strength=0.5)
+            self.assertEqual(bundle["lora_merge"]["merged_targets"], 4)  # q, k, v + ffn_down
+            self.assertEqual(bundle["lora_merge"]["unmatched_count"], 0)
+
+            # Verify exact merged weights: q/k/v delta = 0.5 * (8/4) * (qkv_up @ qkv_down) = 1.0 * (...)
+            delta_qkv = (qkv_up @ qkv_down) * (0.5 * 8.0 / 4.0)
+            self.assertLess(
+                float((mini.layers[0].proj["q"].weight - (mini_ref.layers[0].proj["q"].weight + delta_qkv[:32])).abs().max()),
+                1e-5,
+            )
+            self.assertLess(
+                float((mini.layers[0].proj["v"].weight - (mini_ref.layers[0].proj["v"].weight + delta_qkv[64:])).abs().max()),
+                1e-5,
+            )
+            delta_down = (down_b @ down_a) * (0.5 * 4.0 / 4.0)
+            self.assertLess(
+                float((mini.layers[1].proj["ffn_down"].weight - (mini_ref.layers[1].proj["ffn_down"].weight + delta_down)).abs().max()),
+                1e-5,
+            )
+
+            # Verify FP32 time_embedding matches manual formula
+            mod, head = compute_timestep_modulation(mini, 750.0, torch.device("cpu"), dmd_time_emb=bundle["time_embedding"])
+            half = 8
+            freq = 10000.0 ** (-torch.arange(half, dtype=torch.float64) / half)
+            phase = 750.0 * freq
+            emb = torch.cat((phase.cos(), phase.sin()), dim=-1).float().unsqueeze(0)
+            t_vec = F.linear(F.silu(F.linear(emb, w0, b0)), w2, b2)
+            exp_mod = F.linear(t_vec, mini.shared_block_modulation.weight.float(), mod_b).view(1, 6, 32)
+            self.assertLess(float((mod.float() - exp_mod).abs().max()), 1e-5)
+            self.assertEqual(tuple(head.shape), (1, 2, 32))
+
+            # Verify DataSpace sampler loop bit-exactness against explicit manual loop
+            pos = [torch.randn(5, 32), torch.randn(7, 32)]
+            neg = torch.randn(4, 32)
+            z = torch.randn(2, 8, 2, 2)
+            accel_out: dict = {}
+            out_batch = sample_batch(
+                mini,
+                None,
+                pos,
+                neg,
+                z,
+                {"steps": 4, "cfg": 1.0, "shift": 5.0},
+                dmd_bundle=bundle,
+                accel_out=accel_out,
+            )
+            self.assertEqual(accel_out["dit_calls"], 4)
+            self.assertEqual(accel_out["sampler"], "dataspace_dmd")
+            # Manual single-sample verification for item 0
+            rope0 = mini.rope(2, 2, 5, torch.device("cpu"))
+            x0 = torch.zeros_like(z[0:1])
+            for tc in step_codes.tolist():
+                m_i, h_i = compute_timestep_modulation(mini, tc, torch.device("cpu"), dmd_time_emb=bundle["time_embedding"])
+                x_in = z[0:1] + torch.einsum("oc,bchw->bohw", q_mix, x0)
+                v_i = dit_velocity_batch(mini, x_in, pos[0].unsqueeze(0), rope0, None, m_i, h_i)
+                x0 = z[0:1] - v_i
+            self.assertLess(float((out_batch[0:1] - x0).abs().max()), 1e-4)
+
+    def test_sample_batch_taylorseer_dynamic_cfg_and_cli_flags(self):
+        from seft_comb.batched_render import DEFAULT_SETTINGS, sample_batch
+        from seft_comb.colab_cli import _build_render_settings, build_parser
+
+        class _ToySched:
+            def __init__(self, shift=5.0):
+                self.timesteps = []
+
+            def set_timesteps(self, steps, device=None):
+                self.timesteps = torch.linspace(1000.0, 100.0, steps, device=device)
+
+            def step(self, v, t, x, return_dict=False):
+                return (x - 0.05 * v,)
+
+        torch.manual_seed(4242)
+        mini = _MiniMOSSDiT(dim=32, ffn_dim=64, heads=4, layers=3, text_dim=32, freq_dim=16, latent_c=8).eval()
+        pos = [torch.randn(5, 32), torch.randn(5, 32)]
+        neg = torch.randn(4, 32)
+        z = torch.randn(2, 8, 2, 2)
+
+        s_accel = {
+            **DEFAULT_SETTINGS,
+            "steps": 10,
+            "cfg": 3.0,
+            "skip_negative": [1],
+            "cfg_truncation": 0.70,
+            "cfg_dyn_thresh": 10.0,  # guaranteed dynamic trigger once step_frac >= 0.45
+            "cfg_dyn_min_frac": 0.45,
+            "step_cache": "taylorseer",
+            "step_cache_threshold": 0.99,  # guaranteed cache engagement after warmup
+            "taylor_order": 2,
+            "taylor_max_skip": 2,
+            "taylor_warmup": 3,
+        }
+        accel_out: dict = {}
+        out = sample_batch(mini, _ToySched, pos, neg, z, s_accel, accel_out=accel_out)
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertGreater(accel_out["cached_calls"], 0)
+        self.assertGreater(accel_out["cfg_truncated_steps"], 0)
+        self.assertGreater(accel_out["dyn_cfg_steps"], 0)
+
+        # CLI parser round-trip
+        parser = build_parser()
+        ns_dmd = parser.parse_args(["eval-arms", "--arms", "Qwen", "--dmd-repo", "base8"])
+        cfg_dmd = _build_render_settings(ns_dmd)
+        self.assertEqual(cfg_dmd["dmd_repo"], "base8")
+        self.assertEqual(cfg_dmd["steps"], 8)
+        self.assertEqual(cfg_dmd["cfg"], 1.0)
+        self.assertEqual(cfg_dmd["skip_negative"], [])
+
+        ns_sb = parser.parse_args(
+            [
+                "eval-arms",
+                "--arms",
+                "v65_2b_v6_interleaved_bidir4_canon",
+                "--quantize-arms",
+                "v65_2b_v6_interleaved_bidir4_canon",
+                "--quant-methods",
+                "hadamard_rtn",
+                "--mixed-precision",
+                "attn_bridge_int8",
+                "--quantize-only",
+                "--speed-bench",
+            ]
+        )
+        self.assertTrue(ns_sb.speed_bench)
+        self.assertTrue(ns_sb.quantize_only)
+
 
 if __name__ == "__main__":
     unittest.main()

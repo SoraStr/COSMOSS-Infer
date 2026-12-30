@@ -49,7 +49,9 @@ static_assert(kFusedBigCols == kQkvDim + kDim && kFusedBigCols >= kFfnDim && kFu
 
 std::int64_t big_cols(BlockPath path, std::int64_t hw, std::span<const std::int64_t> text_lengths,
                       const FusedRouteSnapshot& route) {
-  return path == BlockPath::kOpByOp ? kBigCols : fused_big_cols(hw, text_lengths, route);
+  // sm_7x runs unquantized blocks op by op even under kFusedGraphs (the fused bf16 CUTLASS GEMMs need sm_80+),
+  // so it always needs the full kBigCols buffer for up_gate / ffn.
+  return (path == BlockPath::kOpByOp || kernels::sm75::turing()) ? kBigCols : fused_big_cols(hw, text_lengths, route);
 }
 
 [[noreturn]] void fail(const std::string& msg) { throw std::invalid_argument("mi::moss_dit: " + msg); }
@@ -1233,7 +1235,9 @@ std::size_t MossDit::workspace_bytes(std::int64_t height, std::int64_t width, st
                                      std::int64_t ref_tokens) {
   const std::int64_t total = token_offsets(height, width, text_lengths).back(), hw = height * width;
   const FusedRouteSnapshot route =
-      path == BlockPath::kOpByOp ? FusedRouteSnapshot{} : (pinned != nullptr ? *pinned : fused_route_snapshot());
+      (path == BlockPath::kOpByOp || kernels::sm75::turing())
+          ? FusedRouteSnapshot{}
+          : (pinned != nullptr ? *pinned : fused_route_snapshot());
   StackPlan plan(nullptr);
   Activations(plan, total, total, static_cast<std::int64_t>(text_lengths.size()), true,
               config.quantized ? quant_big_cols(hw, text_lengths, config.bf16_up_gate, route, nvfp4_cols(config))
@@ -1253,7 +1257,9 @@ std::size_t MossDit::reference_cache_bytes(std::int64_t ref_tokens) {
 std::size_t MossDit::prefill_workspace_bytes(std::int64_t ref_tokens, BlockPath path, const ComputeConfig& config,
                                              const FusedRouteSnapshot* pinned) {
   const FusedRouteSnapshot route =
-      path == BlockPath::kOpByOp ? FusedRouteSnapshot{} : (pinned != nullptr ? *pinned : fused_route_snapshot());
+      (path == BlockPath::kOpByOp || kernels::sm75::turing())
+          ? FusedRouteSnapshot{}
+          : (pinned != nullptr ? *pinned : fused_route_snapshot());
   // One sequence of R tokens without text (prefill_references' allocations, in order).
   const std::int64_t none[] = {0};
   StackPlan plan(nullptr);
@@ -1431,9 +1437,9 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   // The LoRA sites active now (strengths may have changed since set_lora) decide the block path and the t buffers.
   if (lora_ != nullptr) refresh_config(config_.attention);
   // A request's pinned route (set_request_route) instead, so every step of the request matches the workspace it sized.
-  const FusedRouteSnapshot route = path_ == BlockPath::kOpByOp ? FusedRouteSnapshot{}
-                                   : request_route_              ? *request_route_
-                                                                 : fused_route_snapshot();
+  const FusedRouteSnapshot route = (path_ == BlockPath::kOpByOp || kernels::sm75::turing())
+                                       ? FusedRouteSnapshot{}
+                                       : request_route_ ? *request_route_ : fused_route_snapshot();
   const bool quantized = config_.quantized;
   if (linear_input_hook_ && (quantized || path_ != BlockPath::kOpByOp)) {
     throw std::logic_error("moss_dit: a linear-input hook needs the bf16 op-by-op block path");
@@ -1573,7 +1579,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
     for (const Run& run : runs) {
       if (quantized) {
         run_block_quant(b, qa, run, qkv_gemm, route, config_.attention, s, bi);
-      } else if (path_ == BlockPath::kOpByOp) {
+      } else if (path_ == BlockPath::kOpByOp || kernels::sm75::turing()) {
         run_block(bi, b, a, run, s);
       } else {
         run_block_fused(b, fused, run, qkv_gemm, route, s);
@@ -1689,9 +1695,9 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
 
   // forward()'s setup for one sequence of `total` tokens without text (prefill_workspace_bytes' allocations).
   if (lora_ != nullptr) refresh_config(config_.attention);
-  const FusedRouteSnapshot route = path_ == BlockPath::kOpByOp ? FusedRouteSnapshot{}
-                                   : request_route_              ? *request_route_
-                                                                 : fused_route_snapshot();
+  const FusedRouteSnapshot route = (path_ == BlockPath::kOpByOp || kernels::sm75::turing())
+                                       ? FusedRouteSnapshot{}
+                                       : request_route_ ? *request_route_ : fused_route_snapshot();
   const bool quantized = config_.quantized;
   const std::int64_t none[] = {0};
   runtime::StackScope scope(arena_);
@@ -1756,7 +1762,7 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
     tap.tap_only = bi == kLayers - 1;  // the last block's keys and values are all the cache needs of it
     if (quantized) {
       run_block_quant(b, qa, tap, qkv_gemm, route, config_.attention, stream, bi);
-    } else if (path_ == BlockPath::kOpByOp) {
+    } else if (path_ == BlockPath::kOpByOp || kernels::sm75::turing()) {
       run_block(bi, b, a, tap, stream);
     } else {
       run_block_fused(b, fused, tap, qkv_gemm, route, stream);

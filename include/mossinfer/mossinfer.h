@@ -495,6 +495,9 @@ typedef enum mi_step_cache {
   /* First-Block Cache: while the output of DiT block 0 changed by less than step_cache_threshold (relative L1) since
    * the last call that ran every block, the other blocks are skipped and their residual from that call is reused. */
   MI_STEP_CACHE_FBCACHE = 1,
+  /* TaylorSeer: 2nd-order Newton divided-difference extrapolation of the blocks 1..41 residual over the last 3 full
+   * calls, gated by block 0's relative L1 change (and capped at 3 consecutive extrapolated calls). */
+  MI_STEP_CACHE_TAYLORSEER = 2,
   MI_STEP_CACHE_MAX_ENUM = 0x7fffffff
 } mi_step_cache;
 

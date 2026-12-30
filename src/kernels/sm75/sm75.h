@@ -62,13 +62,15 @@ void convert_gemm_out_f32(void* out, bool out_f32, const float* acc, const float
                           std::int64_t rows, std::int64_t cols, std::int64_t out_stride, std::int64_t acc_stride,
                           cudaStream_t stream);
 
-// VAE fp32 fallbacks (the reference decoder's kernels need TF32 tensor cores and cp.async).
-// conv2d: y = conv(x) + bias + optional residual, x/y NHWC fp32 [N,H,W,C], w KRSC fp32 [K,R,R,C], stride 1, pad R/2,
-// R in {1,3}. No workspace.
+// VAE convolutions on sm_75: fp16 Tensor Core implicit-GEMM (m16n8k8 -> fp32 accumulate -> fp32 out, zero workspace,
+// vae_conv2d_fp16_sm75.cu) for all heavy layers (C % 8 == 0, K >= 32; disable with MOSSINFER_SM75_VAE_FP32=1), with
+// fp32 SIMT fallbacks (vae_sm75.cu) for narrow layers like conv_out K = 3 and for sm_70 Volta.
+bool vae_use_fp16tc(const Tensor& x, const Tensor& w);
+void vae_conv2d_fp16tc(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor* residual, const Tensor& y,
+                       cudaStream_t stream);
+void vae_conv2d_down_fp16tc(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor& y, cudaStream_t stream);
 void vae_conv2d(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor* residual, const Tensor& y,
                 cudaStream_t stream);
-// Mid-block attention: o = softmax(q k^T * scale) v, fp32, one head, [B, L, D] with D a multiple of 32 and any row
-// stride (>= D) for q/k/v; o is contiguous.
 // Stride-2 3x3 downsample conv (VAE encoder's Downsample2D): y [N,P,Q,K] = bias + conv(x, w) over the window at
 // (2i, 2j), x zero outside [0,H) x [0,W); R must be 3.
 void vae_conv2d_down(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor& y, cudaStream_t stream);

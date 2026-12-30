@@ -35,6 +35,14 @@ MOSS_REPO = "OpenMOSS-Team/MOSS-Image-Base"
 MOSS_REVISION = "85975793d8b3d432f1b6e27f352abaa4c2a4c0d3"
 PIPELINE_SHA256 = "1dac1aca9feb1bfdfc727a401e4b67d61a505d3190706d1b7d2d784f88678b31"
 
+DEFAULT_DMD_REPO = "lodestones/MOSS-Image-Base-8-steps-dmd"
+DMD_REPO_ALIASES: dict[str, str] = {
+    "base8": "lodestones/MOSS-Image-Base-8-steps-dmd",
+    "base-8": "lodestones/MOSS-Image-Base-8-steps-dmd",
+    "sft8": "lodestones/MOSS-Image-SFT-8-steps-dmd",
+    "sft-8": "lodestones/MOSS-Image-SFT-8-steps-dmd",
+}
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "width": 512,
     "height": 512,
@@ -43,6 +51,18 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "shift": 5.0,
     "skip_negative": [22],
     "noise": "torch-cpu-fp32",
+    # Zero-training acceleration defaults (off -> bit-identical to stock 20-step baseline)
+    "cfg_truncation": 1.0,
+    "cfg_dyn_thresh": 0.0,
+    "cfg_dyn_min_frac": 0.45,
+    "step_cache": "off",  # "off" | "fbcache" | "taylorseer"
+    "step_cache_threshold": 0.0,  # 0 -> auto (0.025 fbcache, 0.045 taylorseer)
+    "taylor_order": 2,
+    "taylor_max_skip": 3,
+    "taylor_warmup": 3,
+    # 8-step DataSpace DMD bundle (empty -> disabled)
+    "dmd_repo": "",
+    "dmd_lora_strength": 1.0,
 }
 
 
@@ -209,13 +229,41 @@ def build_batched_rope(
     return rope_batch, mask[:, None, None, :]
 
 
-def compute_timestep_modulation(dit, timestep: torch.Tensor | float, device: torch.device):
-    """Exact timestep sinusoid + shared AdaLN modulation matching MOSSImageTransformer.forward."""
+def compute_timestep_modulation(
+    dit,
+    timestep: torch.Tensor | float,
+    device: torch.device,
+    *,
+    dmd_time_emb: dict[str, torch.Tensor] | None = None,
+):
+    """Exact timestep sinusoid + shared AdaLN modulation matching MOSSImageTransformer.forward.
+
+    When `dmd_time_emb` is supplied (from a lodestones 8-step DMD `time_embedding.safetensors`),
+    computes the replacement step embedder and modulation biases strictly in FP32 and rounds once
+    to BF16 at the end (exact bit-faithful mirror of `moss_dit::TimeEmbeddingFp32`).
+    """
     t_val = torch.as_tensor(timestep, device=device, dtype=torch.float32).reshape(1)
     half = dit.config.freq_dim // 2
     freq = 10000.0 ** (-torch.arange(half, device=device, dtype=torch.float64) / half)
     phase = t_val.double()[:, None] * freq
     emb = torch.cat((phase.cos(), phase.sin()), dim=-1).float()
+
+    if dmd_time_emb is not None:
+        h = F.silu(F.linear(emb, dmd_time_emb["w0"], dmd_time_emb["b0"]))
+        t_emb = F.linear(h, dmd_time_emb["w2"], dmd_time_emb["b2"])
+        w_mod = dit.shared_block_modulation.weight.float()
+        b_mod = dmd_time_emb.get("mod_bias")
+        if b_mod is None and dit.shared_block_modulation.bias is not None:
+            b_mod = dit.shared_block_modulation.bias.float()
+        w_head = dit.video_head_modulation.weight.float()
+        b_head = dmd_time_emb.get("head_bias")
+        if b_head is None and dit.video_head_modulation.bias is not None:
+            b_head = dit.video_head_modulation.bias.float()
+        out_dtype = dit.shared_block_modulation.weight.dtype
+        mod = F.linear(t_emb, w_mod, b_mod).view(1, 6, -1).to(out_dtype)
+        head = F.linear(t_emb, w_head, b_head).view(1, 2, -1).to(out_dtype)
+        return mod, head
+
     t_emb = dit.time_embedding(emb.to(dit.time_embedding[0].weight.dtype)).float()
     mod = dit.shared_block_modulation(
         t_emb.to(dit.shared_block_modulation.weight.dtype)
@@ -224,6 +272,387 @@ def compute_timestep_modulation(dit, timestep: torch.Tensor | float, device: tor
         t_emb.to(dit.video_head_modulation.weight.dtype)
     ).view(1, 2, -1)
     return mod, head
+
+
+# ---------------------------------------------------------------------------
+# 8-Step DataSpace DMD Bundle Loader (lodestones/MOSS-Image-{Base,SFT}-8-steps-dmd)
+# ---------------------------------------------------------------------------
+
+_DMD_DOT_PREFIXES = (
+    "model.diffusion_model.",
+    "diffusion_model.",
+    "base_model.model.",
+    "transformer.",
+)
+_DMD_LORA_SUFFIXES = (
+    (".lora_down.weight", "down"),
+    (".lora_up.weight", "up"),
+    (".lora_A.weight", "down"),
+    (".lora_B.weight", "up"),
+    (".lora_A", "down"),
+    (".lora_B", "up"),
+    (".lora.down.weight", "down"),
+    (".lora.up.weight", "up"),
+    (".lora_linear_layer.down.weight", "down"),
+    (".lora_linear_layer.up.weight", "up"),
+    (".alpha", "alpha"),
+    (".diff", "diff"),
+    (".diff_b", "diff_b"),
+)
+
+
+def resolve_dmd_bundle_dir(dmd_spec: str) -> Path:
+    """Resolve a local directory, alias (`base8`/`sft8`), or HuggingFace repo ID for 8-step DMD."""
+    spec = DMD_REPO_ALIASES.get(dmd_spec.strip().lower(), dmd_spec.strip())
+    p = Path(spec)
+    if p.is_dir():
+        return p
+    from huggingface_hub import snapshot_download
+
+    root = snapshot_download(
+        spec,
+        allow_patterns=[
+            "time_embedding.safetensors",
+            "lora.safetensors",
+            "dataspace.safetensors",
+        ],
+    )
+    return Path(root)
+
+
+def load_dmd_dataspace(path: Path) -> dict[str, Any]:
+    """Read `latent_mix.Q` [C, C] FP32 and `step_codes` [N] FP32 from `dataspace.safetensors`."""
+    from safetensors.torch import load_file
+
+    sd = load_file(str(path), device="cpu")
+    if "latent_mix.Q" not in sd or "step_codes" not in sd:
+        raise ValueError(f"{path}: expected tensors 'latent_mix.Q' and 'step_codes', got {sorted(sd)}")
+    q = sd["latent_mix.Q"].float().contiguous()
+    if q.ndim != 2 or q.shape[0] != q.shape[1] or not torch.isfinite(q).all():
+        raise ValueError(f"{path}: latent_mix.Q must be finite square [C, C], got {tuple(q.shape)}")
+    codes = sd["step_codes"].float().reshape(-1).contiguous()
+    if codes.numel() < 1 or not torch.isfinite(codes).all():
+        raise ValueError(f"{path}: step_codes must be finite non-empty 1D tensor")
+    return {"Q": q, "step_codes": [float(v) for v in codes.tolist()]}
+
+
+def load_dmd_time_embedding(path: Path, device: str | torch.device = "cuda") -> dict[str, torch.Tensor]:
+    """Read FP32 replacement step-embedder and modulation biases from `time_embedding.safetensors`."""
+    from safetensors.torch import load_file
+
+    sd = load_file(str(path), device="cpu")
+    key_map = {
+        "time_embedding.0.weight": "w0",
+        "time_embedding.0.bias": "b0",
+        "time_embedding.2.weight": "w2",
+        "time_embedding.2.bias": "b2",
+        "shared_block_modulation.bias": "mod_bias",
+        "video_head_modulation.bias": "head_bias",
+    }
+    out: dict[str, torch.Tensor] = {}
+    for raw_k, tensor in sd.items():
+        k = raw_k
+        for pref in ("model.diffusion_model.", "diffusion_model."):
+            if k.startswith(pref):
+                k = k[len(pref) :]
+                break
+        if k not in key_map:
+            raise ValueError(f"{path}: unexpected tensor '{raw_k}' in time_embedding.safetensors")
+        t_f32 = tensor.float().contiguous()
+        if not torch.isfinite(t_f32).all():
+            raise ValueError(f"{path}: non-finite values in '{raw_k}'")
+        out[key_map[k]] = t_f32.to(device)
+    for req in ("w0", "b0", "w2", "b2"):
+        if req not in out:
+            raise ValueError(f"{path}: missing required time-embedding tensor for '{req}'")
+    return out
+
+
+def _resolve_dit_linear(dit, module_name: str) -> list[tuple[torch.nn.Module, int, int]]:
+    """Map canonical MOSS DiT module path (including fused `layers.i.proj.qkv`) to `(linear, r0, r1)`."""
+    parts = module_name.split(".")
+    if len(parts) == 4 and parts[0] == "layers" and parts[2] == "proj" and parts[3] == "qkv":
+        blk = getattr(dit.layers[int(parts[1])], "_orig_mod", dit.layers[int(parts[1])])
+        d = blk.proj["q"].weight.shape[0]
+        return [
+            (blk.proj["q"], 0, d),
+            (blk.proj["k"], d, 2 * d),
+            (blk.proj["v"], 2 * d, 3 * d),
+        ]
+    cur: Any = dit
+    for part in parts:
+        cur = getattr(cur, "_orig_mod", cur)
+        if isinstance(cur, torch.nn.ModuleDict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, (torch.nn.ModuleList, list, tuple)) and part.isdigit():
+            cur = cur[int(part)]
+        elif hasattr(cur, part):
+            cur = getattr(cur, part)
+        else:
+            return []
+    cur = getattr(cur, "_orig_mod", cur)
+    if hasattr(cur, "weight") and isinstance(cur.weight, torch.Tensor):
+        return [(cur, 0, int(cur.weight.shape[0]))]
+    return []
+
+
+def _normalize_dmd_lora_module(raw: str, underscore_map: dict[str, str]) -> str:
+    for pref in ("lora_unet_", "lora_transformer_", "lycoris_"):
+        if raw.startswith(pref):
+            return underscore_map.get(raw[len(pref) :], "")
+    for pref in _DMD_DOT_PREFIXES:
+        if raw.startswith(pref):
+            return raw[len(pref) :]
+    return raw
+
+
+@torch.no_grad()
+def merge_dmd_lora_into_dit(
+    dit,
+    lora_path: Path,
+    *,
+    strength: float = 1.0,
+) -> dict[str, Any]:
+    """Merge a MOSS DiT LoRA safetensors file (e.g. 8-step DMD `lora.safetensors`) in FP32."""
+    from safetensors.torch import load_file
+
+    sd = load_file(str(lora_path), device="cpu")
+    # Build underscore lookup for Kohya-style keys (strip any torch.compile `_orig_mod.` prefix)
+    underscore_map: dict[str, str] = {}
+    for name, mod in dit.named_modules():
+        clean_name = name.replace("._orig_mod.", ".")
+        if hasattr(mod, "weight") and isinstance(mod.weight, torch.Tensor):
+            underscore_map[clean_name.replace(".", "_")] = clean_name
+    for i in range(len(dit.layers)):
+        qkv_name = f"layers.{i}.proj.qkv"
+        underscore_map[qkv_name.replace(".", "_")] = qkv_name
+
+    grouped: dict[str, dict[str, torch.Tensor]] = {}
+    unmatched: list[str] = []
+    for k, v in sd.items():
+        matched_suf = None
+        matched_part = ""
+        for suf, part in _DMD_LORA_SUFFIXES:
+            if k.endswith(suf) and (matched_suf is None or len(suf) > len(matched_suf)):
+                matched_suf = suf
+                matched_part = part
+        if matched_suf is None:
+            unmatched.append(k)
+            continue
+        raw_mod = k[: -len(matched_suf)]
+        mod_name = _normalize_dmd_lora_module(raw_mod, underscore_map)
+        if not mod_name or not _resolve_dit_linear(dit, mod_name):
+            unmatched.append(k)
+            continue
+        grouped.setdefault(mod_name, {})[matched_part] = v
+
+    merged_targets = 0
+    for mod_name, parts in grouped.items():
+        targets = _resolve_dit_linear(dit, mod_name)
+        if not targets:
+            continue
+        device = targets[0][0].weight.device
+        delta_w: torch.Tensor | None = None
+        delta_b: torch.Tensor | None = None
+        if "up" in parts and "down" in parts:
+            up = parts["up"].to(device=device, dtype=torch.float32)
+            down = parts["down"].to(device=device, dtype=torch.float32)
+            rank = int(down.shape[0])
+            alpha = float(parts["alpha"].float().item()) if "alpha" in parts else float(rank)
+            scale = float(strength) * (alpha / max(rank, 1))
+            delta_w = (up @ down) * scale
+        elif "diff" in parts:
+            delta_w = parts["diff"].to(device=device, dtype=torch.float32) * float(strength)
+        if "diff_b" in parts:
+            delta_b = parts["diff_b"].to(device=device, dtype=torch.float32) * float(strength)
+        for lin, r0, r1 in targets:
+            if delta_w is not None:
+                dw = delta_w[r0:r1]
+                if tuple(dw.shape) != tuple(lin.weight.shape):
+                    raise ValueError(
+                        f"{lora_path}: shape mismatch for {mod_name}: delta {tuple(dw.shape)} != {tuple(lin.weight.shape)}"
+                    )
+                lin.weight.data.copy_((lin.weight.data.float() + dw).to(lin.weight.dtype))
+            if delta_b is not None and getattr(lin, "bias", None) is not None:
+                db = delta_b[r0:r1]
+                lin.bias.data.copy_((lin.bias.data.float() + db).to(lin.bias.dtype))
+            merged_targets += 1
+
+    if merged_targets == 0:
+        raise RuntimeError(f"{lora_path}: matched 0 DiT modules (unmatched sample: {unmatched[:6]})")
+    return {
+        "lora_path": str(lora_path),
+        "merged_modules": len(grouped),
+        "merged_targets": merged_targets,
+        "unmatched_count": len(unmatched),
+    }
+
+
+def load_and_apply_dmd_bundle(
+    dit,
+    dmd_spec: str,
+    *,
+    lora_strength: float = 1.0,
+) -> dict[str, Any]:
+    """Load an 8-step DMD bundle (`time_embedding`, `lora`, `dataspace`) and patch `dit` in-place."""
+    bundle_dir = resolve_dmd_bundle_dir(dmd_spec)
+    device = dit.video_embedder.weight.device
+    out: dict[str, Any] = {"bundle_dir": str(bundle_dir), "dmd_spec": dmd_spec}
+    te_path = bundle_dir / "time_embedding.safetensors"
+    lora_path = bundle_dir / "lora.safetensors"
+    ds_path = bundle_dir / "dataspace.safetensors"
+    if not (te_path.is_file() or lora_path.is_file() or ds_path.is_file()):
+        raise FileNotFoundError(
+            f"DMD bundle at {bundle_dir} contains none of time_embedding.safetensors / lora.safetensors / dataspace.safetensors"
+        )
+    if te_path.is_file():
+        out["time_embedding"] = load_dmd_time_embedding(te_path, device=device)
+    if lora_path.is_file():
+        out["lora_merge"] = merge_dmd_lora_into_dit(dit, lora_path, strength=lora_strength)
+    if ds_path.is_file():
+        out["dataspace"] = load_dmd_dataspace(ds_path)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Zero-Training DiT Step Cache: FBCache (0th-order) + TaylorSeer (2nd-order)
+# ---------------------------------------------------------------------------
+
+
+class BatchedStepCache:
+    """Zero-training step-level DiT accelerator operating on blocks 1..41 video residual `R(k)`.
+
+    Supports two modes:
+      - `"fbcache"`: 0th-order reuse `R_pred(k) = R(k_0)` when block-0 relative L1 change < threshold.
+      - `"taylorseer"`: 2nd-order Newton divided-difference extrapolation over the last 3 full
+        evaluations `(k_0, R_0), (k_{-1}, R_{-1}), (k_{-2}, R_{-2})`, supporting arbitrary
+        non-uniform adaptive refresh intervals:
+            D1 = (R_0 - R_{-1}) / (k_0 - k_{-1})
+            D2 = (D1 - D1_prev) / (k_0 - k_{-2})
+            R_pred(k) = R_0 + (k - k_0) * D1 + (k - k_0) * (k - k_{-1}) * D2
+        Gated by block-0 relative L1 change + warmup + final-step + `max_skip` safety cap so
+        higher-order curvature never overshoots.
+    """
+
+    def __init__(
+        self,
+        mode: str = "off",
+        *,
+        threshold: float = 0.0,
+        order: int = 2,
+        max_skip: int = 3,
+        warmup: int = 3,
+    ) -> None:
+        if mode not in ("off", "fbcache", "taylorseer"):
+            raise ValueError(f"Unknown step_cache mode '{mode}' (expected off, fbcache, or taylorseer)")
+        self.mode = mode
+        if threshold <= 0.0:
+            self.threshold = 0.045 if mode == "taylorseer" else 0.025
+        else:
+            self.threshold = float(threshold)
+        self.order = max(1, min(int(order), 2))
+        self.max_skip = max(1, int(max_skip))
+        self.warmup = max(1, int(warmup))
+        self._branches: dict[str, dict[str, Any]] = {}
+        self.calls = 0
+        self.reused = 0
+        self.diffs: list[float] = []
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode != "off"
+
+    def _state(self, branch: str) -> dict[str, Any]:
+        return self._branches.setdefault(
+            branch,
+            {
+                "r0_prev": None,
+                "knots": [],  # list of (step_idx: int, R_bf16: Tensor [B, HW, D]) up to 3 most recent
+                "consec_skips": 0,
+            },
+        )
+
+    def should_reuse(
+        self,
+        branch: str,
+        step_idx: int,
+        total_steps: int,
+        r0: torch.Tensor,
+    ) -> tuple[bool, float]:
+        """Decide after Block 0 whether blocks 1..41 can be skipped via cache/TaylorSeer."""
+        self.calls += 1
+        st = self._state(branch)
+        if not self.enabled:
+            return False, float("nan")
+        r0_prev = st["r0_prev"]
+        if r0_prev is None or r0_prev.shape != r0.shape:
+            self.diffs.append(float("nan"))
+            return False, float("nan")
+
+        # Exact relative L1 on block-0 video residual (matches mossimage.cpp FirstBlockCache)
+        den = r0_prev.float().abs().sum().item()
+        diff = float((r0.float() - r0_prev.float()).abs().sum().item() / den) if den > 0.0 else float("inf")
+        self.diffs.append(diff)
+
+        min_knots = 2 if (self.mode == "taylorseer" and self.order >= 1) else 1
+        can_skip = (
+            step_idx >= self.warmup
+            and step_idx < total_steps - 1
+            and len(st["knots"]) >= min_knots
+            and st["consec_skips"] < self.max_skip
+            and diff < self.threshold
+        )
+        if can_skip:
+            self.reused += 1
+            st["consec_skips"] += 1
+            return True, diff
+        return False, diff
+
+    def predict_residual(self, branch: str, step_idx: int, out_dtype: torch.dtype) -> torch.Tensor:
+        """Return predicted blocks 1..41 video residual `R_pred(step_idx)` in `out_dtype`."""
+        knots = self._state(branch)["knots"]
+        k0, r0 = knots[-1]
+        if self.mode == "fbcache" or len(knots) == 1:
+            return r0.to(out_dtype)
+
+        r0_f = r0.float()
+        k1, r1 = knots[-2]
+        dt0 = float(step_idx - k0)
+        h1 = float(k0 - k1)
+        d1 = (r0_f - r1.float()) / h1
+        if self.order >= 2 and len(knots) >= 3:
+            k2, r2 = knots[-3]
+            h2 = float(k1 - k2)
+            d1_prev = (r1.float() - r2.float()) / h2
+            d2 = (d1 - d1_prev) / float(k0 - k2)
+            dt1 = float(step_idx - k1)
+            pred = r0_f + dt0 * d1 + (dt0 * dt1) * d2
+        else:
+            pred = r0_f + dt0 * d1
+        return pred.to(out_dtype)
+
+    def record_full(self, branch: str, step_idx: int, r0: torch.Tensor, rest: torch.Tensor) -> None:
+        st = self._state(branch)
+        st["r0_prev"] = r0.detach().clone()
+        st["consec_skips"] = 0
+        knots = st["knots"]
+        knots.append((int(step_idx), rest.detach().clone()))
+        if len(knots) > 3:
+            del knots[0]
+
+    def summary(self) -> dict[str, Any]:
+        finite = [d for d in self.diffs if math.isfinite(d)]
+        return {
+            "mode": self.mode,
+            "threshold": self.threshold if self.enabled else 0.0,
+            "order": self.order if self.mode == "taylorseer" else 0,
+            "max_skip": self.max_skip if self.enabled else 0,
+            "warmup": self.warmup if self.enabled else 0,
+            "dit_calls": self.calls,
+            "cached_calls": self.reused,
+            "reuse_rate": round(self.reused / max(self.calls, 1), 4),
+            "median_diff": round(float(sorted(finite)[len(finite) // 2]), 5) if finite else None,
+        }
 
 
 def _masked_block_forward(
@@ -283,9 +712,14 @@ def _dit_velocity_impl(
     skip_layers: frozenset[int] = frozenset(),
     *,
     checkpoint_layers: bool = False,
+    step_cache: BatchedStepCache | None = None,
+    cache_branch: str = "pos",
+    step_idx: int = 0,
+    total_steps: int = 20,
 ) -> torch.Tensor:
-    """Shared exact DiT velocity forward supporting both inference (`no_grad`) and
-    gradient-checkpointed Frozen-DiT velocity distillation backprop into `refined_texts`.
+    """Shared exact DiT velocity forward supporting inference (`no_grad`), optional
+    zero-training `BatchedStepCache` (FBCache / TaylorSeer 2nd-order residual extrapolation),
+    and gradient-checkpointed Frozen-DiT velocity distillation backprop into `refined_texts`.
     """
     batch, _, height, width = latents.shape
     hw = height * width
@@ -296,26 +730,55 @@ def _dit_velocity_impl(
 
     mod_b = mod.expand(batch, -1, -1)
     head_b = head.expand(batch, -1, -1)
-    for idx, layer in enumerate(dit.layers):
-        if idx in skip_layers:
-            continue
-        if checkpoint_layers and torch.is_grad_enabled() and x.requires_grad:
-            x = torch.utils.checkpoint.checkpoint(
-                _masked_block_forward,
-                layer,
-                x,
-                rope,
-                mod_b,
-                sdpa_mask,
-                use_reentrant=False,
-            )
-        else:
-            x = _masked_block_forward(layer, x, rope, mod_b, sdpa_mask)
 
-    x = dit.final_norm_video(x[:, :hw].to(dit.final_norm_video.weight.dtype))
-    x = x * (1.0 + head_b[:, 1, None]) + head_b[:, 0, None]
-    x = dit.final_linear_video(x.to(dit.final_linear_video.weight.dtype))
-    return x.transpose(1, 2).reshape(batch, -1, height, width).float()
+    use_cache = (
+        step_cache is not None
+        and step_cache.enabled
+        and not checkpoint_layers
+        and not torch.is_grad_enabled()
+        and len(dit.layers) >= 2
+        and (0 not in skip_layers)
+    )
+    if use_cache:
+        assert step_cache is not None
+        x0_vid = x[:, :hw].clone()
+        x = _masked_block_forward(dit.layers[0], x, rope, mod_b, sdpa_mask)
+        x1_vid = x[:, :hw]
+        r0 = x1_vid - x0_vid
+        reused, _ = step_cache.should_reuse(cache_branch, step_idx, total_steps, r0)
+        if reused:
+            pred_rest = step_cache.predict_residual(cache_branch, step_idx, x1_vid.dtype)
+            vid_out = x1_vid + pred_rest
+        else:
+            x1_snap = x1_vid.clone()
+            for idx in range(1, len(dit.layers)):
+                if idx in skip_layers:
+                    continue
+                x = _masked_block_forward(dit.layers[idx], x, rope, mod_b, sdpa_mask)
+            vid_out = x[:, :hw]
+            step_cache.record_full(cache_branch, step_idx, r0, vid_out - x1_snap)
+    else:
+        for idx, layer in enumerate(dit.layers):
+            if idx in skip_layers:
+                continue
+            if checkpoint_layers and torch.is_grad_enabled() and x.requires_grad:
+                x = torch.utils.checkpoint.checkpoint(
+                    _masked_block_forward,
+                    layer,
+                    x,
+                    rope,
+                    mod_b,
+                    sdpa_mask,
+                    use_reentrant=False,
+                )
+            else:
+                x = _masked_block_forward(layer, x, rope, mod_b, sdpa_mask)
+        vid_out = x[:, :hw]
+
+    x_out = dit.final_norm_video(vid_out.to(dit.final_norm_video.weight.dtype))
+    x_out = x_out * (1.0 + head_b[:, 1, None]) + head_b[:, 0, None]
+    x_out = dit.final_linear_video(x_out.to(dit.final_linear_video.weight.dtype))
+    return x_out.transpose(1, 2).reshape(batch, -1, height, width).float()
 
 
 @torch.no_grad()
@@ -328,6 +791,11 @@ def dit_velocity_batch(
     mod: torch.Tensor,
     head: torch.Tensor,
     skip_layers: frozenset[int] = frozenset(),
+    *,
+    step_cache: BatchedStepCache | None = None,
+    cache_branch: str = "pos",
+    step_idx: int = 0,
+    total_steps: int = 20,
 ) -> torch.Tensor:
     """One batched velocity prediction on pre-refined text states. Returns FP32 [B, C, H, W]."""
     return _dit_velocity_impl(
@@ -340,6 +808,10 @@ def dit_velocity_batch(
         head,
         skip_layers=skip_layers,
         checkpoint_layers=False,
+        step_cache=step_cache,
+        cache_branch=cache_branch,
+        step_idx=step_idx,
+        total_steps=total_steps,
     )
 
 
@@ -383,14 +855,20 @@ def sample_batch(
     refined_neg: torch.Tensor,
     noise_batch: torch.Tensor,
     settings: dict[str, Any] = DEFAULT_SETTINGS,
+    *,
+    dmd_bundle: dict[str, Any] | None = None,
+    accel_out: dict[str, Any] | None = None,
 ) -> torch.Tensor:
-    """Run full Euler CFG sampling for a batch of B images simultaneously.
+    """Run full batched MOSS-Image sampling (stock Euler CFG, TaylorSeer + Dynamic CFG, or 8-step DMD).
 
     Args:
       refined_pos_list: list of B items, each either `[S_i, 3072]` (static) or
         `(z_high[S_i, 3072], z_low[S_i, 3072])` (v7 timestep-aware dual-phase conditioning!).
       refined_neg: single [S_neg, 3072] tensor (pre-refined empty negative prompt).
       noise_batch: FP32 tensor [B, 128, H, W] on CPU or GPU.
+      dmd_bundle: optional dict returned by `load_and_apply_dmd_bundle(...)` containing
+        `dataspace` (`Q`, `step_codes`) and `time_embedding` (FP32 replacement weights).
+      accel_out: optional dict updated in-place with per-batch acceleration counters.
     Returns:
       FP32 final latents [B, 128, H, W] on CPU.
     """
@@ -419,32 +897,138 @@ def sample_batch(
                 pos_pad_low[i, : item.shape[0]] = item.to(device=device, dtype=v_dtype)
     pos_rope, pos_mask = build_batched_rope(dit, h, w, lengths, device, v_dtype)
 
+    dmd_time_emb = dmd_bundle.get("time_embedding") if dmd_bundle else None
+    dmd_ds = dmd_bundle.get("dataspace") if dmd_bundle else None
+
+    # ---- Path A: 8-Step DataSpace DMD Sampler (CFG = 1, bit-faithful to mossimage.cpp kDataSpace) ----
+    if dmd_ds is not None:
+        step_codes: list[float] = dmd_ds["step_codes"]
+        n_steps = int(settings.get("steps") or len(step_codes))
+        if n_steps > len(step_codes):
+            n_steps = len(step_codes)
+        q_mat = dmd_ds["Q"].to(device=device, dtype=torch.float32)
+        z = noise_batch.to(device=device, dtype=torch.float32).clone()
+        x0 = torch.zeros_like(z)
+        for step_idx in range(n_steps):
+            t_code = float(step_codes[step_idx])
+            mod, head = compute_timestep_modulation(dit, t_code, device, dmd_time_emb=dmd_time_emb)
+            if pos_pad_low is not None:
+                alpha = 1.0 / (1.0 + math.exp(-(t_code - 500.0) / 80.0))
+                pos_cur = (alpha * pos_pad.float() + (1.0 - alpha) * pos_pad_low.float()).to(v_dtype)
+            else:
+                pos_cur = pos_pad
+            # Exact dataspace_mix: x_in[b, o, h, w] = z[b, o, h, w] + sum_c Q[o, c] * x0[b, c, h, w]
+            x_in = z + torch.einsum("oc,bchw->bohw", q_mat, x0)
+            v_pos = dit_velocity_batch(dit, x_in, pos_cur, pos_rope, pos_mask, mod, head)
+            x0 = z - v_pos
+        if not torch.isfinite(x0).all():
+            raise RuntimeError("Non-finite latents produced during DataSpace DMD sampling")
+        if accel_out is not None:
+            accel_out["dit_calls"] = accel_out.get("dit_calls", 0) + n_steps
+            accel_out["sampler"] = "dataspace_dmd"
+            accel_out["steps"] = n_steps
+        return x0.float().cpu().contiguous()
+
+    # ---- Path B: Standard Flow-Matching Euler CFG + Optional TaylorSeer & Dynamic CFG Truncation ----
     neg_s = refined_neg.shape[0]
     neg_pad = refined_neg.to(device=device, dtype=v_dtype).unsqueeze(0).expand(b, -1, -1)
     neg_rope, _ = build_batched_rope(dit, h, w, [neg_s] * b, device, v_dtype)
 
+    n_steps = int(settings["steps"])
     sched = scheduler_cls(shift=settings["shift"])
-    sched.set_timesteps(settings["steps"], device=device)
+    sched.set_timesteps(n_steps, device=device)
     skip_neg = frozenset(settings.get("skip_negative", (22,)))
     cfg = float(settings["cfg"])
+    do_cfg = abs(cfg - 1.0) > 1e-6
+
+    cfg_trunc = float(settings.get("cfg_truncation", 1.0))
+    cfg_dyn_thresh = float(settings.get("cfg_dyn_thresh", 0.0))
+    cfg_dyn_min_frac = float(settings.get("cfg_dyn_min_frac", 0.45))
+
+    cache = BatchedStepCache(
+        mode=str(settings.get("step_cache", "off")),
+        threshold=float(settings.get("step_cache_threshold", 0.0)),
+        order=int(settings.get("taylor_order", 2)),
+        max_skip=int(settings.get("taylor_max_skip", 3)),
+        warmup=int(settings.get("taylor_warmup", 3)),
+    )
 
     x = noise_batch.to(device=device, dtype=torch.float32).clone()
-    for t in sched.timesteps:
-        mod, head = compute_timestep_modulation(dit, t, device)
+    dyn_cfg_cut = False
+    cfg_trunc_steps = 0
+    dyn_cfg_steps = 0
+    cfg_ratios: list[float] = []
+
+    for step_idx, t in enumerate(sched.timesteps):
+        mod, head = compute_timestep_modulation(dit, t, device, dmd_time_emb=dmd_time_emb)
         if pos_pad_low is not None:
             t_f = float(t.item()) if isinstance(t, torch.Tensor) else float(t)
             alpha = 1.0 / (1.0 + math.exp(-(t_f - 500.0) / 80.0))
             pos_cur = (alpha * pos_pad.float() + (1.0 - alpha) * pos_pad_low.float()).to(v_dtype)
         else:
             pos_cur = pos_pad
-        v_pos = dit_velocity_batch(dit, x, pos_cur, pos_rope, pos_mask, mod, head)
-        v_neg = dit_velocity_batch(
-            dit, x, neg_pad, neg_rope, None, mod, head, skip_layers=skip_neg
+
+        step_frac = float(step_idx) / float(max(n_steps, 1))
+        cfg_active = do_cfg and (cfg_trunc >= 1.0 or step_frac < cfg_trunc) and (not dyn_cfg_cut)
+
+        v_pos = dit_velocity_batch(
+            dit,
+            x,
+            pos_cur,
+            pos_rope,
+            pos_mask,
+            mod,
+            head,
+            step_cache=cache if cache.enabled else None,
+            cache_branch="pos",
+            step_idx=step_idx,
+            total_steps=n_steps,
         )
-        v_cfg = v_neg + cfg * (v_pos - v_neg)
+        if cfg_active:
+            v_neg = dit_velocity_batch(
+                dit,
+                x,
+                neg_pad,
+                neg_rope,
+                None,
+                mod,
+                head,
+                skip_layers=skip_neg,
+                step_cache=cache if cache.enabled else None,
+                cache_branch="neg",
+                step_idx=step_idx,
+                total_steps=n_steps,
+            )
+            delta = v_pos - v_neg
+            v_cfg = v_neg + cfg * delta
+            if cfg_dyn_thresh > 0.0:
+                num = delta.flatten(1).norm(dim=1)
+                den = v_pos.flatten(1).norm(dim=1).clamp_min(1e-8)
+                ratio = float((num / den).mean().item())
+                cfg_ratios.append(ratio)
+                if step_frac >= cfg_dyn_min_frac and ratio < cfg_dyn_thresh:
+                    dyn_cfg_cut = True
+        else:
+            if do_cfg:
+                cfg_trunc_steps += 1
+                if dyn_cfg_cut:
+                    dyn_cfg_steps += 1
+            v_cfg = v_pos
         x = sched.step(v_cfg, t, x, return_dict=False)[0]
     if not torch.isfinite(x).all():
         raise RuntimeError("Non-finite latents produced during batched sampling")
+    if accel_out is not None:
+        cs = cache.summary()
+        accel_out["dit_calls"] = accel_out.get("dit_calls", 0) + (
+            cs["dit_calls"] if cache.enabled else (2 * n_steps - cfg_trunc_steps if do_cfg else n_steps)
+        )
+        accel_out["cached_calls"] = accel_out.get("cached_calls", 0) + cs["cached_calls"]
+        accel_out["cfg_truncated_steps"] = accel_out.get("cfg_truncated_steps", 0) + cfg_trunc_steps
+        accel_out["dyn_cfg_steps"] = accel_out.get("dyn_cfg_steps", 0) + dyn_cfg_steps
+        if cfg_ratios:
+            accel_out.setdefault("cfg_ratios", []).extend(cfg_ratios)
+        accel_out["step_cache_mode"] = cache.mode
+        accel_out["step_cache_threshold"] = cache.threshold if cache.enabled else 0.0
     return x.float().cpu().contiguous()
 
 
@@ -682,11 +1266,18 @@ def render_jobs_batched(
     dit_batch: int = 8,
     vae_batch: int = 4,
     settings: dict[str, Any] = DEFAULT_SETTINGS,
+    arm_settings: dict[str, dict[str, Any]] | None = None,
     run_id: str = "seft-comb",
     verify_parity: bool = True,
     compile_dit: bool = False,
 ) -> dict[str, Any]:
-    """Render all (row, seed, arm) jobs using batched DiT + batched VAE, with atomic resume."""
+    """Render all (row, seed, arm) jobs using batched DiT + batched VAE, with atomic resume.
+
+    Supports both single-profile runs (`settings`) and heterogeneous speed-benchmark runs
+    (`arm_settings`: maps each arm name to its own settings dict, e.g. stock 20-step,
+    TaylorSeer + dynamic CFG truncation, and 8-step DataSpace DMD — all rendered in ONE
+    DiT load (stock arms first, then in-place DMD LoRA merge for DMD arms) and ONE VAE load!).
+    """
     api = load_pinned_pipeline_module()
     img_dir = out_dir / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
@@ -694,6 +1285,13 @@ def render_jobs_batched(
 
     noise_bank = make_noise_bank(seeds, settings)
     noise_sha = {s: tensor_sha(t) for s, t in noise_bank.items()}
+
+    def _cfg_for_arm(arm_name: str) -> dict[str, Any]:
+        base = dict(DEFAULT_SETTINGS)
+        base.update(settings)
+        if arm_settings and arm_name in arm_settings:
+            base.update(arm_settings[arm_name])
+        return base
 
     all_jobs = [
         (f"{r['id']}_{seed}_{arm}", r["id"], seed, arm, _cond_seq_len(conditions[r["id"]][arm]))
@@ -715,22 +1313,43 @@ def render_jobs_batched(
         print(f"RENDER_CACHE_HIT: all {len(all_jobs)} images verified in {img_dir}", flush=True)
         return stats
 
-    # Sort pending jobs by (text_length, arm, seed) so batches have identical or near-identical S!
-    pending.sort(key=lambda j: (j[4], j[3], j[2], j[1]))
+    # Group pending jobs by rendering profile key so stock/TaylorSeer run BEFORE in-place DMD LoRA merge!
+    def _profile_key(arm_name: str) -> tuple:
+        cfg = _cfg_for_arm(arm_name)
+        return (
+            bool(cfg.get("dmd_repo", "")),  # False (stock/TaylorSeer) ALWAYS runs before True (DMD)!
+            str(cfg.get("dmd_repo", "")),
+            float(cfg.get("dmd_lora_strength", 1.0)),
+            int(cfg["steps"]),
+            float(cfg["cfg"]),
+            float(cfg.get("cfg_truncation", 1.0)),
+            float(cfg.get("cfg_dyn_thresh", 0.0)),
+            float(cfg.get("cfg_dyn_min_frac", 0.45)),
+            str(cfg.get("step_cache", "off")),
+            float(cfg.get("step_cache_threshold", 0.0)),
+            int(cfg.get("taylor_order", 2)),
+            int(cfg.get("taylor_max_skip", 3)),
+            int(cfg.get("taylor_warmup", 3)),
+        )
+
+    profile_groups: dict[tuple, list[tuple]] = {}
+    profile_cfg: dict[tuple, dict[str, Any]] = {}
+    for job in pending:
+        pk = _profile_key(job[3])
+        profile_groups.setdefault(pk, []).append(job)
+        profile_cfg.setdefault(pk, _cfg_for_arm(job[3]))
+
+    # Sort pending jobs by (text_length, arm, seed) inside each profile group
+    for pk in profile_groups:
+        profile_groups[pk].sort(key=lambda j: (j[4], j[3], j[2], j[1]))
 
     dit = load_moss_component(api, "transformer", device="cuda")
-    if compile_dit:
-        try:
-            for i in range(len(dit.layers)):
-                dit.layers[i] = torch.compile(dit.layers[i], dynamic=True)
-            print("COMPILE_DIT: enabled torch.compile(dynamic=True) on 42 DiT blocks", flush=True)
-        except Exception as exc:
-            print(f"COMPILE_DIT_FALLBACK: {exc}", flush=True)
+    # Parity check on stock DiT BEFORE any in-place DMD LoRA merge or torch.compile!
     allow_mixed_len = True
-    if verify_parity and len(pending) >= 2:
-        # Pick shortest and longest pending condition to stress-test mixed-length masked SDPA
-        raw_s = conditions[pending[0][1]][pending[0][3]]
-        raw_l = conditions[pending[-1][1]][pending[-1][3]]
+    pending_by_len = sorted(pending, key=lambda j: j[4])
+    if verify_parity and len(pending_by_len) >= 2:
+        raw_s = conditions[pending_by_len[0][1]][pending_by_len[0][3]]
+        raw_l = conditions[pending_by_len[-1][1]][pending_by_len[-1][3]]
         c_short = raw_s["high"] if isinstance(raw_s, dict) else raw_s
         c_long = raw_l["high"] if isinstance(raw_l, dict) else raw_l
         parity = verify_batch_parity(dit, api.MOSSImageScheduler, [c_short, c_long], neg_cond, settings)
@@ -750,7 +1369,7 @@ def render_jobs_batched(
                 flush=True,
             )
 
-    # 1. Pre-refine all needed unique (row_id, arm) conditions ONCE
+    # 1. Pre-refine all needed unique (row_id, arm) conditions ONCE (text_embedder is unchanged by DMD block LoRAs)
     t_ref = time.perf_counter()
     unique_pairs = sorted({(rid, arm) for _, rid, _, arm, _ in pending})
     refined_cache: dict[tuple[str, str], torch.Tensor | tuple[torch.Tensor, torch.Tensor]] = {}
@@ -766,38 +1385,121 @@ def render_jobs_batched(
     refined_neg = refine_text_once(dit, neg_cond, h, w).cpu()
     stats["refine_seconds"] = time.perf_counter() - t_ref
 
-    # Build FlashAttention-first batches: exact same-length buckets (attn_mask=None) first!
-    batches, n_flash_batches, n_masked_batches = plan_flash_first_batches(
-        pending, dit_batch, allow_mixed_len=allow_mixed_len, min_same_len_batch=4
-    )
-    stats["flash_batches"] = n_flash_batches
-    stats["masked_batches"] = n_masked_batches
-    print(
-        f"BATCH_PLAN: {len(pending)} jobs -> {n_flash_batches} pure-FlashAttention batches "
-        f"+ {n_masked_batches} masked batches (dit_batch={dit_batch})",
-        flush=True,
-    )
-
-    # 2. Batched DiT sampling across all pending jobs
+    # 2. Batched DiT sampling across profile groups (stock/TaylorSeer first, then DMD in-place merge)
     t_dit = time.perf_counter()
     latents_out: list[tuple[tuple, torch.Tensor, float]] = []
     done = 0
-    for chunk in batches:
-        t_b = time.perf_counter()
-        ref_list = [refined_cache[(rid, arm)] for _, rid, _, arm, _ in chunk]
-        noise_cat = torch.cat([noise_bank[seed] for _, _, seed, _, _ in chunk], dim=0)
-        is_flash = len({j[4] for j in chunk}) == 1
-        z_batch = sample_batch(dit, api.MOSSImageScheduler, ref_list, refined_neg, noise_cat, settings)
-        dt_b = (time.perf_counter() - t_b) / len(chunk)
-        for idx_in_b, job in enumerate(chunk):
-            latents_out.append((job, z_batch[idx_in_b : idx_in_b + 1], dt_b))
-        done += len(chunk)
+    total_flash = 0
+    total_masked = 0
+    active_dmd_spec: tuple[str, float] | None = None
+    active_dmd_bundle: dict[str, Any] | None = None
+    profile_stats: list[dict[str, Any]] = []
+
+    compiled_stock = False
+    for pk in sorted(profile_groups):
+        p_jobs = profile_groups[pk]
+        p_cfg = profile_cfg[pk]
+        dmd_repo = str(p_cfg.get("dmd_repo", ""))
+        dmd_strength = float(p_cfg.get("dmd_lora_strength", 1.0))
+
+        if dmd_repo:
+            if active_dmd_spec != (dmd_repo, dmd_strength):
+                if active_dmd_spec is not None:
+                    # Different DMD repo requested after an earlier merge -> reload clean DiT
+                    del dit
+                    torch.cuda.empty_cache()
+                    dit = load_moss_component(api, "transformer", device="cuda")
+                    compiled_stock = False
+                active_dmd_bundle = load_and_apply_dmd_bundle(
+                    dit, dmd_repo, lora_strength=dmd_strength
+                )
+                active_dmd_spec = (dmd_repo, dmd_strength)
+                ds_steps = len(active_dmd_bundle.get("dataspace", {}).get("step_codes", []))
+                lm = active_dmd_bundle.get("lora_merge", {})
+                print(
+                    f"DMD_LOADED: {dmd_repo} | steps={ds_steps} | "
+                    f"lora_merged={lm.get('merged_targets', 0)} ({lm.get('unmatched_count', 0)} unmatched) | "
+                    f"fp32_time_emb={'time_embedding' in active_dmd_bundle}",
+                    flush=True,
+                )
+        else:
+            active_dmd_bundle = None
+
+        if compile_dit and not compiled_stock:
+            try:
+                for i in range(len(dit.layers)):
+                    dit.layers[i] = torch.compile(dit.layers[i], dynamic=True)
+                compiled_stock = True
+                print("COMPILE_DIT: enabled torch.compile(dynamic=True) on 42 DiT blocks", flush=True)
+            except Exception as exc:
+                print(f"COMPILE_DIT_FALLBACK: {exc}", flush=True)
+
+        batches, n_flash, n_masked = plan_flash_first_batches(
+            p_jobs, dit_batch, allow_mixed_len=allow_mixed_len, min_same_len_batch=4
+        )
+        total_flash += n_flash
+        total_masked += n_masked
+        tag_desc = (
+            f"DMD({dmd_repo})"
+            if dmd_repo
+            else (
+                f"ACCEL(cache={p_cfg.get('step_cache','off')},cfg_trunc={p_cfg.get('cfg_truncation',1.0)},"
+                f"dyn={p_cfg.get('cfg_dyn_thresh',0.0)})"
+                if (p_cfg.get("step_cache", "off") != "off" or p_cfg.get("cfg_truncation", 1.0) < 1.0 or p_cfg.get("cfg_dyn_thresh", 0.0) > 0.0)
+                else f"STOCK(steps={p_cfg['steps']},cfg={p_cfg['cfg']})"
+            )
+        )
         print(
-            f"DIT_BATCH {done}/{len(pending)} | {'FLASH' if is_flash else 'MASKED'} B={len(chunk)} "
-            f"| {dt_b:.2f}s/img | elapsed={time.perf_counter() - t_dit:.1f}s",
+            f"BATCH_PLAN [{tag_desc}]: {len(p_jobs)} jobs -> {n_flash} FlashAttention "
+            f"+ {n_masked} masked batches (dit_batch={dit_batch})",
             flush=True,
         )
+
+        p_t0 = time.perf_counter()
+        p_accel: dict[str, Any] = {}
+        for chunk in batches:
+            t_b = time.perf_counter()
+            ref_list = [refined_cache[(rid, arm)] for _, rid, _, arm, _ in chunk]
+            noise_cat = torch.cat([noise_bank[seed] for _, _, seed, _, _ in chunk], dim=0)
+            is_flash = len({j[4] for j in chunk}) == 1
+            z_batch = sample_batch(
+                dit,
+                api.MOSSImageScheduler,
+                ref_list,
+                refined_neg,
+                noise_cat,
+                p_cfg,
+                dmd_bundle=active_dmd_bundle,
+                accel_out=p_accel,
+            )
+            dt_b = (time.perf_counter() - t_b) / len(chunk)
+            for idx_in_b, job in enumerate(chunk):
+                latents_out.append((job, z_batch[idx_in_b : idx_in_b + 1], dt_b))
+            done += len(chunk)
+            print(
+                f"DIT_BATCH {done}/{len(pending)} [{tag_desc}] | {'FLASH' if is_flash else 'MASKED'} B={len(chunk)} "
+                f"| {dt_b:.2f}s/img | elapsed={time.perf_counter() - t_dit:.1f}s",
+                flush=True,
+            )
+        p_dt = time.perf_counter() - p_t0
+        ratios = p_accel.pop("cfg_ratios", [])
+        if ratios:
+            p_accel["mean_cfg_ratio"] = round(sum(ratios) / len(ratios), 4)
+        profile_stats.append(
+            {
+                "profile": tag_desc,
+                "arms": sorted({j[3] for j in p_jobs}),
+                "jobs": len(p_jobs),
+                "seconds": round(p_dt, 3),
+                "sec_per_img": round(p_dt / max(len(p_jobs), 1), 4),
+                "accel": p_accel,
+            }
+        )
+
+    stats["flash_batches"] = total_flash
+    stats["masked_batches"] = total_masked
     stats["dit_seconds"] = time.perf_counter() - t_dit
+    stats["profiles"] = profile_stats
     del dit, refined_cache
     torch.cuda.empty_cache()
 

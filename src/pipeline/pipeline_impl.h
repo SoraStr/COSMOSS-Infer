@@ -1040,11 +1040,15 @@ struct Pipeline::Impl {
   }
 
   // The block path for this call: options.block_path unless the fused GEMMs failed their self-check. sm_75 never runs
-  // the fused route: the fused bf16 CUTLASS GEMMs need sm_80 tensor cores (and the fp16 GEMM path takes fp16 weights),
-  // so the blocks run op by op there, said so instead of letting the self-check fail with a kernel-image error.
+  // the sm_80+ fused bf16 CUTLASS GEMMs, so kFused falls back to op by op; kFusedGraphs is honoured on sm_75 and
+  // captures CUDA graphs directly over the op-by-op fp16 blocks or Turing INT8/INT4 quantized blocks.
   moss_dit::BlockPath block_path(std::string& note) {
     if (options.block_path == moss_dit::BlockPath::kOpByOp) return options.block_path;
     if (kernels::sm75::turing()) {
+      if (options.block_path == moss_dit::BlockPath::kFusedGraphs) {
+        note = "sm_7x: CUDA graphs enabled over Turing op-by-op / quantized DiT blocks";
+        return moss_dit::BlockPath::kFusedGraphs;
+      }
       note = "sm_7x: DiT blocks run op by op (the fused bf16 CUTLASS GEMMs need sm_80+ tensor cores)";
       return moss_dit::BlockPath::kOpByOp;
     }

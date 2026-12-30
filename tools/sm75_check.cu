@@ -396,7 +396,57 @@ int run_vae_conv_case(int N, int H, int W, int C, int K, int R, std::uint64_t se
     }
   }
   const double cosine = dot / std::sqrt(ng * nw);
-  std::printf("vae_conv N%d H%d W%d C%d K%d R%d: cosine %.9f max|diff| %.3g\n", N, H, W, C, K, R, cosine, max_abs);
+  std::printf("vae_conv N%d H%d W%d C%d K%d R%d (fp16tc=%d): cosine %.9f max|diff| %.3g\n", N, H, W, C, K, R,
+              mi::kernels::sm75::vae_use_fp16tc(tx, tw) ? 1 : 0, cosine, max_abs);
+  return cosine >= 0.99999 ? 0 : 1;
+}
+
+int run_vae_down_case(int N, int H, int W, int C, int K, std::uint64_t seed) {
+  const int P = (H + 1) / 2, Q = (W + 1) / 2;
+  const auto xv = normal(static_cast<std::size_t>(N) * H * W * C, seed, 1.f);
+  const auto wv = normal(static_cast<std::size_t>(K) * 9 * C, seed + 1, 0.2f);
+  const auto bv = normal(static_cast<std::size_t>(K), seed + 2, 0.1f);
+  DevBuf dx(xv.size() * 4), dw(wv.size() * 4), db(bv.size() * 4), dy(static_cast<std::size_t>(N) * P * Q * K * 4);
+  dx.upload(xv);
+  dw.upload(wv);
+  db.upload(bv);
+  MI_CUDA_CHECK(cudaMemset(dy.get(), 0, static_cast<std::size_t>(N) * P * Q * K * 4));
+  const Tensor tx = Tensor::view(dx.get(), DType::kF32, Device::kCUDA, {N, H, W, C});
+  const Tensor tw = Tensor::view(dw.get(), DType::kF32, Device::kCUDA, {K, 3, 3, C});
+  const Tensor tb = Tensor::view(db.get(), DType::kF32, Device::kCUDA, {K});
+  const Tensor ty = Tensor::view(dy.get(), DType::kF32, Device::kCUDA, {N, P, Q, K});
+  mi::kernels::sm75::vae_conv2d_down_fp16tc(tx, tw, tb, ty, nullptr);
+  MI_CUDA_CHECK(cudaDeviceSynchronize());
+  const auto got = dy.download<float>(static_cast<std::size_t>(N) * P * Q * K);
+  double dot = 0, ng = 0, nw = 0;
+  float max_abs = 0.f;
+  for (int n = 0; n < N; ++n) {
+    for (int oy = 0; oy < P; ++oy) {
+      for (int ox = 0; ox < Q; ++ox) {
+        for (int k = 0; k < K; ++k) {
+          double acc = 0;
+          for (int r = 0; r < 3; ++r) {
+            for (int s = 0; s < 3; ++s) {
+              const int gy = oy * 2 + r, gx = ox * 2 + s;
+              if (gy >= H || gx >= W) continue;
+              for (int c = 0; c < C; ++c) {
+                acc += static_cast<double>(xv[(static_cast<std::size_t>(n) * H + gy) * W * C + gx * C + c]) *
+                       wv[((static_cast<std::size_t>(k) * 3 + r) * 3 + s) * C + c];
+              }
+            }
+          }
+          const float want = static_cast<float>(acc) + bv[static_cast<std::size_t>(k)];
+          const float g = got[(static_cast<std::size_t>(n) * P + oy) * Q * K + ox * K + k];
+          dot += static_cast<double>(g) * want;
+          ng += static_cast<double>(g) * g;
+          nw += static_cast<double>(want) * want;
+          max_abs = std::max(max_abs, std::fabs(g - want));
+        }
+      }
+    }
+  }
+  const double cosine = dot / std::sqrt(ng * nw);
+  std::printf("vae_down N%d H%d W%d C%d K%d (fp16tc): cosine %.9f max|diff| %.3g\n", N, H, W, C, K, cosine, max_abs);
   return cosine >= 0.99999 ? 0 : 1;
 }
 
@@ -594,9 +644,11 @@ int main(int argc, char** argv) {
     }
     if (what == "vae" || what == "all") {
       failures += run_vae_conv_case(1, 6, 6, 8, 8, 3, 61);
-      failures += run_vae_conv_case(1, 8, 8, 96, 96, 3, 65);   // decoder widths: several channel chunks and K blocks
-      failures += run_vae_conv_case(1, 5, 7, 96, 3, 1, 69);    // conv_out: 1x1, K = 3
-      failures += run_vae_conv_case(1, 4, 4, 32, 96, 1, 73);   // 1x1 shortcut
+      failures += run_vae_conv_case(1, 8, 8, 96, 96, 3, 65);   // decoder widths: fp16 Tensor Core path
+      failures += run_vae_conv_case(1, 13, 17, 192, 96, 3, 67); // non-multiple-of-64 pixels, uneven C/K
+      failures += run_vae_conv_case(1, 5, 7, 96, 3, 1, 69);    // conv_out: 1x1, K = 3 (fp32 SIMT fallback)
+      failures += run_vae_conv_case(1, 4, 4, 32, 96, 1, 73);   // 1x1 shortcut (fp16 TC)
+      failures += run_vae_down_case(1, 15, 19, 96, 192, 75);   // encoder stride-2 downsample (fp16 TC)
       failures += run_vae_attn();
     }
     if (what == "int8" || what == "all") {

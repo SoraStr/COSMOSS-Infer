@@ -67,7 +67,9 @@ std::vector<std::uint16_t> random_bf16(std::size_t n, std::uint32_t seed, float 
 TEST(Accel, OptionsParseValidateDescribe) {
   EXPECT_EQ(accel::parse_step_cache("off"), accel::StepCacheKind::kOff);
   EXPECT_EQ(accel::parse_step_cache("fbcache"), accel::StepCacheKind::kFbCache);
+  EXPECT_EQ(accel::parse_step_cache("taylorseer"), accel::StepCacheKind::kTaylorSeer);
   EXPECT_STREQ(accel::step_cache_name(accel::StepCacheKind::kFbCache), "fbcache");
+  EXPECT_STREQ(accel::step_cache_name(accel::StepCacheKind::kTaylorSeer), "taylorseer");
   try {
     accel::parse_step_cache("teacache");
     FAIL() << "teacache accepted";
@@ -85,13 +87,24 @@ TEST(Accel, OptionsParseValidateDescribe) {
   EXPECT_TRUE(o.active(true));
   EXPECT_FALSE(o.active(false));  // no CFG: nothing to truncate
   EXPECT_EQ(o.describe(true), "cfg_truncation 0.8");
+  o.cfg_dyn_thresh = 0.18;
+  EXPECT_EQ(o.describe(true), "cfg_truncation 0.8, cfg_dyn 0.18@0.45");
+  EXPECT_NO_THROW(accel::validate(o));
+  o.cfg_dyn_thresh = 0.0;
   o.step_cache = accel::StepCacheKind::kFbCache;
   o.step_cache_threshold = 0.1;
   EXPECT_TRUE(o.active(false));
   EXPECT_EQ(o.describe(true), "cfg_truncation 0.8, step_cache fbcache 0.1");
+  o.step_cache = accel::StepCacheKind::kTaylorSeer;
+  EXPECT_EQ(o.describe(true), "cfg_truncation 0.8, step_cache taylorseer 0.1");
   for (const double bad : {-0.1, 1.5, std::nan("")}) {
     accel::Options b;
     b.cfg_truncation = bad;
+    EXPECT_THROW(accel::validate(b), std::invalid_argument) << bad;
+  }
+  for (const double bad : {-0.1, 11.0, std::nan("")}) {
+    accel::Options b;
+    b.cfg_dyn_thresh = bad;
     EXPECT_THROW(accel::validate(b), std::invalid_argument) << bad;
   }
   for (const double bad : {0.0, -1.0, 1.01, std::numeric_limits<double>::infinity()}) {
@@ -105,7 +118,7 @@ TEST(Accel, OptionsParseValidateDescribe) {
   edge.cfg_truncation = 0.0;
   edge.step_cache_threshold = 1.0;
   EXPECT_NO_THROW(accel::validate(edge));
-  // An unset threshold is the model's default: 0.02 on the base model, 0.03 otherwise (the pipeline fills it in).
+  // An unset threshold is the model's default: 0.02 on base / 0.03 SFT (fbcache), 0.045 base / 0.06 SFT (taylorseer).
   accel::Options dflt;
   dflt.step_cache = accel::StepCacheKind::kFbCache;
   EXPECT_NO_THROW(accel::validate(dflt));
@@ -113,6 +126,34 @@ TEST(Accel, OptionsParseValidateDescribe) {
   EXPECT_EQ(accel::default_fbcache_threshold("base"), accel::kBaseModelFbCacheThreshold);
   EXPECT_EQ(accel::default_fbcache_threshold("sft"), accel::kDefaultFbCacheThreshold);
   EXPECT_EQ(accel::default_fbcache_threshold(""), accel::kDefaultFbCacheThreshold);
+  EXPECT_EQ(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "base"),
+            accel::kBaseModelTaylorSeerThreshold);
+  EXPECT_EQ(accel::default_step_cache_threshold(accel::StepCacheKind::kTaylorSeer, "sft"),
+            accel::kDefaultTaylorSeerThreshold);
+}
+
+TEST(Accel, TaylorSeerExactQuadraticWeightsAndWorkspace) {
+  // Non-uniform knots (newest first): k0 = 5, k1 = 2, k2 = 0 on quadratic f(k) = 1.5 - 0.7k + 0.25k^2.
+  const auto quad = [](double k) { return 1.5 - 0.7 * k + 0.25 * k * k; };
+  const int hist[3] = {5, 2, 0};
+  for (const int k_pred : {6, 7, 8}) {
+    float w0 = 0, w1 = 0, w2 = 0;
+    accel::taylor_weights(k_pred, 3, hist, w0, w1, w2);
+    EXPECT_NEAR(w0 + w1 + w2, 1.0f, 1e-5f);
+    const double got = w0 * quad(5) + w1 * quad(2) + w2 * quad(0);
+    EXPECT_NEAR(got, quad(k_pred), 1e-4) << "step " << k_pred;
+  }
+  // 2-knot linear extrapolation through k0 = 5, k1 = 2 -> exact for linear f(k) = 3.0 + 1.2k
+  float w0 = 0, w1 = 0, w2 = 0;
+  accel::taylor_weights(7, 2, hist, w0, w1, w2);
+  EXPECT_EQ(w2, 0.0f);
+  EXPECT_NEAR(w0 * (3.0 + 1.2 * 5.0) + w1 * (3.0 + 1.2 * 2.0), 3.0 + 1.2 * 7.0, 1e-4);
+
+  // TaylorSeer workspace allocates 5 buffers per row (vs 3 for FBCache)
+  const std::size_t buf = mi::runtime::align_up(std::size_t{64} * 64 * mi::moss_dit::kDim * 2);
+  const std::size_t partials = mi::runtime::align_up(std::size_t{2} * mi::pipeline::accel_kernels::kDiffBlocks * 2 * 8);
+  EXPECT_EQ(accel::FirstBlockCache::workspace_bytes(64, 64, 2, accel::StepCacheKind::kTaylorSeer),
+            10 * buf + partials);
 }
 
 TEST(Accel, CfgTruncationWindow) {

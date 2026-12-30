@@ -2476,7 +2476,7 @@ class Server {
       }
       // Settings without effect, as `moss-infer generate` warns about them.
       if (g.step_cache_threshold != 0 && g.step_cache == MI_STEP_CACHE_OFF) {
-        add("step_cache_threshold has no effect without step_cache \"fbcache\"");
+        add("step_cache_threshold has no effect without step_cache \"fbcache\" or \"taylorseer\"");
       }
       if (g.cfg_truncation < 1.0 && !truncating) add("cfg_truncation has no effect without CFG (cfg 1)");
       for (const std::int32_t negative : {0, 1}) {

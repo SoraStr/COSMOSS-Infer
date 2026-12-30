@@ -51,9 +51,9 @@
 
 namespace mi::pipeline::accel {
 
-enum class StepCacheKind { kOff, kFbCache };
+enum class StepCacheKind { kOff, kFbCache, kTaylorSeer };
 const char* step_cache_name(StepCacheKind kind);
-// "off" or "fbcache"; std::invalid_argument otherwise ("teacache" names why it is not offered).
+// "off", "fbcache", or "taylorseer"; std::invalid_argument otherwise ("teacache" names why it is not offered).
 StepCacheKind parse_step_cache(std::string_view name);
 
 // The FBCache threshold recommended for the SFT model and the files derived from it (and any model the engine cannot
@@ -67,20 +67,33 @@ inline constexpr double kDefaultFbCacheThreshold = 0.03;
 // above at both, bf16 and INT8): the default on the base model (pipeline.h dit_lineage). A threshold the user set is
 // never changed: one above this on the base model gets a warning (Result::accel_warnings).
 inline constexpr double kBaseModelFbCacheThreshold = 0.02;
+// TaylorSeer (2nd-order Newton divided-difference extrapolation of blocks 1..41 residual R(k)) tolerates ~2x larger
+// block-0 step deltas than 0th-order FBCache without layout drift (capped at 3 consecutive skipped calls).
+inline constexpr double kDefaultTaylorSeerThreshold = 0.06;
+inline constexpr double kBaseModelTaylorSeerThreshold = 0.045;
 // The default threshold for a DiT of `lineage` ("base", "sft" or "": pipeline.h dit_lineage).
 double default_fbcache_threshold(std::string_view lineage);
+double default_step_cache_threshold(StepCacheKind kind, std::string_view lineage);
+
+// Exact Lagrange/Newton extrapolation weights (w0, w1, w2) for degree <= 2 polynomial through up to 3 knots
+// `hist_steps[0..hist_len-1]` (most recent first, strictly decreasing) evaluated at `step`. Pure host helper.
+void taylor_weights(int step, int hist_len, const int hist_steps[3], float& w0, float& w1, float& w2);
 
 struct Options {
   double cfg_truncation = 1.0;  // [0, 1]; 1 = off
+  // Dynamic CFG truncation (0 = off): once step / num_steps >= cfg_dyn_min_frac, drop negative/SLG branches as soon as
+  // the relative guidance magnitude ||v_cond - v_uncond||_2 / ||v_cond||_2 falls below cfg_dyn_thresh.
+  double cfg_dyn_thresh = 0.0;    // [0, 10]; 0 = off (typical: 0.15-0.22)
+  double cfg_dyn_min_frac = 0.45;  // [0, 1]; minimum step fraction before dynamic CFG cutoff may trigger
   StepCacheKind step_cache = StepCacheKind::kOff;
-  // (0, 1]; used (and validated) with a step cache only. Unset: the model's default (default_fbcache_threshold), which
-  // the pipeline fills in and reports (Stats::step_cache_threshold).
+  // (0, 1]; used (and validated) with a step cache only. Unset: the model's default (default_step_cache_threshold),
+  // which the pipeline fills in and reports (Stats::step_cache_threshold).
   std::optional<double> step_cache_threshold;
 
   bool step_cache_on() const { return step_cache != StepCacheKind::kOff; }
   // Whether a lossy accelerator changes a run with (do_cfg) or without classifier-free guidance.
-  bool active(bool do_cfg) const { return step_cache_on() || (do_cfg && cfg_truncation < 1.0); }
-  // "cfg_truncation 0.8, step_cache fbcache 0.05" (the active ones; "off" when none; an unset threshold: "default").
+  bool active(bool do_cfg) const { return step_cache_on() || (do_cfg && (cfg_truncation < 1.0 || cfg_dyn_thresh > 0.0)); }
+  // "cfg_truncation 0.8, step_cache taylorseer 0.045" (the active ones; "off" when none; an unset threshold: "default").
   std::string describe(bool do_cfg) const;
 };
 // Throws std::invalid_argument for a value outside its range (the threshold only when the step cache is on).
@@ -109,16 +122,19 @@ std::string base_model_threshold_warning(const Options& requested, std::string_v
 // or had fewer than 4 comparable calls: finite entries of step_cache_diffs).
 std::string never_engaged_warning(const Stats& stats);
 
-// FBCache (see above) as a moss_dit::StepCacheHook for one sampling pass at a fixed latent grid; set it on the DiT
-// (MossDit::set_step_cache) for the pass's forwards.
+// FBCache (0th-order reuse) or TaylorSeer (2nd-order Newton divided-difference residual extrapolation) as a
+// moss_dit::StepCacheHook for one sampling pass at a fixed latent grid; set it on the DiT (MossDit::set_step_cache).
 class FirstBlockCache final : public moss_dit::StepCacheHook {
  public:
-  // Arena stack bytes of a cache for up to `rows` distinct rows (three [h * w, 3072] bf16 buffers each, plus the
-  // reduction's partial sums).
-  static std::size_t workspace_bytes(std::int64_t height, std::int64_t width, int rows);
+  // Arena stack bytes of a cache for up to `rows` distinct rows: 3 [h * w, 3072] bf16 buffers per row for FBCache
+  // (scratch, first, rest) or 5 per row for TaylorSeer (3 rotated knot residuals for 2nd-order extrapolation), plus
+  // the reduction's partial sums.
+  static std::size_t workspace_bytes(std::int64_t height, std::int64_t width, int rows,
+                                     StepCacheKind kind = StepCacheKind::kFbCache);
   // Takes its buffers from the arena stack (released with the caller's scope; the forwards' stack lies above them).
   // Throws std::invalid_argument for rows outside [1, kMaxRows] or a threshold outside (0, 1].
-  FirstBlockCache(runtime::DeviceArena& arena, std::int64_t height, std::int64_t width, int rows, double threshold);
+  FirstBlockCache(runtime::DeviceArena& arena, std::int64_t height, std::int64_t width, int rows, double threshold,
+                  StepCacheKind kind = StepCacheKind::kFbCache, int max_consec_skips = 3);
   // The DiT holds a pointer to it and its buffers are arena stack memory: neither copied nor moved.
   FirstBlockCache(const FirstBlockCache&) = delete;
   FirstBlockCache& operator=(const FirstBlockCache&) = delete;
@@ -143,6 +159,7 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
   // joint decision never mixes residuals of different ages.
   void set_per_latent(bool on) { per_latent_ = on; }
 
+  StepCacheKind kind() const { return kind_; }
   int calls() const { return calls_; }
   int reused() const { return reused_; }
   // The relative change of every call (NaN where a call had nothing to compare with).
@@ -153,12 +170,16 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
     const void* text = nullptr;
     std::int64_t text_length = 0;
     moss_dit::SkipSet skip;
-    int latent = 0;      // the row's latent in a batched forward
-    bool used = false;   // assigned to a row identity
-    bool valid = false;  // first / rest hold a full call's residuals
-    void* scratch = nullptr;  // x0 before block 0, then x1 after it (a full call)
-    void* first = nullptr;    // r0 of the last full call
-    void* rest = nullptr;     // R of the last full call
+    int latent = 0;       // the row's latent in a batched forward
+    bool used = false;    // assigned to a row identity
+    bool valid = false;   // first / rest[0] hold a full call's residuals
+    void* scratch = nullptr;             // x0 before block 0, then x1 after it (a full call)
+    void* first = nullptr;               // r0 of the last full call
+    void* rest[3] = {nullptr, nullptr, nullptr};  // rotated knot residuals (newest at [0]; [1],[2] for TaylorSeer)
+    int hist_steps[3] = {0, 0, 0};       // logical call index of each knot in rest[0..hist_len-1]
+    int hist_len = 0;                    // 0..3 valid knots
+    int step_counter = 0;                // monotonically incremented on each call touching this slot
+    int consec_skips = 0;                // consecutive reused calls since the last full evaluation
   };
   Slot& slot_of(const moss_dit::Row& row);
   void check(const Tensor& x, std::span<const moss_dit::Row> rows, std::span<const std::int64_t> offsets,
@@ -167,6 +188,8 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
 
   std::int64_t video_ = 0;  // h * w
   double threshold_ = 0;
+  StepCacheKind kind_ = StepCacheKind::kFbCache;
+  int max_consec_skips_ = 3;
   bool per_latent_ = true;
   std::vector<Slot> slots_;
   std::vector<Slot*> current_;  // the slot of each row of the running call

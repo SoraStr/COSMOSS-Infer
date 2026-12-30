@@ -28,6 +28,41 @@ __global__ void add_kernel(__nv_bfloat16* x, const __nv_bfloat16* r, std::int64_
   MI_GRID_LOOP(i, n) { x[i] = __float2bfloat16_rn(__fadd_rn(f(x[i]), f(r[i]))); }
 }
 
+__global__ void add_taylor_kernel(__nv_bfloat16* x, const __nv_bfloat16* r0, const __nv_bfloat16* r1,
+                                  const __nv_bfloat16* r2, float w0, float w1, float w2, std::int64_t n) {
+  MI_GRID_LOOP(i, n) {
+    float r = w0 * f(r0[i]);
+    if (w1 != 0.0f) r = fmaf(w1, f(r1[i]), r);
+    if (w2 != 0.0f) r = fmaf(w2, f(r2[i]), r);
+    x[i] = __float2bfloat16_rn(__fadd_rn(f(x[i]), r));
+  }
+}
+
+__global__ void cfg_delta_norm_kernel(const float* v_cond, const float* v_uncond, std::int64_t n, double* partials) {
+  __shared__ double s_diff[kThreads], s_ref[kThreads];
+  double d = 0, m = 0;
+  MI_GRID_LOOP(i, n) {
+    const double vc = static_cast<double>(v_cond[i]);
+    const double dv = vc - static_cast<double>(v_uncond[i]);
+    d += dv * dv;
+    m += vc * vc;
+  }
+  s_diff[threadIdx.x] = d;
+  s_ref[threadIdx.x] = m;
+  __syncthreads();
+  for (int stride = kThreads / 2; stride > 0; stride /= 2) {
+    if (static_cast<int>(threadIdx.x) < stride) {
+      s_diff[threadIdx.x] += s_diff[threadIdx.x + stride];
+      s_ref[threadIdx.x] += s_ref[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    partials[2 * blockIdx.x] = s_diff[0];
+    partials[2 * blockIdx.x + 1] = s_ref[0];
+  }
+}
+
 __global__ void diff_kernel(const __nv_bfloat16* x1, const __nv_bfloat16* x0, const __nv_bfloat16* ref, std::int64_t n,
                             double* partials) {
   __shared__ double s_diff[kThreads], s_ref[kThreads];
@@ -69,11 +104,26 @@ void add_bf16(void* x, const void* r, std::int64_t n, cudaStream_t stream) {
   MI_CUDA_CHECK(cudaGetLastError());
 }
 
+void add_taylor_bf16(void* x, const void* r0, const void* r1, const void* r2, float w0, float w1, float w2,
+                     std::int64_t n, cudaStream_t stream) {
+  if (n <= 0) return;
+  add_taylor_kernel<<<blocks(n), kThreads, 0, stream>>>(
+      static_cast<__nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(r0), static_cast<const __nv_bfloat16*>(r1),
+      static_cast<const __nv_bfloat16*>(r2), w0, w1, w2, n);
+  MI_CUDA_CHECK(cudaGetLastError());
+}
+
 void residual_diff_partials(const void* x1, const void* x0, const void* ref, std::int64_t n, double* partials,
                             cudaStream_t stream) {
   diff_kernel<<<kDiffBlocks, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(x1),
                                                     static_cast<const __nv_bfloat16*>(x0),
                                                     static_cast<const __nv_bfloat16*>(ref), n, partials);
+  MI_CUDA_CHECK(cudaGetLastError());
+}
+
+void cfg_delta_norm_partials(const float* v_cond, const float* v_uncond, std::int64_t n, double* partials,
+                             cudaStream_t stream) {
+  cfg_delta_norm_kernel<<<kDiffBlocks, kThreads, 0, stream>>>(v_cond, v_uncond, n, partials);
   MI_CUDA_CHECK(cudaGetLastError());
 }
 

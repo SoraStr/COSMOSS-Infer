@@ -24,6 +24,8 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from .batched_render import (
+    DEFAULT_DMD_REPO,
+    DEFAULT_SETTINGS,
     atomic_write,
     load_moss_component,
     load_pinned_pipeline_module,
@@ -571,6 +573,92 @@ def _summarize_and_analyze(
     return summary
 
 
+def _build_render_settings(args) -> dict[str, Any]:
+    """Build MOSS DiT rendering settings from CLI flags (stock, TaylorSeer+DynCFG, or 8-step DMD)."""
+    s = dict(DEFAULT_SETTINGS)
+    dmd_repo = str(getattr(args, "dmd_repo", "") or "").strip()
+    steps_arg = int(getattr(args, "steps", 0) or 0)
+    cfg_arg = float(getattr(args, "cfg", -1.0))
+    if dmd_repo:
+        s["dmd_repo"] = dmd_repo
+        s["dmd_lora_strength"] = float(getattr(args, "dmd_lora_strength", 1.0))
+        s["steps"] = steps_arg if steps_arg > 0 else 8
+        s["cfg"] = cfg_arg if cfg_arg >= 0.0 else 1.0
+        s["skip_negative"] = []
+    else:
+        s["steps"] = steps_arg if steps_arg > 0 else int(DEFAULT_SETTINGS["steps"])
+        s["cfg"] = cfg_arg if cfg_arg >= 0.0 else float(DEFAULT_SETTINGS["cfg"])
+        s["cfg_truncation"] = float(getattr(args, "cfg_truncation", 1.0))
+        s["cfg_dyn_thresh"] = float(getattr(args, "cfg_dyn_thresh", 0.0))
+        s["cfg_dyn_min_frac"] = float(getattr(args, "cfg_dyn_min_frac", 0.45))
+        s["step_cache"] = str(getattr(args, "step_cache", "off"))
+        s["step_cache_threshold"] = float(getattr(args, "step_cache_threshold", 0.0))
+        s["taylor_order"] = int(getattr(args, "taylor_order", 2))
+        s["taylor_max_skip"] = int(getattr(args, "taylor_max_skip", 3))
+        s["taylor_warmup"] = int(getattr(args, "taylor_warmup", 3))
+    return s
+
+
+def _add_render_accel_args(sp: argparse.ArgumentParser, *, with_speed_bench: bool = False) -> None:
+    sp.add_argument("--steps", type=int, default=0, help="Sampling steps (0 -> 20 stock, 8 with --dmd-repo)")
+    sp.add_argument("--cfg", type=float, default=-1.0, help="CFG scale (<0 -> 3.0 stock, 1.0 with --dmd-repo)")
+    sp.add_argument(
+        "--dmd-repo",
+        default="",
+        help="8-step DataSpace DMD repo/dir or alias ('base8' -> lodestones/MOSS-Image-Base-8-steps-dmd, 'sft8' -> SFT)",
+    )
+    sp.add_argument("--dmd-lora-strength", type=float, default=1.0, help="Strength for 8-step DMD lora.safetensors")
+    sp.add_argument(
+        "--cfg-truncation",
+        type=float,
+        default=1.0,
+        help="Static CFG truncation fraction in [0,1] (1.0=off; e.g. 0.60 drops negative branch on last 40%% steps)",
+    )
+    sp.add_argument(
+        "--cfg-dyn-thresh",
+        type=float,
+        default=0.0,
+        help="Dynamic CFG convergence threshold on ||v_pos-v_neg||/||v_pos|| (0=off; e.g. 0.18)",
+    )
+    sp.add_argument(
+        "--cfg-dyn-min-frac",
+        type=float,
+        default=0.45,
+        help="Minimum step fraction before dynamic CFG cutoff may trigger (protects early layout/counting/OCR)",
+    )
+    sp.add_argument(
+        "--step-cache",
+        choices=["off", "fbcache", "taylorseer"],
+        default="off",
+        help="Zero-training DiT step cache: off, fbcache (0th-order), or taylorseer (2nd-order extrapolation)",
+    )
+    sp.add_argument(
+        "--step-cache-threshold",
+        type=float,
+        default=0.0,
+        help="Block-0 relative L1 gate (0 -> auto: 0.025 fbcache, 0.045 taylorseer)",
+    )
+    sp.add_argument("--taylor-order", type=int, choices=[1, 2], default=2, help="TaylorSeer extrapolation order (1 or 2)")
+    sp.add_argument("--taylor-max-skip", type=int, default=3, help="Max consecutive cached/extrapolated steps")
+    sp.add_argument("--taylor-warmup", type=int, default=3, help="Initial full DiT steps before TaylorSeer may skip")
+    if with_speed_bench:
+        sp.add_argument(
+            "--speed-bench",
+            action="store_true",
+            help="Automatically A/B benchmark each evaluated arm across [Stock 20-step, TaylorSeer+DynCFG, 8-step DMD] in one pass",
+        )
+        sp.add_argument(
+            "--speed-bench-dmd",
+            default=DEFAULT_DMD_REPO,
+            help="DMD bundle repo/alias used for the __dmd8 arm in --speed-bench",
+        )
+        sp.add_argument(
+            "--quantize-only",
+            action="store_true",
+            help="For arms in --quantize-arms, skip rendering the unquantized BF16 twin (faster A/B evals)",
+        )
+
+
 def _archive_results(src_dir: Path, zip_name: str, drive_dir: Path | None) -> Path:
     """Create downloadable zip in /content/ (excluding raw PNGs by default or keeping lightweight report + sample grid)."""
     out_zip = Path("/content") / zip_name if Path("/content").is_dir() else src_dir.parent / zip_name
@@ -617,6 +705,7 @@ def cmd_phase1_baseline(args) -> None:
     qwen_conds, neg_cond = _encode_teacher_for_rows(rows, work_dir / "cond_cache")
     conditions = {r["id"]: {"Qwen": qwen_conds[r["id"]]} for r in rows}
 
+    render_settings = _build_render_settings(args)
     render_stats = render_jobs_batched(
         work_dir,
         rows,
@@ -626,6 +715,7 @@ def cmd_phase1_baseline(args) -> None:
         neg_cond,
         dit_batch=eff_dit,
         vae_batch=eff_vae,
+        settings=render_settings,
         run_id="phase1-qwen",
         verify_parity=True,
         compile_dit=args.compile,
@@ -1356,12 +1446,14 @@ def cmd_eval_arms(args) -> None:
 
         arm_dir = _resolve_arm_dir(arm, trained_dirs, Path(args.drive_root))
 
-        # Standard eval
-        conds, meta = _encode_student_for_rows(rows, arm_dir, num_loops=args.eval_loops)
-        arm_names.append(arm)
-        arm_meta[arm] = meta
-        for r in rows:
-            conditions[r["id"]][arm] = conds[r["id"]]
+        # Standard eval (optionally skipped when --quantize-only is set for a quantized arm)
+        skip_bf16 = bool(getattr(args, "quantize_only", False) and arm in args.quantize_arms and args.quant_methods)
+        if not skip_bf16:
+            conds, meta = _encode_student_for_rows(rows, arm_dir, num_loops=args.eval_loops)
+            arm_names.append(arm)
+            arm_meta[arm] = meta
+            for r in rows:
+                conditions[r["id"]][arm] = conds[r["id"]]
 
         # Optional variable-T test-time scaling sweep on looped arms
         if args.loop_sweep and arm in args.sweep_arms:
@@ -1439,6 +1531,56 @@ def cmd_eval_arms(args) -> None:
 
     del calib_bank, dit_readout
     _cleanup_gpu()
+
+    render_settings = _build_render_settings(args)
+    arm_settings: dict[str, dict[str, Any]] | None = None
+    if getattr(args, "speed_bench", False):
+        # Expand each arm into 3 rendering profiles sharing identical precomputed text conditions!
+        expanded_arms: list[str] = []
+        arm_settings = {}
+        taylor_cfg = {
+            "steps": int(args.steps) if args.steps > 0 else 20,
+            "cfg": float(args.cfg) if args.cfg >= 0.0 else 3.0,
+            "cfg_truncation": float(args.cfg_truncation) if args.cfg_truncation < 1.0 else 0.60,
+            "cfg_dyn_thresh": float(args.cfg_dyn_thresh) if args.cfg_dyn_thresh > 0.0 else 0.18,
+            "cfg_dyn_min_frac": float(args.cfg_dyn_min_frac),
+            "step_cache": args.step_cache if args.step_cache != "off" else "taylorseer",
+            "step_cache_threshold": float(args.step_cache_threshold) if args.step_cache_threshold > 0.0 else 0.045,
+            "taylor_order": int(args.taylor_order),
+            "taylor_max_skip": int(args.taylor_max_skip),
+            "taylor_warmup": int(args.taylor_warmup),
+            "dmd_repo": "",
+        }
+        dmd_cfg = {
+            "dmd_repo": str(args.dmd_repo or args.speed_bench_dmd or DEFAULT_DMD_REPO),
+            "dmd_lora_strength": float(args.dmd_lora_strength),
+            "steps": 8,
+            "cfg": 1.0,
+            "skip_negative": [],
+        }
+        stock_cfg = {
+            "steps": int(args.steps) if args.steps > 0 else 20,
+            "cfg": float(args.cfg) if args.cfg >= 0.0 else 3.0,
+            "cfg_truncation": 1.0,
+            "cfg_dyn_thresh": 0.0,
+            "step_cache": "off",
+            "dmd_repo": "",
+        }
+        for base_arm in arm_names:
+            t_arm = f"{base_arm}__taylor"
+            d_arm = f"{base_arm}__dmd8"
+            expanded_arms.extend([base_arm, t_arm, d_arm])
+            arm_settings[base_arm] = dict(stock_cfg)
+            arm_settings[t_arm] = dict(taylor_cfg)
+            arm_settings[d_arm] = dict(dmd_cfg)
+            arm_meta[t_arm] = {**arm_meta.get(base_arm, {}), "speed_profile": "taylorseer_dyncfg"}
+            arm_meta[d_arm] = {**arm_meta.get(base_arm, {}), "speed_profile": "dmd8"}
+            for r in rows:
+                c_ref = conditions[r["id"]][base_arm]
+                conditions[r["id"]][t_arm] = c_ref
+                conditions[r["id"]][d_arm] = c_ref
+        arm_names = expanded_arms
+
     write_json(eval_dir / "arm_meta.json", arm_meta)
 
     render_stats = render_jobs_batched(
@@ -1450,6 +1592,8 @@ def cmd_eval_arms(args) -> None:
         neg_cond,
         dit_batch=eff_dit,
         vae_batch=eff_vae,
+        settings=render_settings,
+        arm_settings=arm_settings,
         run_id=args.eval_name,
         verify_parity=True,
         compile_dit=args.compile,
@@ -1485,6 +1629,7 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--no-wild", action="store_true")
     p1.add_argument("--hard-wild", action="store_true", help="Include 8 hard bilingual wild prompts (h00..h07)")
     p1.add_argument("--full-256", action="store_true")
+    _add_render_accel_args(p1, with_speed_bench=False)
     p1.set_defaults(func=cmd_phase1_baseline)
 
     # 2. prepare-cache
@@ -1707,6 +1852,7 @@ def build_parser() -> argparse.ArgumentParser:
     p4.add_argument("--no-wild", action="store_true")
     p4.add_argument("--hard-wild", action="store_true", help="Include 8 hard bilingual wild prompts (h00..h07)")
     p4.add_argument("--full-256", action="store_true")
+    _add_render_accel_args(p4, with_speed_bench=True)
     p4.set_defaults(func=cmd_eval_arms)
 
     return p

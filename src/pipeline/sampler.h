@@ -44,6 +44,12 @@ struct Guidance {
   // CFG truncation (P6b, pipeline/accel/accel.h; lossy): the steps with step / num_steps >= cfg_truncation run the cond
   // row alone (no uncond and no SLG row) and sample with the cond prediction. 1 = off.
   double cfg_truncation = 1.0;
+  // Dynamic CFG truncation (0 = off): once step / num_steps >= cfg_dyn_min_frac, drop negative/SLG branches as soon as
+  // ||v_cond - v_uncond||_2 / ||v_cond||_2 falls below cfg_dyn_thresh.
+  double cfg_dyn_thresh = 0.0;
+  double cfg_dyn_min_frac = 0.45;
+  // Optional output counter incremented for each step whose CFG branch was truncated (static or dynamic).
+  int* cfg_truncated_steps_out = nullptr;
   // Vision references guided against the prompt without them (pipeline.h Request::VisionReferences): with vision_plain
   // the cond prediction is plain + w * (cond - plain), w = vision_weight for vision_start <= step / num_steps <
   // vision_stop, else 0. One row when w is 0 (the plain prompt) or 1 (the cond prompt), both rows otherwise.

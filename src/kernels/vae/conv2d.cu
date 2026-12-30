@@ -166,7 +166,11 @@ void conv2d(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor* 
       return;
     }
 #endif
-    kernels::sm75::vae_conv2d(x, w, bias, residual, y, stream);
+    if (kernels::sm75::vae_use_fp16tc(x, w)) {
+      kernels::sm75::vae_conv2d_fp16tc(x, w, bias, residual, y, stream);
+    } else {
+      kernels::sm75::vae_conv2d(x, w, bias, residual, y, stream);
+    }
     return;
   }
   dispatch(s, x.dtype, [&]<typename Cfg>() { run<Cfg>(s, x, w, bias, residual, y, workspace, workspace_bytes, stream); });

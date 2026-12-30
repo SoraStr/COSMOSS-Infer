@@ -54,7 +54,8 @@ constexpr const char* kUsage =
     "                           [--lora-strict] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
     "                           [--init-image <png|jpg> [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]]\n"
     "                           [--hires <W>x<H>|<scale> [--hires-strength X] [--hires-steps N]]\n"
-    "                           [--cfg-truncation X] [--step-cache off|fbcache] [--step-cache-threshold X]\n"
+    "                           [--cfg-truncation X] [--cfg-dyn-thresh X] [--cfg-dyn-min-frac X]\n"
+    "                           [--step-cache off|fbcache|taylorseer] [--step-cache-threshold X]\n"
     "                           [--control <file> [--control-scale S] [--control-image <kind>=<png|jpg>\n"
     "                            [--control-strength X] [--control-start X] [--control-end X]]...]\n"
     "                           [--reference <png|jpg>]... [--reference-max-edge N]\n"
@@ -101,10 +102,12 @@ constexpr const char* kUsage =
     "Lossy accelerators (off by default; they change the image): --cfg-truncation X (0..1, default 1 =\n"
     "off) drops the negative branch for the steps from X * steps on, counting the steps each pass runs (img2img and the\n"
     "hires pass: their strength-cropped steps); multistep samplers carry one guided step into the first unguided one.\n"
-    "--step-cache fbcache reuses the DiT's blocks 1..41 from the last full DiT call while block 0's output residual changed\n"
-    "by less than --step-cache-threshold (relative L1; default 0.02 on the base model, 0.03 on the SFT model and its\n"
-    "derived files; 0.05-0.08 are faster but may change the composition, the base model's from 0.03).\n"
-    "--params may carry \"cfg_truncation\", \"step_cache\" and \"step_cache_threshold\".\n"
+    "--step-cache fbcache|taylorseer skips DiT blocks 1..41 while block 0's output residual changed by less than\n"
+    "--step-cache-threshold (relative L1). fbcache reuses the last residual (default 0.02 base, 0.03 SFT); taylorseer\n"
+    "extrapolates it with a 2nd-order Newton polynomial over the last 3 full calls (default 0.045 base, 0.06 SFT).\n"
+    "--cfg-dyn-thresh X (0 = off; e.g. 0.18) dynamically drops CFG once ||v_cond - v_uncond|| / ||v_cond|| < X after\n"
+    "--cfg-dyn-min-frac (default 0.45). --params may carry \"cfg_truncation\", \"cfg_dyn_thresh\", \"cfg_dyn_min_frac\",\n"
+    "\"step_cache\" and \"step_cache_threshold\".\n"
     "--control loads a control adapter (a LoRA with a widened DiT input embedder, e.g. the MOSS-Image color/depth\n"
     "control); --control-scale sets its LoRA strength (default 1). Each --control-image gives one input of the\n"
     "adapter's kinds (e.g. color=map.png, depth=depth.png: near = white), brought to the output size with --resize and\n"
@@ -495,6 +498,8 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--hires-strength") req.hires.strength = to_double(f, v);
       else if (f == "--hires-steps") req.hires.steps = to_int32(f, v);
       else if (f == "--cfg-truncation") req.accel.cfg_truncation = to_double(f, v);
+      else if (f == "--cfg-dyn-thresh") req.accel.cfg_dyn_thresh = to_double(f, v);
+      else if (f == "--cfg-dyn-min-frac") req.accel.cfg_dyn_min_frac = to_double(f, v);
       else if (f == "--step-cache") req.accel.step_cache = pipeline::accel::parse_step_cache(v);
       else if (f == "--step-cache-threshold") req.accel.step_cache_threshold = to_double(f, v);
       else if (f == "--quiet") quiet = true;
@@ -528,9 +533,9 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   }
   // Accelerator settings that do nothing (from flags or --params, after the distill defaults).
   if ((given("--step-cache-threshold") || in_params("step_cache_threshold")) && !req.accel.step_cache_on()) {
-    std::fprintf(stderr, "warning: the step-cache threshold has no effect without --step-cache fbcache\n");
+    std::fprintf(stderr, "warning: the step-cache threshold has no effect without --step-cache fbcache|taylorseer\n");
   }
-  if (req.accel.cfg_truncation < 1.0 && req.cfg == 1.0) {
+  if ((req.accel.cfg_truncation < 1.0 || req.accel.cfg_dyn_thresh > 0.0) && req.cfg == 1.0) {
     std::fprintf(stderr, "warning: CFG truncation has no effect without CFG (cfg 1)\n");
   }
   if ((params.empty() && !have_prompt) || req.model.empty() || (!check && out_png.empty() && out_latent.empty())) {

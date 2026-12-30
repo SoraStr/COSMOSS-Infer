@@ -114,6 +114,7 @@ inline constexpr Name<mi_te_host_pin> kTeHostPinNames[] = {
 inline constexpr Name<mi_step_cache> kStepCacheNames[] = {
     {"off", MI_STEP_CACHE_OFF},
     {"fbcache", MI_STEP_CACHE_FBCACHE},
+    {"taylorseer", MI_STEP_CACHE_TAYLORSEER},
 };
 
 // lora::placement_name()'s spellings.

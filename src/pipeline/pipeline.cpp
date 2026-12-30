@@ -628,6 +628,8 @@ Request request_from_parameters(const json::Value& doc) {
   integer("hires_steps", r.hires.steps);
   // P6b accelerators (engine keys).
   number("cfg_truncation", r.accel.cfg_truncation);
+  number("cfg_dyn_thresh", r.accel.cfg_dyn_thresh);
+  number("cfg_dyn_min_frac", r.accel.cfg_dyn_min_frac);
   if (const json::Value* v = p.find("step_cache"); v != nullptr && !v->is_null()) {
     if (!v->is_string()) throw std::invalid_argument("step_cache must be a string.");
     r.accel.step_cache = accel::parse_step_cache(v->as_string());
@@ -712,12 +714,17 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
   }
   // P6b accelerators that changed the image.
   if (q.accel.cfg_truncation < 1.0 && q.cfg != 1.0) m.extra.emplace_back("cfg_truncation", num(q.accel.cfg_truncation));
+  if (q.accel.cfg_dyn_thresh > 0.0 && q.cfg != 1.0) {
+    m.extra.emplace_back("cfg_dyn_thresh", num(q.accel.cfg_dyn_thresh));
+    m.extra.emplace_back("cfg_dyn_min_frac", num(q.accel.cfg_dyn_min_frac));
+  }
   if (q.accel.step_cache_on()) {
     m.extra.emplace_back("step_cache", accel::step_cache_name(q.accel.step_cache));
     // What ran: the request's threshold, or the model's default the pipeline filled in.
     const double threshold = r.accel.step_cache_threshold > 0
                                  ? r.accel.step_cache_threshold
-                                 : q.accel.step_cache_threshold.value_or(accel::kDefaultFbCacheThreshold);
+                                 : q.accel.step_cache_threshold.value_or(
+                                       accel::default_step_cache_threshold(q.accel.step_cache, ""));
     m.extra.emplace_back("step_cache_threshold", num(threshold));
   }
   return m;
@@ -986,9 +993,10 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
                                    exact_when_no_q8);
     if (lora_requested) r.tier.reason += "; runtime LoRAs active";
     if (req.accel.step_cache_on()) {
-      // An unset threshold takes the model's default (0.02 on the base model, told apart by its DiT's input embedder:
-      // dit_lineage; 0.03 otherwise); one the user set stands.
-      r.accel.step_cache_threshold = req.accel.step_cache_threshold.value_or(accel::default_fbcache_threshold(src.lineage));
+      // An unset threshold takes the model's default for the selected step cache kind (fbcache: 0.02 base / 0.03 sft;
+      // taylorseer: 0.045 base / 0.06 sft); one the user set stands.
+      r.accel.step_cache_threshold =
+          req.accel.step_cache_threshold.value_or(accel::default_step_cache_threshold(req.accel.step_cache, src.lineage));
       r.accel.step_cache_threshold_source = accel::threshold_source(req.accel, src.lineage);
     }
     if (std::string w = accel::base_model_threshold_warning(req.accel, src.lineage); !w.empty()) {
@@ -1423,8 +1431,10 @@ bool Pipeline::Impl::prepare_dit(DitSource& src, const moss_dit::Residency& resi
   m.dit->set_request_route(route);
   r.block_path = block_path;
   if (block_path == moss_dit::BlockPath::kFusedGraphs && residency.streamed()) {
-    r.block_path = moss_dit::BlockPath::kFused;  // streamed blocks wait on host-driven copies: never captured
-    if (r.block_path_note.empty()) r.block_path_note = "CUDA graphs need every DiT block resident: blocks ran fused, eagerly";
+    r.block_path = kernels::sm75::turing() ? moss_dit::BlockPath::kOpByOp : moss_dit::BlockPath::kFused;
+    if (r.block_path_note.empty()) {
+      r.block_path_note = "CUDA graphs need every DiT block resident: blocks ran eagerly";
+    }
   }
   return true;
 }
@@ -1638,6 +1648,9 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   g.slg_start = req.slg_start;
   g.slg_stop = req.slg_stop;
   g.cfg_truncation = req.accel.cfg_truncation;
+  g.cfg_dyn_thresh = req.accel.cfg_dyn_thresh;
+  g.cfg_dyn_min_frac = req.accel.cfg_dyn_min_frac;
+  g.cfg_truncated_steps_out = &r.accel.cfg_truncated_steps;
   if (req.vision.guided()) {
     g.vision_plain = true;
     g.vision_weight = req.vision.weight;
@@ -1827,7 +1840,8 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     d.rows = row_lengths;
     d.loop_bytes = denoise_loop_bytes(lh, lw, sc, su, g, req.sampler, sp) +
                    (req.accel.step_cache_on()
-                        ? accel::FirstBlockCache::workspace_bytes(lh, lw, static_cast<int>(row_lengths.size()))
+                        ? accel::FirstBlockCache::workspace_bytes(lh, lw, static_cast<int>(row_lengths.size()),
+                                                                  req.accel.step_cache)
                         : 0);
     d.control_groups = ctl != nullptr ? ctl->groups() : 0;
     d.preview = static_cast<bool>(control.on_preview);
@@ -2343,7 +2357,8 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
       return !r.cancelled;
     };
     if (req.accel.step_cache_on()) {
-      step_cache.emplace(*m.arena, h, w, static_cast<int>(row_lengths.size()), r.accel.step_cache_threshold);
+      step_cache.emplace(*m.arena, h, w, static_cast<int>(row_lengths.size()), r.accel.step_cache_threshold,
+                         req.accel.step_cache);
       m.dit->set_step_cache(&*step_cache);
       step_cache_reset.dit = m.dit.get();
     }
@@ -2364,7 +2379,6 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
       r.accel.cached_calls += step_cache->reused();
       r.accel.step_cache_diffs.insert(r.accel.step_cache_diffs.end(), step_cache->diffs().begin(), step_cache->diffs().end());
     }
-    for (int i = 0; i < run; ++i) r.accel.cfg_truncated_steps += g.do_cfg() && !g.cfg_active(i, sched.num_steps());
     pass.steps_run = run;
     steps_done += run;
     r.steps_run = steps_done;

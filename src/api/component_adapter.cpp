@@ -252,7 +252,7 @@ pipeline::RunSpec to_run_spec(const mi_run_params& p, const pipeline::SessionOpt
   }
   if (!std::isfinite(p.cfg) || p.cfg < 0) throw std::invalid_argument("CFG must be a finite number >= 0.");
   // The threshold is ignored with the step cache off; with it on, Session::validate requires (0, 1].
-  const bool step_cache_on = p.step_cache == MI_STEP_CACHE_FBCACHE;  // an unknown value: to_request names it
+  const bool step_cache_on = p.step_cache == MI_STEP_CACHE_FBCACHE || p.step_cache == MI_STEP_CACHE_TAYLORSEER;  // an unknown value: to_request names it
   const double threshold = step_cache_on ? p.step_cache_threshold : 0.0;
   if (step_cache_on && !(p.step_cache_threshold > 0 && p.step_cache_threshold <= 1)) {
     throw std::invalid_argument("The step cache needs an explicit threshold in (0, 1] (step_cache_threshold).");

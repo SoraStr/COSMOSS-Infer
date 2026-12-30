@@ -278,7 +278,7 @@ struct Session::State {
 
   // The denoise phase of `sh` at H x W (denoise_stack_bytes, as Pipeline::run's denoise_need_of for sampler euler).
   std::size_t denoise_need(const Shape& sh, int H, int W, const Pipeline::Impl::CallDit& d, const control::ControlFile* ctl,
-                           bool step_cache) const {
+                           accel::StepCacheKind step_cache) const {
     const std::int64_t lh = H / 16, lw = W / 16;
     DenoiseStack ds;
     ds.height = H;
@@ -289,7 +289,9 @@ struct Session::State {
     ds.loop_bytes = sh.rows.size() * latent_bytes_of(H, W) +
                     SamplerDriver::workspace_bytes(SamplerKind::kEuler, moss_dit::kLatentChannels * lh * lw, kMaxDenoiseSteps,
                                                    moss_dit::kLatentChannels) +
-                    (step_cache ? accel::FirstBlockCache::workspace_bytes(lh, lw, static_cast<int>(sh.rows.size())) : 0);
+                    (step_cache != accel::StepCacheKind::kOff
+                         ? accel::FirstBlockCache::workspace_bytes(lh, lw, static_cast<int>(sh.rows.size()), step_cache)
+                         : 0);
     ds.control_groups = ctl != nullptr ? ctl->groups() : 0;
     ds.crops = sh.crops;
     return denoise_stack_bytes(ds, d.block_path, d.config, d.route);
@@ -301,7 +303,7 @@ struct Session::State {
                                int H, int W, const EncoderSource* encoder, std::vector<std::int64_t> te_lengths,
                                std::size_t& denoise, Result& r, std::size_t staging_growth = 0) const {
     const bool ctl_encode = models.ctl != nullptr && !request.control.images.empty();
-    denoise = denoise_need(sh, H, W, d, models.ctl, request.accel.step_cache_on());
+    denoise = denoise_need(sh, H, W, d, models.ctl, request.accel.step_cache);
     Pipeline::Impl::PlanCall pc;
     pc.height = H;
     pc.width = W;
@@ -741,7 +743,7 @@ void Session::begin_run(const RunSpec& spec) {
     m.dit->set_input_extension(nullptr);
   }
   if (spec.step_cache != accel::StepCacheKind::kOff) {
-    R.cache.emplace(arena, R.h, R.w, static_cast<int>(sh.rows.size()), r.accel.step_cache_threshold);
+    R.cache.emplace(arena, R.h, R.w, static_cast<int>(sh.rows.size()), r.accel.step_cache_threshold, spec.step_cache);
     R.cache->set_per_latent(!R.batched);  // a streamed batch decides jointly: every forward judges every row
     m.dit->set_step_cache(&*R.cache);
   } else {
