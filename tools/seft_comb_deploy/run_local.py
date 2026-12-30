@@ -100,12 +100,15 @@ def export_conditioning_pair(
     return protocol_doc
 
 
-def run_benchmark(bundle_dir: Path, num_loops: int | None = None) -> dict:
+def run_benchmark(bundle_dir: Path, num_loops: int | None = None, *, verify_sha: bool = False) -> dict:
     mx.reset_peak_memory()
     disk_bytes = sum(p.stat().st_size for p in bundle_dir.rglob("*") if p.is_file())
+    model_bytes = (bundle_dir / "model.safetensors").stat().st_size
+    embed_p = bundle_dir / "embed_table.safetensors"
+    embed_bytes = embed_p.stat().st_size if embed_p.is_file() else 0
 
     t0 = time.perf_counter()
-    enc = SeftCombMLXEncoder(bundle_dir)
+    enc = SeftCombMLXEncoder(bundle_dir, verify_sha=verify_sha)
     load_s = time.perf_counter() - t0
     active_gib = mx.get_active_memory() / 2**30
     load_peak_gib = mx.get_peak_memory() / 2**30
@@ -131,8 +134,13 @@ def run_benchmark(bundle_dir: Path, num_loops: int | None = None) -> dict:
         "bundle": str(bundle_dir),
         "arm": enc.meta.arm,
         "quant_method": enc.meta.quant_method,
+        "mixed_precision": enc.manifest.get("quantization", {}).get("mixed_precision", "none"),
+        "cpu_embed": bool(enc.manifest.get("cpu_embed")),
         "hidden_size": int(enc.manifest["text_config"]["hidden_size"]),
         "num_layers": int(enc.manifest["text_config"]["num_hidden_layers"]),
+        "gpu_model_mb": round(model_bytes / (1024 * 1024), 2),
+        "gpu_model_gib": round(model_bytes / (1024**3), 4),
+        "cpu_embed_mb": round(embed_bytes / (1024 * 1024), 2),
         "disk_mb": round(disk_bytes / (1024 * 1024), 2),
         "disk_gib": round(disk_bytes / (1024**3), 4),
         "load_s": round(load_s, 3),

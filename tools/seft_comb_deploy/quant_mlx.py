@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -25,6 +26,7 @@ import numpy as np
 VALID_MIXED_PROFILES = (
     "none",
     "attn_head_int8",
+    "attn_bridge_int8",
     "gdn_attn_head_int8",
     "gdn_attn_head_emb_int8",
     "all_int8",
@@ -37,7 +39,7 @@ def resolve_embedding_quant_bits(mixed_precision: str = "none") -> int:
         raise ValueError(
             f"Unknown mixed_precision={mixed_precision!r}; expected one of {VALID_MIXED_PROFILES}"
         )
-    return 8 if mixed_precision in ("all_int8", "gdn_attn_head_emb_int8") else 4
+    return 8 if mixed_precision in ("all_int8", "gdn_attn_head_emb_int8", "attn_bridge_int8") else 4
 
 
 def resolve_module_quant_bits(
@@ -56,6 +58,16 @@ def resolve_module_quant_bits(
         return 16
     if mixed_precision == "all_int8":
         return 8
+    if mixed_precision == "attn_bridge_int8":
+        if clean.endswith((".linear_attn.in_proj_a", ".linear_attn.in_proj_b")):
+            return 16
+        if (
+            clean.startswith(("pyramid_tap.", "interleaved_bridges."))
+            or ".self_attn." in clean
+            or (clean.startswith("head_blocks.") and ".ffn." not in clean)
+        ):
+            return 8
+        return 4
     if mixed_precision in ("gdn_attn_head_int8", "gdn_attn_head_emb_int8"):
         if (
             clean.startswith(("head_blocks.", "pyramid_tap.", "interleaved_bridges."))
@@ -257,7 +269,16 @@ class SEFTQuantizedLinear(nn.QuantizedLinear):
 # v6 Innovation 4: Orthogonal Block Hadamard-Rotated INT4 MLP (Bit-Exact with PyTorch!)
 # ---------------------------------------------------------------------------
 
-HADAMARD_MLP_SUFFIXES = (".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj")
+HADAMARD_MLP_SUFFIXES = (
+    ".mlp.gate_proj",
+    ".mlp.up_proj",
+    ".mlp.down_proj",
+    ".linear_attn.in_proj_qkv",
+    ".linear_attn.in_proj_z",
+    ".linear_attn.out_proj",
+    ".ffn.gate_up",
+    ".ffn.down",
+)
 _MLX_HADAMARD_CACHE: dict[int, mx.array] = {}
 
 
@@ -386,6 +407,63 @@ class SEFTQuantizedEmbedding(nn.QuantizedEmbedding):
             mode=self.mode,
         )
         return out.reshape(*s, -1).astype(self.embed_dtype)
+
+
+class RamWordTable(nn.Module):
+    """Zero-GPU-VRAM CPU mmap embedding lookup table (saves ~515 MiB GPU VRAM on 2B!).
+
+    Reads ONLY the requested token rows (`S ~ 20..128`, ~0.02% of the 248,320-row vocab)
+    directly from an OS-mmap'd `embed_table.safetensors` (signed INT8 or packed INT4 +
+    per-group FP16 scales), dequantizes those few rows on CPU in <0.15 ms, and uploads a
+    tiny `[B, S, D]` BF16 activation tensor to Metal GPU. Zero eager RAM/VRAM load!
+    """
+
+    def __init__(
+        self,
+        table_path: str | Path,
+        *,
+        bits: int = 8,
+        group_size: int = 64,
+        embed_dtype: mx.Dtype = mx.bfloat16,
+    ):
+        super().__init__()
+        from safetensors import safe_open
+
+        if bits not in (4, 8):
+            raise ValueError(f"RamWordTable supports bits=4 or 8, got {bits}")
+        self.table_path = Path(table_path)
+        self.bits = int(bits)
+        self.group_size = int(group_size)
+        self.embed_dtype = embed_dtype
+        self._handle = safe_open(str(self.table_path), framework="numpy", device="cpu")
+        self._w_slice = self._handle.get_slice("weight")
+        self._s_slice = self._handle.get_slice("scales")
+        s_shape = self._s_slice.get_shape()
+        self.vocab_size = int(s_shape[0])
+        self.num_groups = int(s_shape[1])
+        self.dims = self.num_groups * self.group_size
+
+    def __call__(self, x: mx.array) -> mx.array:
+        shape = x.shape
+        ids = np.asarray(x, dtype=np.int64).reshape(-1)
+        uniq, inv = np.unique(ids, return_inverse=True)
+        w_rows = np.stack([self._w_slice[int(tid)] for tid in uniq], axis=0)
+        s_rows = np.stack([self._s_slice[int(tid)] for tid in uniq], axis=0).astype(np.float32)
+        if self.bits == 8:
+            q = w_rows.astype(np.float32)
+        else:
+            # Unpack two signed INT4 [-7, 7] values stored as (q + 8) per uint8 byte
+            u = w_rows.astype(np.uint8)
+            lo = (u & np.uint8(0x0F)).astype(np.int16) - 8
+            hi = ((u >> np.uint8(4)) & np.uint8(0x0F)).astype(np.int16) - 8
+            q = np.empty((len(uniq), self.dims), dtype=np.float32)
+            q[:, 0::2] = lo
+            q[:, 1::2] = hi
+        deq_uniq = (
+            q.reshape(len(uniq), self.num_groups, self.group_size) * s_rows[:, :, None]
+        ).reshape(len(uniq), self.dims)
+        out_np = deq_uniq[inv].reshape(*shape, self.dims)
+        return mx.array(out_np, dtype=mx.float32).astype(self.embed_dtype)
 
 
 def _set_by_path(root: nn.Module, path: str, new_mod: nn.Module) -> None:

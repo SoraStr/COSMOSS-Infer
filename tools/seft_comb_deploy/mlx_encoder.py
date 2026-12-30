@@ -32,7 +32,7 @@ from mlx_lm.models import gated_delta as gd
 from mlx_lm.models.qwen3_5 import GatedDeltaNet, Qwen3_5TextModel, TextModelArgs
 from tokenizers import Tokenizer
 
-from .quant_mlx import apply_quantized_modules
+from .quant_mlx import RamWordTable, apply_quantized_modules
 
 # Exact MOSS-Image chat template (identical across Qwen3.5-0.8B, 2B, and 9B teacher)
 MOSS_PREFIX_STR = "<|im_start|>user\n"
@@ -1459,6 +1459,17 @@ class SeftCombMLXEncoder:
             self.tokenizer = Tokenizer.from_file(str(tok_path))
 
         self.model = SeftCombMLXModel(self.manifest["text_config"], self.manifest["encoder"])
+        cpu_emb = self.manifest.get("cpu_embed")
+        if isinstance(cpu_emb, dict) and cpu_emb.get("file"):
+            emb_path = self.root / str(cpu_emb["file"])
+            if not emb_path.is_file():
+                raise FileNotFoundError(f"Missing CPU embedding table: {emb_path}")
+            self.model.backbone.embed_tokens = RamWordTable(
+                emb_path,
+                bits=int(cpu_emb.get("bits", 8)),
+                group_size=int(cpu_emb.get("group_size", 64)),
+                embed_dtype=mx.bfloat16,
+            )
         qcfg = self.manifest.get("quantization") or {}
         if qcfg.get("method", "none") != "none":
             apply_quantized_modules(

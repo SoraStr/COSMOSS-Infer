@@ -1391,6 +1391,7 @@ def cmd_eval_arms(args) -> None:
             prefix_map = {
                 "none": "int4",
                 "attn_head_int8": "mixed",
+                "attn_bridge_int8": "sub1g",
                 "gdn_attn_head_int8": "gdn8",
                 "gdn_attn_head_emb_int8": "gdn8emb8",
                 "all_int8": "all8",

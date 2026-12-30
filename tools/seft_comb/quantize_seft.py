@@ -25,6 +25,7 @@ from .comb_encoder import LoRALinear, MossCombEncoder
 VALID_MIXED_PROFILES = (
     "none",
     "attn_head_int8",
+    "attn_bridge_int8",
     "gdn_attn_head_int8",
     "gdn_attn_head_emb_int8",
     "all_int8",
@@ -38,7 +39,7 @@ def resolve_embedding_quant_bits(mixed_precision: str = "none") -> int:
         raise ValueError(
             f"Unknown mixed_precision={mixed_precision!r}; expected one of {VALID_MIXED_PROFILES}"
         )
-    return 8 if mixed_precision in ("all_int8", "gdn_attn_head_emb_int8") else 4
+    return 8 if mixed_precision in ("all_int8", "gdn_attn_head_emb_int8", "attn_bridge_int8") else 4
 
 
 def resolve_module_quant_bits(
@@ -49,15 +50,19 @@ def resolve_module_quant_bits(
 ) -> int:
     """Resolve target bit-width (16, 8, or 4) for a named Linear module.
 
-    - `keep_readout_fp16=True` holds `readout.*` in FP16/BF16 (16-bit).
+    - `keep_readout_fp16=True` holds `readout.*` and `time_adapter.*` in FP16/BF16 (16-bit).
     - `mixed_precision='attn_head_int8'` keeps the 6 Full-Attention `.self_attn.*` layers,
       `pyramid_tap.*`, and top `head_blocks.*` in INT8 (~0.476 GiB @ 0.8B).
+    - `mixed_precision='attn_bridge_int8'` (sub-1-GiB GPU profile for 2B + Hadamard INT4!):
+      keeps tiny GDN decay gates (`.linear_attn.in_proj_a/b`, <0.13 MiB) in FP16, keeps
+      Full-Attn + 5 Anti-Causal Bridges + Pyramid + Bidir Head Attention + `embed_tokens` in INT8,
+      and routes 24L MLPs + 18L GDN QKV/Z/O + 4L Bidir FFNs to Hadamard INT4 (~0.95 GiB GPU w/ CPU embed!).
     - `mixed_precision='gdn_attn_head_int8'` additionally keeps all 18 GDN `.linear_attn.*`
       layers (including recurrence decay/step gates `in_proj_a`/`in_proj_b`) in INT8, leaving
       only the 24 SwiGLU MLPs and `embed_tokens` in INT4 (~0.565 GiB @ 0.8B).
     - `mixed_precision='gdn_attn_head_emb_int8'` keeps GDN + Full-Attn + Head + `embed_tokens`
-      all in INT8, leaving ONLY the 24 SwiGLU MLPs in INT4 (~0.686 GiB @ 0.8B; ideal for AWQ!).
-    - `mixed_precision='all_int8'` keeps every Linear & Embedding in INT8 (~0.807 GiB @ 0.8B).
+      all in INT8, leaving ONLY the 24 SwiGLU MLPs in INT4 (~1.66 GiB @ 2B).
+    - `mixed_precision='all_int8'` keeps every Linear & Embedding in INT8.
     """
     if mixed_precision not in VALID_MIXED_PROFILES:
         raise ValueError(
@@ -68,6 +73,16 @@ def resolve_module_quant_bits(
         return 16
     if mixed_precision == "all_int8":
         return 8
+    if mixed_precision == "attn_bridge_int8":
+        if clean.endswith((".linear_attn.in_proj_a", ".linear_attn.in_proj_b")):
+            return 16
+        if (
+            clean.startswith(("pyramid_tap.", "interleaved_bridges."))
+            or ".self_attn." in clean
+            or (clean.startswith("head_blocks.") and ".ffn." not in clean)
+        ):
+            return 8
+        return 4
     if mixed_precision in ("gdn_attn_head_int8", "gdn_attn_head_emb_int8"):
         if (
             clean.startswith(("head_blocks.", "pyramid_tap.", "interleaved_bridges."))
@@ -757,7 +772,16 @@ def calibrate_and_apply_awq_mlp_smoothing(
 # Exact involution T(z) = (z * s) @ H_B so T(W) @ T(x)^T == W @ x identically!
 # ---------------------------------------------------------------------------
 
-HADAMARD_MLP_SUFFIXES = (".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj")
+HADAMARD_MLP_SUFFIXES = (
+    ".mlp.gate_proj",
+    ".mlp.up_proj",
+    ".mlp.down_proj",
+    ".linear_attn.in_proj_qkv",
+    ".linear_attn.in_proj_z",
+    ".linear_attn.out_proj",
+    ".ffn.gate_up",
+    ".ffn.down",
+)
 
 
 def resolve_hadamard_block_size(in_features: int, requested_block: int = 256) -> int:

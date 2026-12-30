@@ -2654,6 +2654,77 @@ class TestV7AndV65(unittest.TestCase):
         ])
         self.assertEqual((a_c7.emit_plan_tokens, a_c7.use_time_adapter, a_c7.slg_skip), (True, True, [22]))
 
+    def test_sub1g_attn_bridge_int8_expanded_hadamard_routing_and_identity(self):
+        import copy
+        from seft_comb.quantize_seft import (
+            apply_fake_int4_quantization,
+            apply_hadamard_mlp_rotation,
+            resolve_embedding_quant_bits,
+            resolve_module_quant_bits,
+        )
+
+        # 1. Bit-routing audit for sub-1-GiB `attn_bridge_int8`:
+        #    FP16: readout.*, time_adapter.*, .linear_attn.in_proj_a/b
+        #    INT8: .self_attn.*, interleaved_bridges.*, pyramid_tap.*, head_blocks.*.{qkv,o_proj}, embed_tokens
+        #    INT4 (Hadamard!): .mlp.*, .linear_attn.{in_proj_qkv,in_proj_z,out_proj}, head_blocks.*.ffn.*
+        self.assertEqual(resolve_embedding_quant_bits("attn_bridge_int8"), 8)
+        for mod_name, expected in [
+            ("readout.out", 16),
+            ("time_adapter.up", 16),
+            ("backbone.layers.0.linear_attn.in_proj_a", 16),
+            ("backbone.layers.0.linear_attn.in_proj_b", 16),
+            ("backbone.layers.3.self_attn.q_proj", 8),
+            ("interleaved_bridges.3.qkv", 8),
+            ("pyramid_tap.proj", 8),
+            ("head_blocks.0.qkv", 8),
+            ("head_blocks.0.o_proj", 8),
+            ("backbone.layers.0.mlp.gate_proj", 4),
+            ("backbone.layers.0.mlp.down_proj", 4),
+            ("backbone.layers.0.linear_attn.in_proj_qkv", 4),
+            ("backbone.layers.0.linear_attn.in_proj_z", 4),
+            ("backbone.layers.0.linear_attn.out_proj", 4),
+            ("head_blocks.0.ffn.gate_up", 4),
+            ("head_blocks.0.ffn.down", 4),
+        ]:
+            self.assertEqual(
+                resolve_module_quant_bits(mod_name, mixed_precision="attn_bridge_int8"),
+                expected,
+                f"Wrong bit-width for {mod_name}",
+            )
+
+        # 2. End-to-end Hadamard rotation includes head_blocks.*.ffn.* with exact pre-quant identity!
+        torch.manual_seed(6509)
+        cfg = default_config_for_arm(
+            "v6_interleaved_bidir4",
+            dim=64,
+            out_dim=48,
+            heads=4,
+            mlp_dim=128,
+            readout_hidden=64,
+            pyramid_taps=(1, 2),
+            interleaved_layers=(0, 1, 2),
+            lora_rank=4,
+        )
+        m_a = MossCombEncoder(cfg, ToyBackbone(64, 64, 4)).eval()
+        m_b = copy.deepcopy(m_a).eval()
+        ids = torch.randint(1, 64, (2, 16))
+        mask = torch.ones(2, 16, dtype=torch.bool)
+        roles = build_role_ids(torch.tensor([16, 16]), 16)
+        with torch.no_grad():
+            p_fp = m_a(ids, mask, roles)["pred"]
+            h_stats = apply_hadamard_mlp_rotation(
+                m_b, block_size=64, group_size=64, mixed_precision="attn_bridge_int8"
+            )
+            self.assertTrue(any(".ffn.gate_up" in m for m in h_stats["rotated_modules"]))
+            self.assertTrue(any(".ffn.down" in m for m in h_stats["rotated_modules"]))
+            p_rot = m_b(ids, mask, roles)["pred"]
+            self.assertLess(float((p_fp - p_rot).abs().max()), 1e-4)
+            q_stats = apply_fake_int4_quantization(
+                m_b, method="rtn", group_size=64, mixed_precision="attn_bridge_int8"
+            )
+            self.assertGreater(q_stats["int4_layers"], 0)
+            self.assertGreater(q_stats["int8_layers"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
