@@ -210,6 +210,8 @@ mi_precision te_precision(const std::string& name) {
        {qwen35_text::Precision::kBF16, qwen35_text::Precision::kInt8, qwen35_text::Precision::kW4A8}) {
     if (name == qwen35_text::precision_name(p)) return to_precision(p);
   }
+  if (name.find("w4a8") != std::string::npos) return MI_PRECISION_W4A8;
+  if (name.find("int8") != std::string::npos) return MI_PRECISION_INT8;
   return MI_PRECISION_BF16;
 }
 

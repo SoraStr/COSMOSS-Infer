@@ -32,6 +32,7 @@
 #include "models/moss_dit/moss_dit.h"
 #include "models/moss_dit/nvfp4_support.h"
 #include "models/qwen35_text/quant_text_model.h"
+#include "models/qwen35_text/seft_comb_encoder.h"
 #include "pipeline/gguf_dit.h"
 #include "pipeline/pipeline.h"
 #include "planner/planner.h"
@@ -177,6 +178,14 @@ void inspect_dit(const weights::SafetensorsFile& header, FileInspection& r) {
 
 void inspect_text_encoder(const fs::path& path, FileInspection& r) {
   r.info.kind = MI_FILE_KIND_TEXT_ENCODER;
+  if (qwen35_text::is_seft_comb_file(path)) {
+    std::optional<qwen35_text::SeftCombModel> te;
+    if (!accepts([&] { te.emplace(path); }, r.note)) return;
+    r.info.loadable = 1;
+    r.info.precision = to_precision(te->precision());
+    r.quantization = te->precision_label();
+    return;
+  }
   std::optional<qwen35_text::QuantTextModel> te;
   if (!accepts([&] { te.emplace(path); }, r.note)) return;
   r.info.loadable = 1;

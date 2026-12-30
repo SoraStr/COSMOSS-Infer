@@ -34,6 +34,7 @@
 #include "models/lora/side_branch.h"
 #include "models/moss_dit/moss_dit.h"
 #include "models/moss_dit/nvfp4_support.h"
+#include "models/qwen35_text/seft_comb_encoder.h"
 #include "models/qwen35_text/text_encoder.h"
 #include "models/qwen35_vision/vision_encoder.h"
 #include "pipeline/embedding_cache.h"
@@ -313,8 +314,9 @@ inline std::unique_ptr<DitSource> open_dit_file(const std::filesystem::path& fil
 struct TeSource {
   std::filesystem::path path;  // the bundle's text_encoder directory, the file, or "none" when disabled
   util::FileInfo stamp;        // the file's when it was opened (file only: Impl::check_component_files)
-  const weights::ModelIndex* index = nullptr;           // the bundle's (bf16)
-  std::unique_ptr<qwen35_text::QuantTextModel> model;   // file only
+  const weights::ModelIndex* index = nullptr;              // the bundle's (bf16)
+  std::unique_ptr<qwen35_text::QuantTextModel> model;      // 9B quantized file
+  std::unique_ptr<qwen35_text::SeftCombModel> seft_comb;   // native v8.2 SEFT-COMB single-file encoder
   qwen35_text::Precision precision = qwen35_text::Precision::kBF16;
   bool disabled = false;                                // true when PipelineOptions::skip_text_encoder is set
   std::uint64_t identity = 0;
@@ -469,6 +471,7 @@ struct Pipeline::Impl {
   std::unique_ptr<runtime::DeviceArena> arena;
   // Long-lived while the arena lives (it holds a reference to it): its pinned rings and streams are set up once.
   std::unique_ptr<qwen35_text::TextEncoder> te;
+  std::unique_ptr<qwen35_text::SeftCombEncoder> seft_te;
   // Vision references: the tower of the text encoder file at vision_path (host weights; device memory per encode).
   std::unique_ptr<qwen35_vision::VisionEncoder> vision;
   std::filesystem::path vision_path;
@@ -547,6 +550,7 @@ struct Pipeline::Impl {
   }
 
   ~Impl() {
+    seft_te.reset();
     te.reset();
     encoder.reset();
     vae.reset();
@@ -723,14 +727,20 @@ struct Pipeline::Impl {
       auto t = std::make_unique<TeSource>();
       t->path = path;
       t->stamp = stamp;
-      t->model = model_file_errors(path, [&] { return std::make_unique<qwen35_text::QuantTextModel>(path); });
-      t->precision = t->model->precision();
-      // The file's identity joins its contents' (text_encoder_hash: names, shapes, size, mtime, header): a file
-      // replaced with the same size and mtime (a copy that keeps them) never serves the old file's cached embeddings.
-      Xxh64 h;
-      const std::uint64_t parts[] = {text_encoder_hash(t->model->index()), stamp.volume, stamp.id, stamp.id_high};
-      h.update(parts, sizeof parts);
-      t->identity = h.digest();
+      if (qwen35_text::is_seft_comb_file(path)) {
+        t->seft_comb = model_file_errors(path, [&] { return std::make_unique<qwen35_text::SeftCombModel>(path); });
+        t->precision = t->seft_comb->precision();
+        t->identity = t->seft_comb->identity_hash();
+      } else {
+        t->model = model_file_errors(path, [&] { return std::make_unique<qwen35_text::QuantTextModel>(path); });
+        t->precision = t->model->precision();
+        // The file's identity joins its contents' (text_encoder_hash: names, shapes, size, mtime, header): a file
+        // replaced with the same size and mtime (a copy that keeps them) never serves the old file's cached embeddings.
+        Xxh64 h;
+        const std::uint64_t parts[] = {text_encoder_hash(t->model->index()), stamp.volume, stamp.id, stamp.id_high};
+        h.update(parts, sizeof parts);
+        t->identity = h.digest();
+      }
       return t;
     });
   }
@@ -740,7 +750,8 @@ struct Pipeline::Impl {
     if (it == te_sources.end()) {
       const auto t0 = Clock::now();
       std::unique_ptr<TeSource> t = open();
-      t->numerics = qwen35_text::numerics_id(t->precision);
+      t->numerics = t->seft_comb ? qwen35_text::seft_comb_numerics_id(t->precision)
+                                 : qwen35_text::numerics_id(t->precision);
       it = te_sources.emplace(key, std::move(t)).first;
       load_s += since(t0);
     }
@@ -893,11 +904,12 @@ struct Pipeline::Impl {
   }
   std::size_t te_workspace(const TeSource& t, std::span<const std::int64_t> lengths, const qwen35_text::EncoderOptions& o) const {
     if (t.disabled) return 0;
+    if (t.seft_comb) return qwen35_text::SeftCombEncoder::workspace_bytes(*t.seft_comb, lengths);
     return t.model ? qwen35_text::TextEncoder::workspace_bytes(*t.model, lengths, o)
                    : qwen35_text::TextEncoder::workspace_bytes(*t.index, lengths, o);
   }
   static std::size_t te_host(const TeSource& t, const qwen35_text::EncoderOptions& o) {
-    if (t.disabled) return 0;
+    if (t.disabled || t.seft_comb) return 0;
     return t.model ? qwen35_text::TextEncoder::host_bytes(*t.model, o) : qwen35_text::TextEncoder::host_bytes(*t.index, o);
   }
 
@@ -916,6 +928,7 @@ struct Pipeline::Impl {
     if (dit && !park) dit_lost = dit_src;
     if (dit && park) dit_parked = dit_src;
     keep_te_host();
+    seft_te.reset();
     te.reset();
     te_src = nullptr;
     encoder.reset();
@@ -942,6 +955,7 @@ struct Pipeline::Impl {
       dit_lost = dit_src;
     }
     keep_te_host();
+    seft_te.reset();
     te.reset();
     te_src = nullptr;
     encoder.reset();
@@ -1088,6 +1102,16 @@ struct Pipeline::Impl {
   // A new encoder with a host source of the kept copy's kind adopts it; any other drops the kept copy (its RAM is not
   // planned any more).
   void ensure_te(const TeSource& t, const qwen35_text::EncoderOptions& o) {
+    if (t.seft_comb) {
+      if (seft_te && te_src == &t) return;
+      keep_te_host();
+      te.reset();
+      seft_te = std::make_unique<qwen35_text::SeftCombEncoder>(*t.seft_comb, *arena, streams.compute());
+      te_src = &t;
+      drop_te_host();
+      return;
+    }
+    seft_te.reset();
     if (te && te_src == &t) {
       const qwen35_text::EncoderOptions& cur = te->options();
       if (cur.weight_buffers == o.weight_buffers && cur.source == o.source && cur.direct_io == o.direct_io) return;

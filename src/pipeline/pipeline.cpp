@@ -50,6 +50,7 @@
 #include "util/xxh64.h"
 #include "weights/file_reader.h"
 #include "weights/model_index.h"
+#include "weights/quant/quant_codec.h"
 #include "weights/quant/quant_model.h"
 #include "weights/safetensors.h"
 #include "weights/supported_model.h"
@@ -369,8 +370,87 @@ Image reference_pixels(const Image& image, int max_edge) {
   return out;
 }
 
+Request::ExternalConditioning load_conditioning_safetensors(const std::filesystem::path& path) {
+  util::check_user_path(path, "conditioning");
+  const weights::SafetensorsFile st(path);
+  const weights::FileReader reader(path);
+  const auto read_tensor_bf16 = [&](const char* name, bool required) -> std::vector<std::uint16_t> {
+    const weights::TensorInfo* info = st.find(name);
+    if (info == nullptr) {
+      if (required) {
+        throw std::invalid_argument("conditioning file " + util::path_utf8(path) + " has no '" + name + "' tensor");
+      }
+      return {};
+    }
+    std::int64_t seq = 0;
+    if (info->shape.size() == 2 && info->shape[1] == moss_dit::kTextDim) {
+      seq = info->shape[0];
+    } else if (info->shape.size() == 3 && info->shape[0] == 1 && info->shape[2] == moss_dit::kTextDim) {
+      seq = info->shape[1];
+    } else {
+      throw std::invalid_argument("conditioning tensor '" + std::string(name) + "' must have shape [S, 4096] or [1, S, 4096]");
+    }
+    if (seq < 1 || seq > 4096) {
+      throw std::invalid_argument("conditioning tensor '" + std::string(name) + "' length " + std::to_string(seq) +
+                                  " must be in [1, 4096]");
+    }
+    const std::size_t count = static_cast<std::size_t>(seq) * static_cast<std::size_t>(moss_dit::kTextDim);
+    std::vector<std::uint16_t> out(count);
+    if (info->dtype == weights::DType::kBF16) {
+      reader.read_at(info->offset, out.data(), count * sizeof(std::uint16_t));
+      for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(quant::bf16_to_float(out[i]))) {
+          throw std::invalid_argument("conditioning tensor '" + std::string(name) + "' contains non-finite values");
+        }
+      }
+    } else if (info->dtype == weights::DType::kF32) {
+      std::vector<float> tmp(count);
+      reader.read_at(info->offset, tmp.data(), count * sizeof(float));
+      for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(tmp[i])) {
+          throw std::invalid_argument("conditioning tensor '" + std::string(name) + "' contains non-finite values");
+        }
+        out[i] = quant::float_to_bf16(tmp[i]);
+      }
+    } else {
+      throw std::invalid_argument("conditioning tensor '" + std::string(name) + "' must be BF16 or F32, got " +
+                                  weights::dtype_name(info->dtype));
+    }
+    return out;
+  };
+  Request::ExternalConditioning cond;
+  cond.source_path = path;
+  cond.positive = read_tensor_bf16("positive", true);
+  cond.negative = read_tensor_bf16("negative", false);
+  return cond;
+}
+
 void validate(const Request& r) {
-  if (tok::python_strip(r.prompt).empty()) throw std::invalid_argument("Enter a prompt.");
+  if (r.conditioning.enabled()) {
+    if (r.conditioning.positive.size() % static_cast<std::size_t>(moss_dit::kTextDim) != 0) {
+      throw std::invalid_argument("External positive conditioning size must be a multiple of 4096.");
+    }
+    const std::int64_t pos_tok = r.conditioning.positive_tokens();
+    if (pos_tok < 1 || pos_tok > 4096) {
+      throw std::invalid_argument("External positive conditioning length must be between 1 and 4096 tokens.");
+    }
+    if (!r.conditioning.negative.empty()) {
+      if (r.conditioning.negative.size() % static_cast<std::size_t>(moss_dit::kTextDim) != 0) {
+        throw std::invalid_argument("External negative conditioning size must be a multiple of 4096.");
+      }
+      const std::int64_t neg_tok = r.conditioning.negative_tokens();
+      if (neg_tok < 1 || neg_tok > 4096) {
+        throw std::invalid_argument("External negative conditioning length must be between 1 and 4096 tokens.");
+      }
+    } else if (r.cfg != 1.0) {
+      throw std::invalid_argument("External conditioning requires a 'negative' tensor when cfg != 1.0 (or pass --cfg 1.0).");
+    }
+    if (r.vision.enabled()) {
+      throw std::invalid_argument("External conditioning (--conditioning) cannot be combined with vision references.");
+    }
+  } else if (tok::python_strip(r.prompt).empty()) {
+    throw std::invalid_argument("Enter a prompt.");
+  }
   if (r.vision.images.size() > static_cast<std::size_t>(kMaxVisionImages)) {
     throw std::invalid_argument("At most " + std::to_string(kMaxVisionImages) + " vision reference images.");
   }
@@ -727,6 +807,11 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
                                        accel::default_step_cache_threshold(q.accel.step_cache, "", q.steps));
     m.extra.emplace_back("step_cache_threshold", num(threshold));
   }
+  if (q.conditioning.enabled()) {
+    m.extra.emplace_back("conditioning", q.conditioning.source_path.empty()
+                                             ? std::string("external")
+                                             : name(util::path_utf8(q.conditioning.source_path)));
+  }
   return m;
 }
 
@@ -886,7 +971,9 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   const TeSource& tes = m.te_source(b, tm.index_load_s);
   const VaeSource& vs = m.vae_source(b, tm.index_load_s);
   r.te_source = tes.disabled ? "none" : util::path_utf8(tes.path);
-  r.te_precision = tes.disabled ? "external" : qwen35_text::precision_name(tes.precision);
+  r.te_precision = tes.disabled ? "external"
+                   : tes.seft_comb ? tes.seft_comb->precision_label()
+                                   : qwen35_text::precision_name(tes.precision);
   r.vae_source = util::path_utf8(vs.path);
   r.dit_source = util::path_utf8(src.path);
   r.dit_linears = src.linears;
@@ -968,7 +1055,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   {
     // Quality tier from what is loaded, before anything heavy (its refusals throw std::invalid_argument here, ahead of
     // the LoRA files too). The lossy accelerators are an explicit speed opt-in: the tier is resolved without them.
-    const std::filesystem::path te_file = tes.model ? tes.path : std::filesystem::path();
+    const std::filesystem::path te_file = (tes.model || tes.seft_comb) ? tes.path : std::filesystem::path();
     // sm_7x: the caller's unset attention resolves to exact instead of an 8-bit default. Volta has no 8-bit attention
     // kernel; Turing's q8_fp16 (kernels/sm75/attention_q8_sm75.cu) runs when asked for, but is no faster than exact
     // there (Turing's INT8 MMA does the fp16 MMA's MACs per instruction), so it is never the default. Keyed on the
@@ -988,7 +1075,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
           "has no LoRA side-branch kernels; use tier high (INT8 ConvRot) or tier reference");
     }
     r.tier = planner::resolve_tier(m.options.tier, m.options.attention, src.precision, supported,
-                                   !tes.disabled && tes.precision != qwen35_text::Precision::kBF16,
+                                   !tes.disabled && (tes.precision != qwen35_text::Precision::kBF16 || tes.seft_comb != nullptr),
                                    src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available(),
                                    exact_when_no_q8);
     if (lora_requested) r.tier.reason += "; runtime LoRAs active";
@@ -1210,7 +1297,14 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   const int dec_h = c.decode_height, dec_w = c.decode_width;
   planner::PlanInputs in;
   in.shapes = planner::shapes_from_index(b.index, src.quant ? src.index : nullptr, src.precision,
-                                         tes.model ? &tes.model->index() : nullptr, vs.file);
+                                         tes.model ? &tes.model->index() : nullptr, vs.file,
+                                         tes.disabled || tes.seft_comb != nullptr);
+  if (tes.seft_comb) {
+    in.shapes.te_layers = tes.seft_comb->config().num_layers;
+    in.shapes.te_layer_bytes = tes.seft_comb->max_layer_bytes();
+    in.shapes.te_stream_bytes = tes.seft_comb->total_gpu_stream_bytes();
+    in.shapes.te_embed_bytes = tes.seft_comb->embed_bytes();
+  }
   in.shapes.dit_bytes = moss_dit::MossDit::persistent_bytes(*src.index);
   if (src.quant) in.shapes.dit_int8_fraction = moss_dit::int8_gemm_fraction(src.quant.get());
   if (src.quant) in.shapes.dit_int4_fraction = moss_dit::int4_gemm_fraction(src.quant.get());
@@ -1270,12 +1364,12 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   // The pristine copies of LoRA-merged modules the DiT keeps on the host (held_host_bytes takes a loaded DiT's out of
   // the baseline, so they count once).
   if (!merge_key.empty()) in.workspaces.host_buffers += moss_dit::MossDit::pristine_bytes(*m.lora_stack, src.quant.get());
-  in.caps.te_max_buffers = 2;
+  in.caps.te_max_buffers = tes.seft_comb ? 1 : 2;
   in.caps.te_ring_bytes = tes.disabled ? 0 : Impl::te_host(tes, m.te_options(tes, planner::TeResidency::kStreamed, 2, false));
-  in.caps.te_host_resident = !tes.disabled;
-  in.caps.te_host_pinned = !tes.disabled && !tes.pin_failed;
-  in.caps.te_host_pageable = !tes.disabled && !tes.model;  // a quantized encoder held in RAM is always pinned (te_options)
-  in.caps.te_quantized = !tes.disabled && tes.model != nullptr;
+  in.caps.te_host_resident = !tes.disabled && tes.seft_comb == nullptr;
+  in.caps.te_host_pinned = !tes.disabled && tes.seft_comb == nullptr && !tes.pin_failed;
+  in.caps.te_host_pageable = !tes.disabled && !tes.model && tes.seft_comb == nullptr;  // a quantized encoder held in RAM is always pinned (te_options)
+  in.caps.te_quantized = !tes.disabled && (tes.model != nullptr || tes.seft_comb != nullptr);
   in.caps.te_pin = m.options.te_host_pin;
   if (tes.pin_failed) {
     r.te_note = "pinning disabled for this text encoder after a failed pinned allocation (until "
@@ -1734,81 +1828,107 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   r.steps_scheduled = total_steps;
 
   // Tokenize (P:321-327). The negative prompt is encoded only with CFG (P:388-394).
+  // When external precomputed conditioning (`--conditioning`) is supplied, skip tokenization and the text encoder.
   auto t0 = Clock::now();
   std::vector<std::vector<std::int32_t>> seqs;
-  seqs.push_back(tok::encode_moss_prompt_report(b.tokenizer, req.prompt, static_cast<std::size_t>(req.max_sequence_length),
-                                                r.cond_token_report));
-  if (g.do_cfg()) {
-    seqs.push_back(tok::encode_moss_prompt_report(b.tokenizer, req.negative_prompt,
-                                                  static_cast<std::size_t>(req.max_sequence_length), r.uncond_token_report));
-  }
-  // Vision references: the images go through the vision tower later (with the text encoder); here they take their
-  // places in the prompt (and in the negative prompt with in_negative).
   std::vector<qwen35_vision::Prepared> vision_images;
-  std::vector<qwen35_vision::VisionPrompt> vision_prompts(seqs.size());
+  std::vector<qwen35_vision::VisionPrompt> vision_prompts;
   std::int64_t vision_patches = 0;
-  if (req.vision.enabled()) {
-    // Checked before anything is planned or loaded, so check() and preload() refuse it as generate() would.
-    if (!tes.model || !m.vision_available(tes.path)) {
-      throw std::invalid_argument("Vision references need a text encoder file that carries the vision tower (Comfy-Org's "
-                                  "qwen3.5_9b_*.safetensors as text_encoder_file).");
-    }
-    for (const auto& im : req.vision.images) {
-      // The weight guides the sampling (Guidance::vision_weight): the pictures go in as they are.
-      vision_images.push_back(qwen35_vision::prepare(*im, req.vision.max_pixels, 1.0f));
-      vision_patches += std::int64_t{vision_images.back().grid_h} * vision_images.back().grid_w;
-    }
-    const auto max_len = static_cast<std::size_t>(req.max_sequence_length);
-    vision_prompts[0] = qwen35_vision::build_prompt(b.tokenizer, req.prompt, vision_images, max_len);
-    seqs[0] = vision_prompts[0].ids;
-    if (g.do_cfg() && req.vision.in_negative) {
-      vision_prompts[1] = qwen35_vision::build_prompt(b.tokenizer, req.negative_prompt, vision_images, max_len);
-      seqs[1] = vision_prompts[1].ids;
-    }
-  }
-  // Vision guidance (weight, start, stop) also needs the prompt without the images: the last sequence.
   std::size_t plain_index = 0;  // 0: none
-  if (g.vision_plain) {
-    plain_index = seqs.size();
-    seqs.push_back(tok::encode_moss_prompt(b.tokenizer, req.prompt, static_cast<std::size_t>(req.max_sequence_length)));
-    vision_prompts.emplace_back();
-  }
-  tm.tokenize_s = since(t0);
-  const std::int64_t sc = static_cast<std::int64_t>(seqs[0].size());
-  const std::int64_t su = g.do_cfg() ? static_cast<std::int64_t>(seqs[1].size()) : 0;
-  const std::int64_t sp = plain_index != 0 ? static_cast<std::int64_t>(seqs[plain_index].size()) : 0;
-  r.cond_tokens = static_cast<int>(sc);
-  r.uncond_tokens = static_cast<int>(su);
-
-  // Embedding cache: sequences it serves skip the text encoder. Without a sampling step (denoise strength 0) nothing
-  // needs the embeddings: the text encoder does not run.
-  t0 = Clock::now();
-  std::vector<EmbeddingKey> keys(seqs.size());
-  std::vector<std::shared_ptr<const Embedding>> embeds(seqs.size());
+  std::int64_t sc = 0, su = 0, sp = 0;
+  std::vector<EmbeddingKey> keys;
+  std::vector<std::shared_ptr<const Embedding>> embeds;
   std::vector<std::size_t> missing;
-  for (std::size_t i = 0; i < seqs.size(); ++i) {
-    keys[i] = EmbeddingKey{tes.identity, tes.numerics, req.max_sequence_length, seqs[i]};
-    if (!vision_prompts[i].ids.empty()) {
-      // The placeholders are the same for any image: the key's model identity also carries the images (their grids and
-      // patches: pixels, size and weight), so each set of images has its own entries (the tokens must stay the sequence's).
-      keys[i].model_hash = qwen35_vision::images_hash(vision_images, keys[i].model_hash);
+
+  if (req.conditioning.enabled()) {
+    sc = req.conditioning.positive_tokens();
+    su = g.do_cfg() ? req.conditioning.negative_tokens() : 0;
+    auto ep = std::make_shared<Embedding>();
+    ep->hidden = moss_dit::kTextDim;
+    ep->data = req.conditioning.positive;
+    embeds.push_back(std::move(ep));
+    if (g.do_cfg()) {
+      auto en = std::make_shared<Embedding>();
+      en->hidden = moss_dit::kTextDim;
+      en->data = req.conditioning.negative;
+      embeds.push_back(std::move(en));
     }
-    if (m.cache && need_dit && !preload) embeds[i] = m.cache->find(keys[i]);  // a preload plans for a new prompt
-    if (embeds[i]) {
-      ++r.te_cache_hits;
-    } else if (need_dit) {
-      missing.push_back(i);
+    tm.tokenize_s = since(t0);
+    r.cond_tokens = static_cast<int>(sc);
+    r.uncond_tokens = static_cast<int>(su);
+    t0 = Clock::now();
+    r.te_skipped = true;
+  } else {
+    seqs.push_back(tok::encode_moss_prompt_report(b.tokenizer, req.prompt, static_cast<std::size_t>(req.max_sequence_length),
+                                                  r.cond_token_report));
+    if (g.do_cfg()) {
+      seqs.push_back(tok::encode_moss_prompt_report(b.tokenizer, req.negative_prompt,
+                                                    static_cast<std::size_t>(req.max_sequence_length), r.uncond_token_report));
     }
+    // Vision references: the images go through the vision tower later (with the text encoder); here they take their
+    // places in the prompt (and in the negative prompt with in_negative).
+    vision_prompts.resize(seqs.size());
+    if (req.vision.enabled()) {
+      // Checked before anything is planned or loaded, so check() and preload() refuse it as generate() would.
+      if (!tes.model || !m.vision_available(tes.path)) {
+        throw std::invalid_argument("Vision references need a text encoder file that carries the vision tower (Comfy-Org's "
+                                    "qwen3.5_9b_*.safetensors as text_encoder_file).");
+      }
+      for (const auto& im : req.vision.images) {
+        // The weight guides the sampling (Guidance::vision_weight): the pictures go in as they are.
+        vision_images.push_back(qwen35_vision::prepare(*im, req.vision.max_pixels, 1.0f));
+        vision_patches += std::int64_t{vision_images.back().grid_h} * vision_images.back().grid_w;
+      }
+      const auto max_len = static_cast<std::size_t>(req.max_sequence_length);
+      vision_prompts[0] = qwen35_vision::build_prompt(b.tokenizer, req.prompt, vision_images, max_len);
+      seqs[0] = vision_prompts[0].ids;
+      if (g.do_cfg() && req.vision.in_negative) {
+        vision_prompts[1] = qwen35_vision::build_prompt(b.tokenizer, req.negative_prompt, vision_images, max_len);
+        seqs[1] = vision_prompts[1].ids;
+      }
+    }
+    // Vision guidance (weight, start, stop) also needs the prompt without the images: the last sequence.
+    if (g.vision_plain) {
+      plain_index = seqs.size();
+      seqs.push_back(tok::encode_moss_prompt(b.tokenizer, req.prompt, static_cast<std::size_t>(req.max_sequence_length)));
+      vision_prompts.emplace_back();
+    }
+    tm.tokenize_s = since(t0);
+    sc = static_cast<std::int64_t>(seqs[0].size());
+    su = g.do_cfg() ? static_cast<std::int64_t>(seqs[1].size()) : 0;
+    sp = plain_index != 0 ? static_cast<std::int64_t>(seqs[plain_index].size()) : 0;
+    r.cond_tokens = static_cast<int>(sc);
+    r.uncond_tokens = static_cast<int>(su);
+
+    // Embedding cache: sequences it serves skip the text encoder. Without a sampling step (denoise strength 0) nothing
+    // needs the embeddings: the text encoder does not run.
+    t0 = Clock::now();
+    keys.resize(seqs.size());
+    embeds.resize(seqs.size());
+    for (std::size_t i = 0; i < seqs.size(); ++i) {
+      keys[i] = EmbeddingKey{tes.identity, tes.numerics, req.max_sequence_length, seqs[i]};
+      if (!vision_prompts[i].ids.empty()) {
+        // The placeholders are the same for any image: the key's model identity also carries the images (their grids and
+        // patches: pixels, size and weight), so each set of images has its own entries (the tokens must stay the sequence's).
+        keys[i].model_hash = qwen35_vision::images_hash(vision_images, keys[i].model_hash);
+      }
+      if (m.cache && need_dit && !preload) embeds[i] = m.cache->find(keys[i]);  // a preload plans for a new prompt
+      if (embeds[i]) {
+        ++r.te_cache_hits;
+      } else if (need_dit) {
+        missing.push_back(i);
+      }
+    }
+    if (tes.disabled && !missing.empty()) {
+      if (preload) {
+        missing.clear();
+      } else {
+        throw std::invalid_argument(
+            "cannot encode prompt when text_encoder_file is \"none\"; pass --conditioning <file.safetensors> or use Session + mi_conditioning_import.");
+      }
+    }
+    r.te_skipped = missing.empty();
   }
-  if (tes.disabled && !missing.empty()) {
-    if (preload) {
-      missing.clear();
-    } else {
-      throw std::invalid_argument(
-          "cannot encode prompt when text_encoder_file is \"none\"; use Session + mi_conditioning_import for external text encoders.");
-    }
-  }
-  r.te_skipped = missing.empty();
   std::vector<std::int64_t> te_lengths;
   for (const std::size_t i : missing) te_lengths.push_back(static_cast<std::int64_t>(seqs[i].size()));
 
@@ -1903,7 +2023,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   pc.decode_width = dec_w;
   pc.denoise = std::max({denoise_need, encode_need, first_decode_need});
   std::size_t embed_bytes = 0;
-  for (const auto& s : seqs) embed_bytes += s.size() * qwen35_text::kHidden * 2;
+  for (const std::int64_t s : pc.text_lengths) embed_bytes += static_cast<std::size_t>(s) * qwen35_text::kHidden * 2;
   {
     // Host buffers of the generation: embeddings, noise and latents, the final and preview images, and the image
     // work of img2img / inpainting / hires (resized images, z0, the upscaled first image).
@@ -2075,22 +2195,32 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     }
     std::vector<std::vector<std::uint16_t>> out;
     try {
-      // A host-resident copy not loaded yet: loaded here, cancellable between layer groups (encode() would load it
-      // without the flag). A pinned copy that cannot be allocated falls back to streaming from the files.
-      if (!m.load_te_host(tes, plan.te.buffers, control.cancel, r)) r.plan.explanation += "\nText encoder: " + r.te_note + ".";
-      out = m.te->encode_to_host(todo, eo);
+      if (tes.seft_comb) {
+        out = m.seft_te->encode_to_host(todo, eo.cancel);
+      } else {
+        // A host-resident copy not loaded yet: loaded here, cancellable between layer groups (encode() would load it
+        // without the flag). A pinned copy that cannot be allocated falls back to streaming from the files.
+        if (!m.load_te_host(tes, plan.te.buffers, control.cancel, r)) r.plan.explanation += "\nText encoder: " + r.te_note + ".";
+        out = m.te->encode_to_host(todo, eo);
+      }
     } catch (const qwen35_text::Cancelled&) {
       r.cancelled = true;
       tm.text_encode_s = since(t0);
       return finish();
     }
     tm.text_encode_s = since(t0);
-    const qwen35_text::EncodeStats& st = m.te->last_stats();
-    tm.te_weight_load_s = st.weight_load_s;
-    tm.te_weight_wait_s = st.weight_wait_s;
-    tm.te_compute_s = st.compute_s;
-    if (m.te->options().source == qwen35_text::WeightSource::kFile && m.learner && !m.options.direct_io) {
-      m.learner->observe_te_stream(planner::weights_cached_from_stream(st.weight_bytes, st.weight_load_s, st.weight_wait_s, r.hardware));
+    if (tes.seft_comb) {
+      tm.te_weight_load_s = m.seft_te->last_load_s();
+      tm.te_weight_wait_s = 0.0;
+      tm.te_compute_s = m.seft_te->last_compute_s();
+    } else {
+      const qwen35_text::EncodeStats& st = m.te->last_stats();
+      tm.te_weight_load_s = st.weight_load_s;
+      tm.te_weight_wait_s = st.weight_wait_s;
+      tm.te_compute_s = st.compute_s;
+      if (m.te->options().source == qwen35_text::WeightSource::kFile && m.learner && !m.options.direct_io) {
+        m.learner->observe_te_stream(planner::weights_cached_from_stream(st.weight_bytes, st.weight_load_s, st.weight_wait_s, r.hardware));
+      }
     }
     m.sample_memory();
     for (std::size_t k = 0; k < missing.size(); ++k) {

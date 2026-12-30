@@ -37,9 +37,10 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr const char* kUsage =
-    "usage: moss-infer generate (--params <parameters.json> | --prompt <text>) --model <bundle_dir>\n"
+    "usage: moss-infer generate (--params <parameters.json> | --prompt <text> | --conditioning <pair.safetensors>) --model <bundle_dir>\n"
     "                           [-o <out.png>] [--latent-out <latents.npy>] [--json-report <report.json>]\n"
-    "                           [--negative <text>] [--size <W>x<H>] [--width N] [--height N] [--steps N]\n"
+    "                           [--negative <text>] [--conditioning <file.safetensors>]\n"
+    "                           [--size <W>x<H>] [--width N] [--height N] [--steps N]\n"
     "                           [--cfg X] [--shift X] [--seed N|-1] [--skip-layers \"22\"] [--slg-layers \"\"]\n"
     "                           [--slg-scale X] [--slg-start X] [--slg-stop X] [--max-seq N] [--sampler <name>]\n"
     "                           [--scheduler moss|simple|normal|karras|exponential|beta|sgm_uniform] [--flow-multiplier X]\n"
@@ -72,8 +73,9 @@ constexpr const char* kUsage =
     "layout) instead of the bundle's, or from a GGUF file (Q8_0, Q6_K, Q5_K, Q5_1, Q5_0, Q4_K, Q4_1, Q4_0, BF16, F16),\n"
     "converted once into INT8 ConvRot (--tier high; bf16 for --tier reference from BF16 / F16 / F32 only) and kept in\n"
     "--cache-dir;\n"
-    "--te loads an INT8 ConvRot / W4A8 text encoder file (or \"none\" to skip text_encoder/ when using external conditioning), --vae a FLUX.2 VAE file (e.g. the full decoder); the tokenizer\n"
-    "and configs always come from --model. --preview rewrites a latent preview PNG (no VAE) every N steps.\n"
+    "--te loads an INT8 ConvRot / W4A8 / SEFT-COMB v8.2 text encoder file (or \"none\" to skip text_encoder/ when using external conditioning), --vae a FLUX.2 VAE file (e.g. the full decoder); the tokenizer\n"
+    "and configs always come from --model. --conditioning loads precomputed BF16/F32 [S, 4096] positive/negative\n"
+    "safetensors (e.g. from SEFT-COMB v8.2 MLX/PyTorch/OpenVINO) and skips text encoding automatically. --preview rewrites a latent preview PNG (no VAE) every N steps.\n"
     "--tier (required): reference = the DiT's bf16 GEMMs, exact attention; high = the loaded DiT's GEMMs (INT8 or bf16)\n"
     "+ 8-bit attention; turbo = an INT4 ConvRot or NVFP4 DiT (--dit) + 8-bit attention. A tier the loaded models cannot\n"
     "run is refused with the reason. For everyday use: an INT8 --dit with --tier high.\n"
@@ -338,7 +340,7 @@ int run_check(pipeline::PipelineOptions options, const pipeline::Request& req, c
 int generate_or_check(const std::vector<std::string>& args, bool check) {
   pipeline::Request req;
   pipeline::PipelineOptions options;
-  fs::path params, out_png, out_latent, report, preview_png;
+  fs::path params, out_png, out_latent, report, preview_png, conditioning_file;
   int preview_every = 1;
   std::vector<std::string> then_prompts;
   bool have_prompt = false, quiet = false, size_given = false;
@@ -394,6 +396,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--latent-out") out_latent = path_arg(v, f);
       else if (f == "--json-report") report = path_arg(v, f);
       else if (f == "--negative") req.negative_prompt = v;
+      else if (f == "--conditioning") conditioning_file = path_arg(v, f);
       else if (f == "--size") {
         size_given = true;
         const std::size_t x = v.find('x');
@@ -538,11 +541,25 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   if ((req.accel.cfg_truncation < 1.0 || req.accel.cfg_dyn_thresh > 0.0) && req.cfg == 1.0) {
     std::fprintf(stderr, "warning: CFG truncation has no effect without CFG (cfg 1)\n");
   }
-  if ((params.empty() && !have_prompt) || req.model.empty() || (!check && out_png.empty() && out_latent.empty())) {
+  if ((params.empty() && !have_prompt && conditioning_file.empty()) || req.model.empty() ||
+      (!check && out_png.empty() && out_latent.empty())) {
     std::cerr << kUsage;
     return 2;
   }
+  if (!conditioning_file.empty()) {
+    if (!then_prompts.empty()) {
+      std::cerr << "moss-infer generate: --conditioning cannot be combined with --then-prompt\n";
+      return 2;
+    }
+    if (!given("--te")) {
+      options.skip_text_encoder = true;
+      options.text_encoder_file.clear();
+    }
+  }
   try {
+    if (!conditioning_file.empty()) {
+      req.conditioning = pipeline::load_conditioning_safetensors(conditioning_file);
+    }
     // Image inputs from --params (paths relative to the parameters file), unless a flag gave them.
     const auto param_string = [&](const char* key) -> std::string {
       const json::Value* v = pobj != nullptr ? pobj->find(key) : nullptr;

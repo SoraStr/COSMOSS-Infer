@@ -51,11 +51,12 @@ struct Workspace {
 
 constexpr std::size_t align_up(std::size_t v) { return (v + 255) & ~std::size_t{255}; }
 
-std::size_t workspace_layout(std::int64_t tokens, void* base, Workspace* ws) {
+std::size_t workspace_layout(std::int64_t tokens, int num_v_heads, void* base, Workspace* ws) {
   const auto t = static_cast<std::size_t>(tokens);
+  const auto nv = static_cast<std::size_t>(num_v_heads);
   const std::size_t sizes[6] = {
-      kNumVHeads * t * kHeadDim, kNumVHeads * t * kHeadDim, kNumVHeads * t * kHeadDim,
-      kNumVHeads * t * kHeadDim, kNumVHeads * t * kChunk,   kNumVHeads * t};
+      nv * t * kHeadDim, nv * t * kHeadDim, nv * t * kHeadDim,
+      nv * t * kHeadDim, nv * t * kChunk,   nv * t};
   float** slots[6] = {&ws->u, &ws->w, &ws->qd, &ws->kd, &ws->attn, &ws->gcum};
   std::size_t off = 0;
   for (int i = 0; i < 6; ++i) {
@@ -101,13 +102,15 @@ struct PrepSmem {
   float gc[kChunk], bt[kChunk], eg[kChunk], el[kChunk];
 };
 
+template <int kNK, int kNV>
 __global__ void __launch_bounds__(kThreads) prep_kernel(const __nv_bfloat16* __restrict__ qkv, std::int64_t qkv_stride,
                                                         const float* __restrict__ g,
                                                         const __nv_bfloat16* __restrict__ beta,
                                                         const int* __restrict__ cu, std::int64_t tokens, Workspace ws) {
+  constexpr int kKD = kNK * kHeadDim;
   extern __shared__ float4 smem_raw[];
   PrepSmem& sm = *reinterpret_cast<PrepSmem*>(smem_raw);
-  const int h = blockIdx.y, kh = h / (kNumVHeads / kNumKHeads), seq = blockIdx.z;
+  const int h = blockIdx.y, kh = h / (kNV / kNK), seq = blockIdx.z;
   const int start = cu[seq], len = cu[seq + 1] - start;
   if (static_cast<int>(blockIdx.x) * kChunk >= len) return;
   const int t0 = start + static_cast<int>(blockIdx.x) * kChunk;
@@ -120,7 +123,7 @@ __global__ void __launch_bounds__(kThreads) prep_kernel(const __nv_bfloat16* __r
     if (i < n) {
       const __nv_bfloat16* row = qkv + (t0 + i) * qkv_stride + kh * kHeadDim + lane * 4;
       load4(row, qv);
-      load4(row + kKeyDim, kv);
+      load4(row + kKD, kv);
       float sq = 0.f, sk = 0.f;
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
@@ -139,8 +142,8 @@ __global__ void __launch_bounds__(kThreads) prep_kernel(const __nv_bfloat16* __r
   }
   if (tid < kChunk) {
     const bool valid = tid < n;
-    sm.bt[tid] = valid ? bf(beta[(t0 + tid) * kNumVHeads + h]) : 0.f;
-    sm.gc[tid] = valid ? g[(t0 + tid) * kNumVHeads + h] : 0.f;  // padded decay is 0 in log space
+    sm.bt[tid] = valid ? bf(beta[(t0 + tid) * kNV + h]) : 0.f;
+    sm.gc[tid] = valid ? g[(t0 + tid) * kNV + h] : 0.f;  // padded decay is 0 in log space
   }
   __syncthreads();
   if (tid == 0) {
@@ -210,7 +213,7 @@ __global__ void __launch_bounds__(kThreads) prep_kernel(const __nv_bfloat16* __r
   const bool is_u = tid < kHeadDim;
   float x[kChunk];
   if (is_u) {
-    const __nv_bfloat16* v = qkv + 2 * kKeyDim + h * kHeadDim + col;
+    const __nv_bfloat16* v = qkv + 2 * kKD + h * kHeadDim + col;
 #pragma unroll
     for (int i = 0; i < kChunk; ++i) x[i] = i < n ? bf(v[(t0 + i) * qkv_stride]) * sm.bt[i] : 0.f;
   } else {
@@ -243,6 +246,7 @@ struct StateSmem {
   float vn[kChunk][kLdV];      // v_new slice
 };
 
+template <int kNV>
 __global__ void __launch_bounds__(kThreads) state_kernel(const int* __restrict__ cu, std::int64_t tokens, Workspace ws,
                                                          __nv_bfloat16* __restrict__ out,
                                                          float* __restrict__ final_state) {
@@ -339,7 +343,7 @@ __global__ void __launch_bounds__(kThreads) state_kernel(const int* __restrict__
       __nv_bfloat16 o[4];
 #pragma unroll
       for (int e = 0; e < 4; ++e) o[e] = __float2bfloat16_rn(p[2 + i][e]);
-      *reinterpret_cast<uint2*>(out + (static_cast<std::int64_t>(t0 + row) * kNumVHeads + h) * kHeadDim + vc) =
+      *reinterpret_cast<uint2*>(out + (static_cast<std::int64_t>(t0 + row) * kNV + h) * kHeadDim + vc) =
           *reinterpret_cast<const uint2*>(o);
     }
 
@@ -362,7 +366,7 @@ __global__ void __launch_bounds__(kThreads) state_kernel(const int* __restrict__
   }
 
   if (final_state != nullptr) {
-    float* fs = final_state + (static_cast<std::int64_t>(seq) * kNumVHeads + h) * kHeadDim * kHeadDim;
+    float* fs = final_state + (static_cast<std::int64_t>(seq) * kNV + h) * kHeadDim * kHeadDim;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       *reinterpret_cast<float4*>(fs + (rg + 32 * i) * kHeadDim + vc) =
@@ -425,25 +429,27 @@ __global__ void __launch_bounds__(kHeadDim) recurrent_kernel(const __nv_bfloat16
 }
 
 void check_rule_args(const Tensor& qkv, const Tensor& g, const Tensor& beta, const Tensor& cu_seqlens,
-                     const Tensor& out, DType out_dtype, const Tensor* final_state) {
+                     const Tensor& out, DType out_dtype, const Tensor* final_state, int num_k_heads, int num_v_heads) {
+  const int conv_dim = (2 * num_k_heads + num_v_heads) * kHeadDim;
   const std::int64_t tokens = qkv.dim(0);
-  check_rows(qkv, DType::kBF16, tokens, kConvDim, "qkv");
+  check_rows(qkv, DType::kBF16, tokens, conv_dim, "qkv");
   require(qkv.stride[0] % 8 == 0, "qkv row stride must be a multiple of 8");
   check_aligned(qkv, 16, "qkv");
   check_aligned(out, 16, "out");
-  check_rows(g, DType::kF32, tokens, kNumVHeads, "g");
-  check_rows(beta, DType::kBF16, tokens, kNumVHeads, "beta");
+  check_rows(g, DType::kF32, tokens, num_v_heads, "g");
+  check_rows(beta, DType::kBF16, tokens, num_v_heads, "beta");
   require(g.is_contiguous() && beta.is_contiguous(), "g and beta must be contiguous");
   check_cu_seqlens(cu_seqlens);
   require(out.dtype == out_dtype && out.device == Device::kCUDA && out.rank == 3 && out.dim(0) == tokens &&
-              out.dim(1) == kNumVHeads && out.dim(2) == kHeadDim && out.is_contiguous(),
-          "out must be contiguous cuda [T, 32, 128] " + std::string(dtype_name(out_dtype)) + ", got " + out.describe());
+              out.dim(1) == num_v_heads && out.dim(2) == kHeadDim && out.is_contiguous(),
+          "out must be contiguous cuda [T, num_v_heads, 128] " + std::string(dtype_name(out_dtype)) + ", got " +
+              out.describe());
   if (final_state != nullptr) {
     const Tensor& fs = *final_state;
     require(fs.dtype == DType::kF32 && fs.device == Device::kCUDA && fs.rank == 4 &&
-                fs.dim(0) == cu_seqlens.dim(0) - 1 && fs.dim(1) == kNumVHeads && fs.dim(2) == kHeadDim &&
+                fs.dim(0) == cu_seqlens.dim(0) - 1 && fs.dim(1) == num_v_heads && fs.dim(2) == kHeadDim &&
                 fs.dim(3) == kHeadDim && fs.is_contiguous(),
-            "final_state must be contiguous cuda f32 [N, 32, 128, 128], got " + fs.describe());
+            "final_state must be contiguous cuda f32 [N, num_v_heads, 128, 128], got " + fs.describe());
   }
 }
 
@@ -468,18 +474,19 @@ void allow_dynamic_smem(Kernel kernel, int bytes) {
 #if MOSSINFER_HAVE_SM75
 constexpr int kSm75Cols = 64;
 
-template <typename OutT>
+template <typename OutT, int kNK, int kNV>
 __global__ void recurrent_sm75_kernel(const __nv_bfloat16* __restrict__ qkv, std::int64_t qkv_stride,
                                       const float* __restrict__ g, const __nv_bfloat16* __restrict__ beta,
                                       const int* __restrict__ cu, OutT* __restrict__ out,
                                       float* __restrict__ final_state) {
+  constexpr int kKD = kNK * kHeadDim;
   extern __shared__ float smem_sm75[];
   float* s = smem_sm75;                       // [kHeadDim][kSm75Cols], state column c
   float* sq = s + kHeadDim * kSm75Cols;       // [kHeadDim]
   float* sk = sq + kHeadDim;                  // [kHeadDim]
   float* redq = sk + kHeadDim;                // [2]
   float* redk = redq + 2;                     // [2]
-  const int h = blockIdx.x, kh = h / (kNumVHeads / kNumKHeads), seq = blockIdx.y;
+  const int h = blockIdx.x, kh = h / (kNV / kNK), seq = blockIdx.y;
   const int c = threadIdx.x;  // 0..63
   const int col = static_cast<int>(blockIdx.z) * kSm75Cols + c;
   const int lane = c & 31, warp = c >> 5;
@@ -488,8 +495,8 @@ __global__ void recurrent_sm75_kernel(const __nv_bfloat16* __restrict__ qkv, std
     const __nv_bfloat16* row = qkv + t * qkv_stride;
     const float q0 = bf(row[kh * kHeadDim + c]);
     const float q1 = bf(row[kh * kHeadDim + kSm75Cols + c]);
-    const float k0 = bf(row[kKeyDim + kh * kHeadDim + c]);
-    const float k1 = bf(row[kKeyDim + kh * kHeadDim + kSm75Cols + c]);
+    const float k0 = bf(row[kKD + kh * kHeadDim + c]);
+    const float k1 = bf(row[kKD + kh * kHeadDim + kSm75Cols + c]);
     float qq = q0 * q0 + q1 * q1, kk = k0 * k0 + k1 * k1;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -506,9 +513,9 @@ __global__ void recurrent_sm75_kernel(const __nv_bfloat16* __restrict__ qkv, std
     sq[kSm75Cols + c] = q1 * rsqrtf(qs + kNormEps) / kSqrtHeadDim;
     sk[c] = k0 * rsqrtf(ks + kNormEps);
     sk[kSm75Cols + c] = k1 * rsqrtf(ks + kNormEps);
-    const float v = bf(row[2 * kKeyDim + h * kHeadDim + col]);
+    const float v = bf(row[2 * kKD + h * kHeadDim + col]);
     __syncthreads();
-    const float decay = expf(g[t * kNumVHeads + h]), b = bf(beta[t * kNumVHeads + h]);
+    const float decay = expf(g[t * kNV + h]), b = bf(beta[t * kNV + h]);
     float kv = 0.f;
     for (int i = 0; i < kHeadDim; ++i) {
       const float sv = s[i * kSm75Cols + c] * decay;
@@ -523,32 +530,81 @@ __global__ void recurrent_sm75_kernel(const __nv_bfloat16* __restrict__ qkv, std
       o = fmaf(sv, sq[i], o);
     }
     if constexpr (std::is_same_v<OutT, float>) {
-      out[(static_cast<std::int64_t>(t) * kNumVHeads + h) * kHeadDim + col] = o;
+      out[(static_cast<std::int64_t>(t) * kNV + h) * kHeadDim + col] = o;
     } else {
-      out[(static_cast<std::int64_t>(t) * kNumVHeads + h) * kHeadDim + col] = __float2bfloat16_rn(o);
+      out[(static_cast<std::int64_t>(t) * kNV + h) * kHeadDim + col] = __float2bfloat16_rn(o);
     }
     __syncthreads();  // sq, sk and the reductions are rewritten by the next token
   }
   if (final_state != nullptr) {
-    float* fs = final_state + (static_cast<std::int64_t>(seq) * kNumVHeads + h) * kHeadDim * kHeadDim;
+    float* fs = final_state + (static_cast<std::int64_t>(seq) * kNV + h) * kHeadDim * kHeadDim;
     for (int i = 0; i < kHeadDim; ++i) fs[i * kHeadDim + col] = s[i * kSm75Cols + c];
   }
 }
 #endif
 
+template <int kNK, int kNV>
+void launch_chunk_gated_delta_rule(const Tensor& qkv, const Tensor& g, const Tensor& beta, const Tensor& cu_seqlens,
+                                   int max_seqlen, int num_seqs, std::int64_t tokens, Workspace ws, const Tensor& out,
+                                   const Tensor* final_state, cudaStream_t stream) {
+#if MOSSINFER_HAVE_SM75
+  if (kernels::sm75::turing()
+#if MOSSINFER_HAVE_SM70
+      && !kernels::sm70::volta()  // Volta's 96 KiB fits the faster chunked rule.
+#endif
+  ) {
+    constexpr int kSm75Smem = (kHeadDim * kSm75Cols + 2 * kHeadDim + 4) * static_cast<int>(sizeof(float));
+    const dim3 grid(kNV, num_seqs, kHeadDim / kSm75Cols);
+    recurrent_sm75_kernel<__nv_bfloat16, kNK, kNV><<<grid, kSm75Cols, kSm75Smem, stream>>>(
+        qkv.ptr<__nv_bfloat16>(), qkv.stride[0], g.ptr<float>(), beta.ptr<__nv_bfloat16>(), cu_seqlens.ptr<int>(),
+        out.ptr<__nv_bfloat16>(), final_state ? final_state->ptr<float>() : nullptr);
+    MI_CUDA_CHECK_LAUNCH();
+    return;
+  }
+#endif
+
+  constexpr int kPrepSmem = sizeof(PrepSmem), kStateSmem = sizeof(StateSmem);
+  allow_dynamic_smem(prep_kernel<kNK, kNV>, kPrepSmem);
+  allow_dynamic_smem(state_kernel<kNV>, kStateSmem);
+  const dim3 prep_grid((max_seqlen + kChunk - 1) / kChunk, kNV, num_seqs);
+  prep_kernel<kNK, kNV><<<prep_grid, kThreads, kPrepSmem, stream>>>(
+      qkv.ptr<__nv_bfloat16>(), qkv.stride[0], g.ptr<float>(), beta.ptr<__nv_bfloat16>(), cu_seqlens.ptr<int>(),
+      tokens, ws);
+  MI_CUDA_CHECK_LAUNCH();
+  // state_kernel also writes the (zero) final state of empty sequences.
+  const dim3 state_grid(kHeadDim / kBV, kNV, num_seqs);
+  state_kernel<kNV><<<state_grid, kThreads, kStateSmem, stream>>>(
+      cu_seqlens.ptr<int>(), tokens, ws, out.ptr<__nv_bfloat16>(), final_state ? final_state->ptr<float>() : nullptr);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
 }  // namespace
 
 std::size_t chunk_gated_delta_rule_workspace_bytes(std::int64_t total_tokens) {
+  return chunk_gated_delta_rule_workspace_bytes(total_tokens, kNumVHeads);
+}
+
+std::size_t chunk_gated_delta_rule_workspace_bytes(std::int64_t total_tokens, int num_v_heads) {
   Workspace ws{};
-  return workspace_layout(total_tokens, nullptr, &ws);
+  return workspace_layout(total_tokens, num_v_heads, nullptr, &ws);
 }
 
 void chunk_gated_delta_rule(const Tensor& qkv, const Tensor& g, const Tensor& beta, const Tensor& cu_seqlens,
                             int max_seqlen, const Tensor& out, const Tensor* final_state, void* workspace,
                             std::size_t workspace_bytes, cudaStream_t stream) {
-  check_rule_args(qkv, g, beta, cu_seqlens, out, DType::kBF16, final_state);
+  chunk_gated_delta_rule(qkv, g, beta, cu_seqlens, max_seqlen, out, final_state, workspace, workspace_bytes,
+                         kNumKHeads, kNumVHeads, stream);
+}
+
+void chunk_gated_delta_rule(const Tensor& qkv, const Tensor& g, const Tensor& beta, const Tensor& cu_seqlens,
+                            int max_seqlen, const Tensor& out, const Tensor* final_state, void* workspace,
+                            std::size_t workspace_bytes, int num_k_heads, int num_v_heads, cudaStream_t stream) {
+  require((num_k_heads == 16 && num_v_heads == 32) || (num_k_heads == 16 && num_v_heads == 16),
+          "unsupported GDN head configuration (" + std::to_string(num_k_heads) + ", " + std::to_string(num_v_heads) +
+              "); supported: (16, 32) and (16, 16)");
+  check_rule_args(qkv, g, beta, cu_seqlens, out, DType::kBF16, final_state, num_k_heads, num_v_heads);
   const std::int64_t tokens = qkv.dim(0);
-  const std::size_t need = chunk_gated_delta_rule_workspace_bytes(tokens);
+  const std::size_t need = chunk_gated_delta_rule_workspace_bytes(tokens, num_v_heads);
   require(workspace != nullptr && workspace_bytes >= need, "workspace too small: need " + std::to_string(need) +
                                                                " bytes, got " + std::to_string(workspace_bytes));
   require(reinterpret_cast<std::uintptr_t>(workspace) % 16 == 0, "workspace must be 16-byte aligned");
@@ -560,46 +616,20 @@ void chunk_gated_delta_rule(const Tensor& qkv, const Tensor& g, const Tensor& be
     return;
   }
   Workspace ws{};
-  workspace_layout(tokens, workspace, &ws);
-
-  // sm_75: the chunked kernels need ~85 KiB of shared memory, over Turing's 64 KiB per block. The recurrent form above
-  // computes the same rule with 33 KiB; its numerics are fp32 like the chunked path's. Only an MOSSINFER_SM75 build
-  // checks (once per device, kernels::sm75::turing()); without it the probe never accepts a 7.x device.
-#if MOSSINFER_HAVE_SM75
-  if (kernels::sm75::turing()
-#if MOSSINFER_HAVE_SM70
-      && !kernels::sm70::volta()  // Volta's 96 KiB fits the faster chunked rule.
-#endif
-  ) {
-    constexpr int kSm75Smem = (kHeadDim * kSm75Cols + 2 * kHeadDim + 4) * static_cast<int>(sizeof(float));
-    const dim3 grid(kNumVHeads, num_seqs, kHeadDim / kSm75Cols);
-    recurrent_sm75_kernel<__nv_bfloat16><<<grid, kSm75Cols, kSm75Smem, stream>>>(
-        qkv.ptr<__nv_bfloat16>(), qkv.stride[0], g.ptr<float>(), beta.ptr<__nv_bfloat16>(), cu_seqlens.ptr<int>(),
-        out.ptr<__nv_bfloat16>(), final_state ? final_state->ptr<float>() : nullptr);
-    MI_CUDA_CHECK_LAUNCH();
-    return;
+  workspace_layout(tokens, num_v_heads, workspace, &ws);
+  if (num_k_heads == 16 && num_v_heads == 32) {
+    launch_chunk_gated_delta_rule<16, 32>(qkv, g, beta, cu_seqlens, max_seqlen, num_seqs, tokens, ws, out, final_state,
+                                          stream);
+  } else {
+    launch_chunk_gated_delta_rule<16, 16>(qkv, g, beta, cu_seqlens, max_seqlen, num_seqs, tokens, ws, out, final_state,
+                                          stream);
   }
-#endif
-
-  constexpr int kPrepSmem = sizeof(PrepSmem), kStateSmem = sizeof(StateSmem);
-  allow_dynamic_smem(prep_kernel, kPrepSmem);
-  allow_dynamic_smem(state_kernel, kStateSmem);
-  const dim3 prep_grid((max_seqlen + kChunk - 1) / kChunk, kNumVHeads, num_seqs);
-  prep_kernel<<<prep_grid, kThreads, kPrepSmem, stream>>>(qkv.ptr<__nv_bfloat16>(), qkv.stride[0], g.ptr<float>(),
-                                                          beta.ptr<__nv_bfloat16>(), cu_seqlens.ptr<int>(), tokens, ws);
-  MI_CUDA_CHECK_LAUNCH();
-  // state_kernel also writes the (zero) final state of empty sequences.
-  const dim3 state_grid(kHeadDim / kBV, kNumVHeads, num_seqs);
-  state_kernel<<<state_grid, kThreads, kStateSmem, stream>>>(cu_seqlens.ptr<int>(), tokens, ws,
-                                                             out.ptr<__nv_bfloat16>(),
-                                                             final_state ? final_state->ptr<float>() : nullptr);
-  MI_CUDA_CHECK_LAUNCH();
 }
 
 void recurrent_gated_delta_rule_reference(const Tensor& qkv, const Tensor& g, const Tensor& beta,
                                           const Tensor& cu_seqlens, const Tensor& out, const Tensor* final_state,
                                           cudaStream_t stream) {
-  check_rule_args(qkv, g, beta, cu_seqlens, out, DType::kF32, final_state);
+  check_rule_args(qkv, g, beta, cu_seqlens, out, DType::kF32, final_state, kNumKHeads, kNumVHeads);
   const int num_seqs = static_cast<int>(cu_seqlens.dim(0) - 1);
   constexpr int kSmem = kHeadDim * kHeadDim * sizeof(float);
   allow_dynamic_smem(recurrent_kernel, kSmem);

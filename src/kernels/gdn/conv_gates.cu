@@ -24,12 +24,12 @@ constexpr int kVec = 8;  // channels per thread (one 16-byte load)
 
 __global__ void conv1d_silu_kernel(const __nv_bfloat16* __restrict__ x, std::int64_t x_stride,
                                    const __nv_bfloat16* __restrict__ w, const int* __restrict__ cu, int num_seqs,
-                                   int tokens, __nv_bfloat16* __restrict__ y, std::int64_t y_stride) {
+                                   int tokens, int conv_dim, __nv_bfloat16* __restrict__ y, std::int64_t y_stride) {
   const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  constexpr int kGroups = kConvDim / kVec;
-  if (idx >= static_cast<std::int64_t>(tokens) * kGroups) return;
-  const int t = static_cast<int>(idx / kGroups);
-  const int c0 = static_cast<int>(idx % kGroups) * kVec;
+  const int groups = conv_dim / kVec;
+  if (idx >= static_cast<std::int64_t>(tokens) * groups) return;
+  const int t = static_cast<int>(idx / groups);
+  const int c0 = static_cast<int>(idx % groups) * kVec;
   const int start = seq_start(cu, num_seqs, t);
 
   // weight [c][k]: 8 channels x 4 taps = 32 contiguous bf16.
@@ -68,10 +68,10 @@ __global__ void conv1d_silu_kernel(const __nv_bfloat16* __restrict__ x, std::int
 __global__ void gates_kernel(const __nv_bfloat16* __restrict__ a, std::int64_t a_stride,
                              const __nv_bfloat16* __restrict__ b, std::int64_t b_stride,
                              const __nv_bfloat16* __restrict__ a_log, const __nv_bfloat16* __restrict__ dt_bias,
-                             int tokens, float* __restrict__ g, __nv_bfloat16* __restrict__ beta) {
+                             int tokens, int num_v_heads, float* __restrict__ g, __nv_bfloat16* __restrict__ beta) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= tokens * kNumVHeads) return;
-  const int t = idx / kNumVHeads, h = idx % kNumVHeads;
+  if (idx >= tokens * num_v_heads) return;
+  const int t = idx / num_v_heads, h = idx % num_v_heads;
   // b.sigmoid() on bf16: fp32 opmath 1 / (1 + exp(-b)), rounded to bf16.
   const float bv = __bfloat162float(b[t * b_stride + h]);
   beta[idx] = __float2bfloat16_rn(1.0f / (1.0f + expf(-bv)));
@@ -85,12 +85,18 @@ __global__ void gates_kernel(const __nv_bfloat16* __restrict__ a, std::int64_t a
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& cu_seqlens, const Tensor& y,
                         cudaStream_t stream) {
+  causal_conv1d_silu(x, weight, cu_seqlens, y, kConvDim, stream);
+}
+
+void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& cu_seqlens, const Tensor& y,
+                        int conv_dim, cudaStream_t stream) {
+  require(conv_dim > 0 && conv_dim % kVec == 0, "conv_dim must be a positive multiple of 8");
   const std::int64_t tokens = x.dim(0);
-  check_rows(x, DType::kBF16, tokens, kConvDim, "conv input");
-  check_rows(y, DType::kBF16, tokens, kConvDim, "conv output");
-  require(weight.dtype == DType::kBF16 && weight.device == Device::kCUDA && weight.numel() == kConvDim * kConvKernel &&
-              weight.is_contiguous(),
-          "conv weight must be contiguous cuda bf16 [8192, 4], got " + weight.describe());
+  check_rows(x, DType::kBF16, tokens, conv_dim, "conv input");
+  check_rows(y, DType::kBF16, tokens, conv_dim, "conv output");
+  require(weight.dtype == DType::kBF16 && weight.device == Device::kCUDA &&
+              weight.numel() == static_cast<std::int64_t>(conv_dim) * kConvKernel && weight.is_contiguous(),
+          "conv weight must be contiguous cuda bf16 [conv_dim, 4], got " + weight.describe());
   require(x.stride[0] % kVec == 0 && y.stride[0] % kVec == 0, "conv row strides must be multiples of 8");
   check_aligned(x, 16, "conv input");
   check_aligned(y, 16, "conv output");
@@ -101,36 +107,43 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& cu_
   // overwritten data. Compare the byte spans the two tensors cover.
   const auto span_end = [&](const Tensor& t) {
     return reinterpret_cast<std::uintptr_t>(t.data) +
-           static_cast<std::uintptr_t>((tokens - 1) * t.stride[0] + kConvDim) * sizeof(__nv_bfloat16);
+           static_cast<std::uintptr_t>((tokens - 1) * t.stride[0] + conv_dim) * sizeof(__nv_bfloat16);
   };
   require(span_end(x) <= reinterpret_cast<std::uintptr_t>(y.data) || span_end(y) <= reinterpret_cast<std::uintptr_t>(x.data),
           "conv input and output must not overlap (in-place is not supported)");
-  const std::int64_t work = tokens * (kConvDim / kVec);
+  const std::int64_t work = tokens * (conv_dim / kVec);
   constexpr int kThreads = 256;
   conv1d_silu_kernel<<<static_cast<unsigned>((work + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
       x.ptr<__nv_bfloat16>(), x.stride[0], weight.ptr<__nv_bfloat16>(), cu_seqlens.ptr<int>(),
-      static_cast<int>(cu_seqlens.dim(0) - 1), static_cast<int>(tokens), y.ptr<__nv_bfloat16>(), y.stride[0]);
+      static_cast<int>(cu_seqlens.dim(0) - 1), static_cast<int>(tokens), conv_dim, y.ptr<__nv_bfloat16>(),
+      y.stride[0]);
   MI_CUDA_CHECK_LAUNCH();
 }
 
 void gates(const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias, const Tensor& g,
            const Tensor& beta, cudaStream_t stream) {
+  gates(a, b, a_log, dt_bias, g, beta, kNumVHeads, stream);
+}
+
+void gates(const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias, const Tensor& g,
+           const Tensor& beta, int num_v_heads, cudaStream_t stream) {
+  require(num_v_heads > 0, "num_v_heads must be positive");
   const std::int64_t tokens = a.dim(0);
-  check_rows(a, DType::kBF16, tokens, kNumVHeads, "a");
-  check_rows(b, DType::kBF16, tokens, kNumVHeads, "b");
-  check_rows(g, DType::kF32, tokens, kNumVHeads, "g");
-  check_rows(beta, DType::kBF16, tokens, kNumVHeads, "beta");
+  check_rows(a, DType::kBF16, tokens, num_v_heads, "a");
+  check_rows(b, DType::kBF16, tokens, num_v_heads, "b");
+  check_rows(g, DType::kF32, tokens, num_v_heads, "g");
+  check_rows(beta, DType::kBF16, tokens, num_v_heads, "beta");
   require(g.is_contiguous() && beta.is_contiguous(), "g and beta must be contiguous");
   for (const Tensor* p : {&a_log, &dt_bias}) {
-    require(p->dtype == DType::kBF16 && p->device == Device::kCUDA && p->numel() == kNumVHeads && p->is_contiguous(),
-            "A_log / dt_bias must be contiguous cuda bf16 [32], got " + p->describe());
+    require(p->dtype == DType::kBF16 && p->device == Device::kCUDA && p->numel() == num_v_heads && p->is_contiguous(),
+            "A_log / dt_bias must be contiguous cuda bf16 [num_v_heads], got " + p->describe());
   }
   if (tokens == 0) return;
   constexpr int kThreads = 256;
-  const std::int64_t work = tokens * kNumVHeads;
+  const std::int64_t work = tokens * num_v_heads;
   gates_kernel<<<static_cast<unsigned>((work + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
       a.ptr<__nv_bfloat16>(), a.stride[0], b.ptr<__nv_bfloat16>(), b.stride[0], a_log.ptr<__nv_bfloat16>(),
-      dt_bias.ptr<__nv_bfloat16>(), static_cast<int>(tokens), g.ptr<float>(), beta.ptr<__nv_bfloat16>());
+      dt_bias.ptr<__nv_bfloat16>(), static_cast<int>(tokens), num_v_heads, g.ptr<float>(), beta.ptr<__nv_bfloat16>());
   MI_CUDA_CHECK_LAUNCH();
 }
 

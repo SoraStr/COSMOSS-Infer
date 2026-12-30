@@ -198,7 +198,8 @@ ModelShapes shapes_from_index(const weights::ModelIndex& index);
 // `dit_precision`), the text encoder's from `te_index`, the VAE's from `vae_index`; nullptr: the bundle's. `index` need
 // not hold the components given separately.
 ModelShapes shapes_from_index(const weights::ModelIndex& index, const weights::ModelIndex* dit_index, Precision dit_precision,
-                              const weights::ModelIndex* te_index = nullptr, const weights::ModelIndex* vae_index = nullptr);
+                              const weights::ModelIndex* te_index = nullptr, const weights::ModelIndex* vae_index = nullptr,
+                              bool allow_missing_te = false);
 
 // One generation as far as memory and time are concerned.
 struct RequestShape {

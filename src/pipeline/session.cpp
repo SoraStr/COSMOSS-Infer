@@ -546,15 +546,21 @@ std::vector<std::shared_ptr<const Conditioning>> Session::encode_texts(std::span
     eo.cancel = s.gate.cancel_flag();
     std::vector<std::vector<std::uint16_t>> encoded;
     try {
-      m.load_te_host(tes, plan.te.buffers, eo.cancel, r);
-      encoded = m.te->encode_to_host(todo, eo);
+      if (tes.seft_comb) {
+        encoded = m.seft_te->encode_to_host(todo, eo.cancel);
+      } else {
+        m.load_te_host(tes, plan.te.buffers, eo.cancel, r);
+        encoded = m.te->encode_to_host(todo, eo);
+      }
     } catch (const qwen35_text::Cancelled&) {
       throw SessionCancelled("the text encoder was cancelled");
     }
     r.timings.text_encode_s = since(t0);
-    const qwen35_text::EncodeStats& st = m.te->last_stats();
-    if (m.te->options().source == qwen35_text::WeightSource::kFile && m.learner && !m.options.direct_io) {
-      m.learner->observe_te_stream(planner::weights_cached_from_stream(st.weight_bytes, st.weight_load_s, st.weight_wait_s, r.hardware));
+    if (!tes.seft_comb) {
+      const qwen35_text::EncodeStats& st = m.te->last_stats();
+      if (m.te->options().source == qwen35_text::WeightSource::kFile && m.learner && !m.options.direct_io) {
+        m.learner->observe_te_stream(planner::weights_cached_from_stream(st.weight_bytes, st.weight_load_s, st.weight_wait_s, r.hardware));
+      }
     }
     if (m.learner) m.learner->end_generation();  // this call's observations committed (as a generate's end)
     for (std::size_t k = 0; k < missing.size(); ++k) {

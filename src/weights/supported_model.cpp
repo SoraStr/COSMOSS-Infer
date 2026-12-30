@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "models/qwen35_text/seft_comb_encoder.h"
 #include "util/json.h"
 #include "util/path.h"
 #include "util/regular_file.h"
@@ -484,6 +485,10 @@ void check_supported_text_encoder_file(const fs::path& file) {
 }
 
 void check_supported_text_encoder_file(const SafetensorsFile& st) {
+  if (qwen35_text::is_seft_comb_file(st)) {
+    (void)qwen35_text::parse_and_validate_seft_comb(st);
+    return;
+  }
   const fs::path& file = st.path();
   // Qwen3_5Model (`[model.]language_model.*`) and text-only (`model.*`) names alike; the importer explains the layout.
   const Names n = read_names(st.tensors(), {"model.", "language_model."}, "layers.");

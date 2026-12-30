@@ -994,10 +994,11 @@ BudgetError::BudgetError(const std::string& message, std::size_t required_arena_
       host_limit(host_limit_bytes) {}
 
 ModelShapes shapes_from_index(const weights::ModelIndex& index, const weights::ModelIndex* dit_index, Precision dit_precision,
-                              const weights::ModelIndex* te_index, const weights::ModelIndex* vae_index) {
+                              const weights::ModelIndex* te_index, const weights::ModelIndex* vae_index,
+                              bool allow_missing_te) {
   // Each component from its own index: the bundle's need not hold those given separately (weights::BuildOptions::skip).
   ModelShapes s;
-  te_shapes(te_index != nullptr ? *te_index : index, s);
+  if (!allow_missing_te || te_index != nullptr) te_shapes(te_index != nullptr ? *te_index : index, s);
   dit_shapes(dit_index != nullptr ? *dit_index : index, s);
   for (const weights::WeightGroup* g : (vae_index != nullptr ? *vae_index : index).groups_of(weights::Component::kVae)) {
     s.vae_bytes += static_cast<std::size_t>(g->total_bytes);
@@ -1006,7 +1007,7 @@ ModelShapes shapes_from_index(const weights::ModelIndex& index, const weights::M
   if (dit_index != nullptr && s.dit_blocks == 0) throw std::invalid_argument("DiT index lacks the DiT blocks");
   if (te_index != nullptr && s.te_layers == 0) throw std::invalid_argument("text-encoder index lacks the decoder layers");
   if (vae_index != nullptr && s.vae_bytes == 0) throw std::invalid_argument("VAE index lacks the decoder");
-  if (s.te_layers == 0 || s.dit_blocks == 0 || s.vae_bytes == 0) {
+  if ((!allow_missing_te && s.te_layers == 0) || s.dit_blocks == 0 || s.vae_bytes == 0) {
     throw std::invalid_argument("model index lacks the text encoder layers, the DiT blocks or the VAE decoder");
   }
   return s;

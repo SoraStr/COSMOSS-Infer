@@ -33,26 +33,35 @@ inline constexpr int kConvDim = 2 * kKeyDim + kValueDim;  // 8192 channels laid 
 inline constexpr int kConvKernel = 4;
 inline constexpr int kChunk = 64;
 
-// y = SiLU(conv(x)), causal per sequence. x: bf16 [T, 8192] (row stride may exceed 8192, a multiple of 8),
-// weight: bf16 [8192, 4] (conv1d.weight squeezed), y: bf16 [T, 8192] (row stride a multiple of 8).
+// y = SiLU(conv(x)), causal per sequence. x: bf16 [T, conv_dim] (row stride may exceed conv_dim, a multiple of 8),
+// weight: bf16 [conv_dim, 4] (conv1d.weight squeezed), y: bf16 [T, conv_dim] (row stride a multiple of 8).
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& cu_seqlens, const Tensor& y,
                         cudaStream_t stream);
+void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& cu_seqlens, const Tensor& y,
+                        int conv_dim, cudaStream_t stream);
 
 // beta = sigmoid(b) (bf16, as the reference keeps it), g = -exp(A_log) * softplus(a + dt_bias) (fp32).
-// a, b: bf16 [T, 32] (any row stride), a_log, dt_bias: bf16 [32], g: f32 [T, 32], beta: bf16 [T, 32].
+// a, b: bf16 [T, num_v_heads] (any row stride), a_log, dt_bias: bf16 [num_v_heads], g: f32 [T, num_v_heads],
+// beta: bf16 [T, num_v_heads].
 void gates(const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias, const Tensor& g,
            const Tensor& beta, cudaStream_t stream);
+void gates(const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias, const Tensor& g,
+           const Tensor& beta, int num_v_heads, cudaStream_t stream);
 
-// Scratch for chunk_gated_delta_rule over `total_tokens` tokens (fp32 intermediates, about 74 KB per token).
+// Scratch for chunk_gated_delta_rule over `total_tokens` tokens (fp32 intermediates).
 std::size_t chunk_gated_delta_rule_workspace_bytes(std::int64_t total_tokens);
+std::size_t chunk_gated_delta_rule_workspace_bytes(std::int64_t total_tokens, int num_v_heads);
 
 // Chunked gated delta rule (chunk 64, q/k L2-normalised in kernel, q scaled by 1/sqrt(128)), fp32 throughout.
-// qkv: bf16 [T, 8192] conv output (row stride a multiple of 8), g: f32 [T, 32], beta: bf16 [T, 32],
-// out: bf16 [T, 32, 128] contiguous. final_state, if non-null: f32 [N, 32, 128, 128] contiguous ([k][v] per head).
-// max_seqlen: the longest sequence (host value, sizes the grid).
+// qkv: bf16 [T, 2*num_k_heads*128 + num_v_heads*128] conv output (row stride a multiple of 8), g: f32 [T, num_v_heads],
+// beta: bf16 [T, num_v_heads], out: bf16 [T, num_v_heads, 128] contiguous.
+// Supported (num_k_heads, num_v_heads): (16, 32) [Qwen3.5-9B] and (16, 16) [Qwen3.5-2B].
 void chunk_gated_delta_rule(const Tensor& qkv, const Tensor& g, const Tensor& beta, const Tensor& cu_seqlens,
                             int max_seqlen, const Tensor& out, const Tensor* final_state, void* workspace,
                             std::size_t workspace_bytes, cudaStream_t stream);
+void chunk_gated_delta_rule(const Tensor& qkv, const Tensor& g, const Tensor& beta, const Tensor& cu_seqlens,
+                            int max_seqlen, const Tensor& out, const Tensor* final_state, void* workspace,
+                            std::size_t workspace_bytes, int num_k_heads, int num_v_heads, cudaStream_t stream);
 
 // Test oracle: the same rule computed token by token in fp32 (torch_recurrent_gated_delta_rule's order).
 // Slow (one block per head and sequence). out: f32 [T, 32, 128]; final_state as above.

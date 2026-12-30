@@ -196,6 +196,19 @@ struct Request {
     bool enabled() const { return !images.empty(); }
   } references;
 
+  // External precomputed text-encoder conditioning (`--conditioning <file.safetensors>`): BF16 [S, 4096] tensors
+  // emitted by an external encoder (e.g. SEFT-COMB v8.2 MLX / PyTorch / OpenVINO). When `positive` is non-empty,
+  // Pipeline::run skips tokenization and the text encoder completely (works with `--te none` and zero 9B weights on
+  // disk) and feeds these tensors straight to the DiT's text refiner.
+  struct ExternalConditioning {
+    std::vector<std::uint16_t> positive;  // BF16 [S_pos * 4096]
+    std::vector<std::uint16_t> negative;  // BF16 [S_neg * 4096] (required when cfg != 1.0)
+    std::filesystem::path source_path;    // informational only (metadata)
+    std::int64_t positive_tokens() const { return static_cast<std::int64_t>(positive.size()) / 4096; }
+    std::int64_t negative_tokens() const { return static_cast<std::int64_t>(negative.size()) / 4096; }
+    bool enabled() const { return !positive.empty(); }
+  } conditioning;
+
   // Vision references (MI_CAP_VISION_REFERENCES): images the text encoder's vision tower puts at the start of the
   // prompt (models/qwen35_vision), each resized to fit max_pixels (Lanczos, sides on the 32-px grid). The negative
   // prompt gets them too only with in_negative. Needs a text encoder file that carries the tower. Empty: none.
@@ -231,6 +244,11 @@ Image reference_pixels(const Image& image, int max_edge);
 
 // Throws std::invalid_argument with the official app's wording where it has one.
 void validate(const Request& request);
+
+// Reads an external conditioning safetensors file containing `positive` (required) and `negative` (optional) tensors
+// in BF16 or F32 with shape [S, 4096] or [1, S, 4096] (1 <= S <= 4096), matching `run_local.py --condition` and
+// `moss-server` conditioning_import. Validates finiteness of every value. Throws std::invalid_argument / FormatError.
+Request::ExternalConditioning load_conditioning_safetensors(const std::filesystem::path& path);
 
 // The total number of denoise steps the request runs: the first pass's schedule (the dataspace sampler's step count,
 // else the scheduler's) minus the steps its denoise strength skips when it starts from an init image, plus the hires
