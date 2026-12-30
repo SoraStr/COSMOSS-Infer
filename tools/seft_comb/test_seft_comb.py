@@ -2999,11 +2999,11 @@ class TestV7AndV65(unittest.TestCase):
         self.assertTrue(distiller.is_dmd)
         self.assertEqual(distiller.dmd_train_steps, (0, 1, 2, 3, 4, 5))
 
-        pred_h = torch.randn(2, 10, 32, requires_grad=True)
-        mask_h = torch.tensor([[1] * 9 + [0], [1] * 10], dtype=torch.bool)
+        pred_h = torch.randn(2, 14, 32, requires_grad=True)  # trailing pad > max(lens_h) exercises slice safety!
+        mask_h = torch.tensor([[1] * 9 + [0] * 5, [1] * 10 + [0] * 4], dtype=torch.bool)
         lens_h = torch.tensor([9, 10])
-        canon_y = torch.randn(2, 11, 32)
-        mask_c = torch.tensor([[1] * 8 + [0, 0, 0], [1] * 11], dtype=torch.bool)
+        canon_y = torch.randn(2, 15, 32)
+        mask_c = torch.tensor([[1] * 8 + [0] * 7, [1] * 11 + [0] * 4], dtype=torch.bool)
         lens_c = torch.tensor([8, 11])
 
         for s_idx in (0, 2):

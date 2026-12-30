@@ -1313,7 +1313,7 @@ def cmd_distill_canon(args) -> None:
     dmd_bundle: dict[str, Any] | None = None
     if dmd_repo:
         dmd_bundle = load_and_apply_dmd_bundle(
-            dit, dmd_repo, lora_strength=float(getattr(args, "dmd_lora_strength", 1.0)), device="cuda"
+            dit, dmd_repo, lora_strength=float(getattr(args, "dmd_lora_strength", 1.0))
         )
         lm = dmd_bundle.get("lora_merge", {})
         ds_steps = len(dmd_bundle.get("dataspace", {}).get("step_codes", []))

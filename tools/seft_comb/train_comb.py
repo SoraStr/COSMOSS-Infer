@@ -2360,6 +2360,14 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
         b = pred_hard_4096.shape[0]
         h_lens = [int(x) for x in hard_lengths.tolist()]
         c_lens = [int(x) for x in canon_lengths.tolist()]
+        max_h = max(h_lens)
+        max_c = max(c_lens)
+        if pred_hard_4096.shape[1] > max_h:
+            pred_hard_4096 = pred_hard_4096[:, :max_h]
+            hard_mask = hard_mask[:, :max_h]
+        if canon_y_4096.shape[1] > max_c:
+            canon_y_4096 = canon_y_4096[:, :max_c]
+            canon_mask = canon_mask[:, :max_c]
 
         if noise is None:
             noise = torch.randn(
