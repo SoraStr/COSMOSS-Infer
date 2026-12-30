@@ -365,7 +365,7 @@ def train_images_cli(args) -> dict[str, Any]:
         load_and_apply_dmd_bundle,
         load_moss_component,
         load_pinned_pipeline_module,
-        refine_text_single,
+        refine_text_once,
         sample_batch,
     )
 
@@ -480,11 +480,12 @@ def train_images_cli(args) -> dict[str, Any]:
             settings["cfg"] = 3.0
 
         ph, pw = settings["height"] // 16, settings["width"] // 16
+        dit_dtype = dit.video_embedder.weight.dtype
         with torch.no_grad():
-            ref_base = refine_text_single(dit, preview_base_cond, ph, pw)
+            ref_base = refine_text_once(dit, preview_base_cond.to(dit_dtype), ph, pw)
             spliced_prev = splice_pre_suffix(preview_base_cond, final_tokens * float(args.default_scale))
-            ref_cart = refine_text_single(dit, spliced_prev, ph, pw)
-            ref_neg = refine_text_single(dit, preview_neg_cond, ph, pw)
+            ref_cart = refine_text_once(dit, spliced_prev.to(dit_dtype), ph, pw)
+            ref_neg = refine_text_once(dit, preview_neg_cond.to(dit_dtype), ph, pw)
 
             g_noise = torch.Generator(device="cpu").manual_seed(int(args.seed))
             noise_1 = torch.randn((1, 128, ph, pw), generator=g_noise, dtype=torch.float32)
