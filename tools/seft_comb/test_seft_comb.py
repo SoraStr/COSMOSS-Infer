@@ -2950,6 +2950,106 @@ class TestV7AndV65(unittest.TestCase):
         self.assertTrue(ns_sb.speed_bench)
         self.assertTrue(ns_sb.quantize_only)
 
+    def test_step_adaptive_taylorseer_scaling_and_dmd_canon_distill(self):
+        from seft_comb.batched_render import (
+            BatchedStepCache,
+            scale_step_cache_threshold,
+        )
+        from seft_comb.colab_cli import build_parser
+        from seft_comb.train_comb import CanonicalVelocitySuperDistiller, MultiDepthDiTReadout
+
+        # 1. Step-adaptive threshold scaling: bit-identical at 50 steps, 2.5x scaled at 20 steps
+        self.assertAlmostEqual(scale_step_cache_threshold(0.045, 50), 0.045, places=6)
+        self.assertAlmostEqual(scale_step_cache_threshold(0.045, 20), 0.1125, places=6)
+        self.assertAlmostEqual(scale_step_cache_threshold(0.025, 20), 0.0625, places=6)
+        self.assertAlmostEqual(scale_step_cache_threshold(0.045, 10), 0.1125, places=6)
+        c20 = BatchedStepCache(mode="taylorseer", threshold=0.0, total_steps=20)
+        c50 = BatchedStepCache(mode="taylorseer", threshold=0.0, total_steps=50)
+        self.assertAlmostEqual(c20.threshold, 0.1125, places=6)
+        self.assertAlmostEqual(c50.threshold, 0.045, places=6)
+
+        # 2. CanonicalVelocitySuperDistiller in 8-step DataSpace DMD mode (Q-mix rollout + x0-space delta)
+        torch.manual_seed(77)
+        dit = _MiniMOSSDiT(dim=32, ffn_dim=64, heads=2, layers=3, text_dim=32, freq_dim=16, latent_c=8).eval()
+        readout = MultiDepthDiTReadout(dit, probe_layers=(0, 2)).eval()
+        dmd_bundle = {
+            "dmd_spec": "toy_dmd8",
+            "dataspace": {
+                "Q": 0.1 * torch.eye(8, dtype=torch.float32),
+                "step_codes": [950.0, 820.0, 680.0, 520.0, 360.0, 220.0, 110.0, 30.0],
+            },
+            "time_embedding": {
+                "w0": dit.time_embedding[0].weight.detach().float().clone(),
+                "b0": dit.time_embedding[0].bias.detach().float().clone(),
+                "w2": dit.time_embedding[2].weight.detach().float().clone(),
+                "b2": dit.time_embedding[2].bias.detach().float().clone(),
+                "mod_bias": dit.shared_block_modulation.bias.detach().float().clone(),
+                "head_bias": dit.video_head_modulation.bias.detach().float().clone(),
+            },
+        }
+        neg_4096 = torch.randn(4, 32)
+        distiller = CanonicalVelocitySuperDistiller(
+            dit,
+            readout,
+            neg_4096=neg_4096,
+            resolution=32,
+            checkpoint_layers=False,
+            dmd_bundle=dmd_bundle,
+        )
+        self.assertTrue(distiller.is_dmd)
+        self.assertEqual(distiller.dmd_train_steps, (0, 1, 2, 3, 4, 5))
+
+        pred_h = torch.randn(2, 10, 32, requires_grad=True)
+        mask_h = torch.tensor([[1] * 9 + [0], [1] * 10], dtype=torch.bool)
+        lens_h = torch.tensor([9, 10])
+        canon_y = torch.randn(2, 11, 32)
+        mask_c = torch.tensor([[1] * 8 + [0, 0, 0], [1] * 11], dtype=torch.bool)
+        lens_c = torch.tensor([8, 11])
+
+        for s_idx in (0, 2):
+            if pred_h.grad is not None:
+                pred_h.grad.zero_()
+            v_loss, s_loss, met = distiller.compute_canonical_loss(
+                pred_h, mask_h, lens_h, canon_y, mask_c, lens_c, t_val=0.0, dmd_step_idx=s_idx
+            )
+            self.assertTrue(torch.isfinite(v_loss))
+            self.assertTrue(torch.isfinite(s_loss))
+            self.assertAlmostEqual(met["t_val"], dmd_bundle["dataspace"]["step_codes"][s_idx], places=4)
+            (v_loss + 0.5 * s_loss).backward()
+            self.assertIsNotNone(pred_h.grad)
+            self.assertGreater(float(pred_h.grad.abs().sum()), 0.0)
+
+        # Fallback without neg_4096 still cancels raw noise z in x0 space
+        dist_no_neg = CanonicalVelocitySuperDistiller(
+            dit, readout, neg_4096=None, resolution=32, checkpoint_layers=False, dmd_bundle=dmd_bundle
+        )
+        v_loss2, s_loss2, _ = dist_no_neg.compute_canonical_loss(
+            pred_h.detach().requires_grad_(True), mask_h, lens_h, canon_y, mask_c, lens_c, t_val=0.0, dmd_step_idx=1
+        )
+        self.assertTrue(torch.isfinite(v_loss2) and torch.isfinite(s_loss2))
+
+        # 3. CLI parser round-trip for distill-canon --dmd-repo
+        parser = build_parser()
+        ns = parser.parse_args(
+            [
+                "distill-canon",
+                "--arm",
+                "v65_2b_v6_interleaved_bidir4_canon",
+                "--dmd-repo",
+                "base8",
+                "--canon-steps",
+                "400",
+                "--w-nat-vel",
+                "0.5",
+                "--auto-anchor-size",
+                "2048",
+            ]
+        )
+        self.assertEqual(ns.dmd_repo, "base8")
+        self.assertEqual(ns.canon_steps, 400)
+        self.assertAlmostEqual(ns.w_nat_vel, 0.5)
+        self.assertEqual(ns.auto_anchor_size, 2048)
+
 
 if __name__ == "__main__":
     unittest.main()

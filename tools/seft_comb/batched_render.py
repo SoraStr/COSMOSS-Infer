@@ -518,6 +518,26 @@ def load_and_apply_dmd_bundle(
 # Zero-Training DiT Step Cache: FBCache (0th-order) + TaylorSeer (2nd-order)
 # ---------------------------------------------------------------------------
 
+REFERENCE_STEP_COUNT = 50
+
+
+def scale_step_cache_threshold(
+    base_threshold: float,
+    num_steps: int,
+    ref_steps: int = REFERENCE_STEP_COUNT,
+) -> float:
+    """Scale a 50-step calibrated Block-0 L1 threshold to `num_steps`.
+
+    Under MOSS-Image flow matching (shift=5), per-step `|Δσ|` scales as `~ref_steps / num_steps`
+    (median `|Δσ|` at 20 steps is 2.73x larger than at 50 steps). Clamping the multiplier to
+    `[1.0, 2.5]` preserves 50-step defaults bit-for-bit while preventing 0% cache hits at
+    20-28 steps and avoiding runaway thresholds at very low step counts.
+    """
+    if num_steps <= 0 or num_steps >= ref_steps:
+        return float(base_threshold)
+    scale = min(2.5, float(ref_steps) / float(max(num_steps, 1)))
+    return min(0.5, round(float(base_threshold) * scale, 6))
+
 
 class BatchedStepCache:
     """Zero-training step-level DiT accelerator operating on blocks 1..41 video residual `R(k)`.
@@ -542,17 +562,20 @@ class BatchedStepCache:
         order: int = 2,
         max_skip: int = 3,
         warmup: int = 3,
+        total_steps: int = REFERENCE_STEP_COUNT,
     ) -> None:
         if mode not in ("off", "fbcache", "taylorseer"):
             raise ValueError(f"Unknown step_cache mode '{mode}' (expected off, fbcache, or taylorseer)")
         self.mode = mode
         if threshold <= 0.0:
-            self.threshold = 0.045 if mode == "taylorseer" else 0.025
+            base = 0.045 if mode == "taylorseer" else 0.025
+            self.threshold = scale_step_cache_threshold(base, int(total_steps))
         else:
             self.threshold = float(threshold)
         self.order = max(1, min(int(order), 2))
         self.max_skip = max(1, int(max_skip))
         self.warmup = max(1, int(warmup))
+        self.total_steps = int(total_steps)
         self._branches: dict[str, dict[str, Any]] = {}
         self.calls = 0
         self.reused = 0
@@ -945,12 +968,15 @@ def sample_batch(
     cfg_dyn_thresh = float(settings.get("cfg_dyn_thresh", 0.0))
     cfg_dyn_min_frac = float(settings.get("cfg_dyn_min_frac", 0.45))
 
+    raw_max_skip = int(settings.get("taylor_max_skip", 0) or 0)
+    eff_max_skip = raw_max_skip if raw_max_skip > 0 else (2 if n_steps <= 25 else 3)
     cache = BatchedStepCache(
         mode=str(settings.get("step_cache", "off")),
         threshold=float(settings.get("step_cache_threshold", 0.0)),
         order=int(settings.get("taylor_order", 2)),
-        max_skip=int(settings.get("taylor_max_skip", 3)),
+        max_skip=eff_max_skip,
         warmup=int(settings.get("taylor_warmup", 3)),
+        total_steps=n_steps,
     )
 
     x = noise_batch.to(device=device, dtype=torch.float32).clone()
@@ -1027,6 +1053,9 @@ def sample_batch(
         accel_out["dyn_cfg_steps"] = accel_out.get("dyn_cfg_steps", 0) + dyn_cfg_steps
         if cfg_ratios:
             accel_out.setdefault("cfg_ratios", []).extend(cfg_ratios)
+        finite_diffs = [d for d in cache.diffs if math.isfinite(d)]
+        if finite_diffs:
+            accel_out.setdefault("step_cache_diffs", []).extend(finite_diffs)
         accel_out["step_cache_mode"] = cache.mode
         accel_out["step_cache_threshold"] = cache.threshold if cache.enabled else 0.0
     return x.float().cpu().contiguous()
@@ -1485,6 +1514,14 @@ def render_jobs_batched(
         ratios = p_accel.pop("cfg_ratios", [])
         if ratios:
             p_accel["mean_cfg_ratio"] = round(sum(ratios) / len(ratios), 4)
+        sc_diffs = sorted(p_accel.pop("step_cache_diffs", []))
+        if sc_diffs:
+            p_accel["min_diff"] = round(sc_diffs[0], 5)
+            p_accel["p25_diff"] = round(sc_diffs[len(sc_diffs) // 4], 5)
+            p_accel["median_diff"] = round(sc_diffs[len(sc_diffs) // 2], 5)
+            p_accel["reuse_rate"] = round(
+                p_accel.get("cached_calls", 0) / max(p_accel.get("dit_calls", 1), 1), 4
+            )
         profile_stats.append(
             {
                 "profile": tag_desc,

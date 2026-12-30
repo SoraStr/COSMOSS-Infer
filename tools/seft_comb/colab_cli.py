@@ -27,6 +27,7 @@ from .batched_render import (
     DEFAULT_DMD_REPO,
     DEFAULT_SETTINGS,
     atomic_write,
+    load_and_apply_dmd_bundle,
     load_moss_component,
     load_pinned_pipeline_module,
     render_jobs_batched,
@@ -594,7 +595,8 @@ def _build_render_settings(args) -> dict[str, Any]:
         s["step_cache"] = str(getattr(args, "step_cache", "off"))
         s["step_cache_threshold"] = float(getattr(args, "step_cache_threshold", 0.0))
         s["taylor_order"] = int(getattr(args, "taylor_order", 2))
-        s["taylor_max_skip"] = int(getattr(args, "taylor_max_skip", 3))
+        raw_skip = int(getattr(args, "taylor_max_skip", 0) or 0)
+        s["taylor_max_skip"] = raw_skip if raw_skip > 0 else (2 if s["steps"] <= 25 else 3)
         s["taylor_warmup"] = int(getattr(args, "taylor_warmup", 3))
     return s
 
@@ -636,10 +638,10 @@ def _add_render_accel_args(sp: argparse.ArgumentParser, *, with_speed_bench: boo
         "--step-cache-threshold",
         type=float,
         default=0.0,
-        help="Block-0 relative L1 gate (0 -> auto: 0.025 fbcache, 0.045 taylorseer)",
+        help="Block-0 relative L1 gate (0 -> auto step-scaled from 50-step base 0.025 fbcache / 0.045 taylorseer, e.g. 0.1125 at 20 steps)",
     )
     sp.add_argument("--taylor-order", type=int, choices=[1, 2], default=2, help="TaylorSeer extrapolation order (1 or 2)")
-    sp.add_argument("--taylor-max-skip", type=int, default=3, help="Max consecutive cached/extrapolated steps")
+    sp.add_argument("--taylor-max-skip", type=int, default=0, help="Max consecutive cached steps (0 -> auto: 2 for <=25 steps, 3 otherwise)")
     sp.add_argument("--taylor-warmup", type=int, default=3, help="Initial full DiT steps before TaylorSeer may skip")
     if with_speed_bench:
         sp.add_argument(
@@ -1223,15 +1225,53 @@ def cmd_distill_vel(args) -> None:
 
 
 def cmd_distill_canon(args) -> None:
-    """v6 Innovation 5: Canonical-Prompt Latent Velocity + Suffix Super-Distillation.
+    """v6 Innovation 5 (and 8-step DMD Stage-2 alignment): Canonical-Prompt Latent Velocity + Suffix Super-Distillation.
 
-    Creates a clean comparison variant `<arm><canon_tag_suffix>` (default `_canon`) aligned
-    from tricky `p_hard` prompts directly to Qwen3.5-9B's canonical `p_canon` CFG velocity field
-    and 7-token chat suffix, anchored with 50% natural/encyclopedia batches (zero forgetting!).
+    Creates a clean comparison variant `<arm><canon_tag_suffix>` (default `_canon`, or auto `_dmd8` /
+    `_canon_dmd8` when `--dmd-repo` is set) aligned from tricky `p_hard` prompts directly to Qwen3.5-9B's
+    canonical `p_canon` velocity field and 7-token chat suffix, anchored with natural batches (plus direct
+    natural-prompt DMD velocity matching when `--dmd-repo` is active!).
     """
     cache_dir = Path(args.cache_dir)
     if not (cache_dir / "cache_meta.json").is_file():
-        raise FileNotFoundError(f"distill-canon requires natural teacher cache at {cache_dir}")
+        # Check common prebuilt local caches before auto-building a compact anchor cache
+        found_alt = None
+        for cand in (
+            Path("/content/seft-comb-cache-v65"),
+            Path("/content/seft-comb-cache-v6"),
+            Path("/content/seft-comb-cache-v5"),
+        ):
+            if (cand / "cache_meta.json").is_file():
+                found_alt = cand
+                break
+        if found_alt is not None:
+            print(f"AUTO_CACHE_FOUND: reusing natural teacher cache at {found_alt}", flush=True)
+            cache_dir = found_alt
+        elif int(getattr(args, "auto_anchor_size", 0)) > 0:
+            n_anc = int(args.auto_anchor_size)
+            print(
+                f"AUTO_BUILD_ANCHOR_CACHE: {cache_dir} missing -> building fast compact bilingual "
+                f"anchor cache ({n_anc} nat + 200 quads + 200 hard + 200 concepts)...",
+                flush=True,
+            )
+            build_or_load_teacher_cache(
+                cache_dir,
+                Path(args.drive_root),
+                max_nat_train=n_anc,
+                max_nat_dev=160,
+                num_train_quads=200,
+                num_dev_quads=40,
+                num_hard_train=200,
+                num_hard_dev=40,
+                num_concept_train=200,
+                num_concept_dev=32,
+                extract_batch=max(16, int(args.extract_batch)),
+            )
+        else:
+            raise FileNotFoundError(
+                f"distill-canon requires natural teacher cache at {cache_dir} "
+                f"(or pass --auto-anchor-size 2048 to auto-build a fast ~1-min anchor cache)"
+            )
 
     raw_dirs = args.trained_dir if isinstance(args.trained_dir, list) else [args.trained_dir]
     trained_dirs = [Path(d) for d in raw_dirs]
@@ -1265,9 +1305,24 @@ def cmd_distill_canon(args) -> None:
     nat_bank = TeacherFeatureBank(cache_dir, device=cache_dev)
     canon_bank = CanonicalPairBank(canon_cache_dir, device=cache_dev)
 
-    # Load frozen MOSS DiT ONCE (shared with MultiDepthDiTReadout)
+    # Load frozen MOSS DiT ONCE; if --dmd-repo is set, merge DMD LoRA BEFORE creating MultiDepthDiTReadout
+    # so both K/V projections AND 42-layer velocity Jacobian match the exact 8-step DataSpace DMD manifold!
     api = load_pinned_pipeline_module()
     dit = load_moss_component(api, "transformer", device="cuda").eval().requires_grad_(False)
+    dmd_repo = str(getattr(args, "dmd_repo", "") or "").strip()
+    dmd_bundle: dict[str, Any] | None = None
+    if dmd_repo:
+        dmd_bundle = load_and_apply_dmd_bundle(
+            dit, dmd_repo, lora_strength=float(getattr(args, "dmd_lora_strength", 1.0)), device="cuda"
+        )
+        lm = dmd_bundle.get("lora_merge", {})
+        ds_steps = len(dmd_bundle.get("dataspace", {}).get("step_codes", []))
+        print(
+            f"CANON_DMD_LOADED: {dmd_repo} | steps={ds_steps} | "
+            f"lora_merged={lm.get('merged_targets', 0)} ({lm.get('unmatched_count', 0)} unmatched) | "
+            f"fp32_time_emb={'time_embedding' in dmd_bundle}",
+            flush=True,
+        )
     dit_readout = MultiDepthDiTReadout(dit, probe_layers=(0, 10, 21, 31, 41)).to("cuda").eval()
 
     backbone = load_qwen_text_backbone(
@@ -1300,9 +1355,16 @@ def cmd_distill_canon(args) -> None:
         balance_lang=False,
     )
 
-    skip_neg = tuple(args.slg_skip) if args.slg_skip is not None else ((22,) if ecfg.is_v7 else ())
+    skip_neg = () if dmd_bundle is not None else (
+        tuple(args.slg_skip) if args.slg_skip is not None else ((22,) if ecfg.is_v7 else ())
+    )
     emit_plan = bool((args.emit_plan_tokens or ecfg.is_v7) and not args.no_emit_plan_tokens)
     use_time_adp = bool((args.use_time_adapter or ecfg.is_v7) and not args.no_time_adapter)
+
+    # Smart default suffix in DMD mode so `--arm ..._canon --dmd-repo base8` writes `..._canon_dmd8`
+    eff_suffix = str(args.canon_tag_suffix)
+    if dmd_bundle is not None and eff_suffix == "_canon":
+        eff_suffix = "_dmd8" if str(args.arm).endswith("_canon") else "_canon_dmd8"
 
     out_dir = Path(args.work_dir) / "trained_arms"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1318,6 +1380,8 @@ def cmd_distill_canon(args) -> None:
         skip_negative=skip_neg,
         emit_plan_tokens=emit_plan,
         use_time_adapter=use_time_adp,
+        dmd_bundle=dmd_bundle,
+        w_nat_vel=float(getattr(args, "w_nat_vel", -1.0)),
         device="cuda",
         arm_tag=args.arm,
         canon_steps=args.canon_steps,
@@ -1332,11 +1396,11 @@ def cmd_distill_canon(args) -> None:
         w_anchor_kv=args.w_anchor_kv,
         canon_grad_clip=args.canon_grad_clip,
         canon_eval_every=args.canon_eval_every,
-        canon_tag_suffix=args.canon_tag_suffix,
+        canon_tag_suffix=eff_suffix,
     )
 
     drive_ckpt = Path(args.drive_root) / "seft-comb" / "trained_arms"
-    canon_tag = f"{args.arm}{args.canon_tag_suffix}"
+    canon_tag = f"{args.arm}{eff_suffix}"
     if drive_ckpt.parent.parent.is_dir() and (out_dir / canon_tag).is_dir():
         dst_arm = drive_ckpt / canon_tag
         dst_arm.mkdir(parents=True, exist_ok=True)
@@ -1538,16 +1602,19 @@ def cmd_eval_arms(args) -> None:
         # Expand each arm into 3 rendering profiles sharing identical precomputed text conditions!
         expanded_arms: list[str] = []
         arm_settings = {}
+        sb_steps = int(args.steps) if args.steps > 0 else 20
+        sb_max_skip = int(args.taylor_max_skip) if int(args.taylor_max_skip) > 0 else (2 if sb_steps <= 25 else 3)
         taylor_cfg = {
-            "steps": int(args.steps) if args.steps > 0 else 20,
+            "steps": sb_steps,
             "cfg": float(args.cfg) if args.cfg >= 0.0 else 3.0,
             "cfg_truncation": float(args.cfg_truncation) if args.cfg_truncation < 1.0 else 0.60,
-            "cfg_dyn_thresh": float(args.cfg_dyn_thresh) if args.cfg_dyn_thresh > 0.0 else 0.18,
-            "cfg_dyn_min_frac": float(args.cfg_dyn_min_frac),
+            "cfg_dyn_thresh": float(args.cfg_dyn_thresh) if args.cfg_dyn_thresh > 0.0 else 0.16,
+            "cfg_dyn_min_frac": max(float(args.cfg_dyn_min_frac), 0.50) if args.cfg_dyn_thresh <= 0.0 else float(args.cfg_dyn_min_frac),
             "step_cache": args.step_cache if args.step_cache != "off" else "taylorseer",
-            "step_cache_threshold": float(args.step_cache_threshold) if args.step_cache_threshold > 0.0 else 0.045,
+            # 0.0 -> auto step-adaptive scaling in BatchedStepCache (e.g. 0.045 * 50/20 = 0.1125 at 20 steps!)
+            "step_cache_threshold": float(args.step_cache_threshold),
             "taylor_order": int(args.taylor_order),
-            "taylor_max_skip": int(args.taylor_max_skip),
+            "taylor_max_skip": sb_max_skip,
             "taylor_warmup": int(args.taylor_warmup),
             "dmd_repo": "",
         }
@@ -1808,6 +1875,24 @@ def build_parser() -> argparse.ArgumentParser:
     p3c.add_argument("--canon-grad-clip", type=float, default=0.5)
     p3c.add_argument("--canon-eval-every", type=int, default=100)
     p3c.add_argument("--canon-tag-suffix", default="_canon")
+    p3c.add_argument(
+        "--dmd-repo",
+        default="",
+        help="Optional 8-step DataSpace DMD repo/dir or alias ('base8'/'sft8') for CFG=1 DMD8 manifold alignment",
+    )
+    p3c.add_argument("--dmd-lora-strength", type=float, default=1.0, help="Strength for 8-step DMD lora.safetensors")
+    p3c.add_argument(
+        "--w-nat-vel",
+        type=float,
+        default=-1.0,
+        help="Weight for natural-anchor DiT velocity alignment (<0 -> auto: 0.50 in --dmd-repo mode, 0.0 in stock mode)",
+    )
+    p3c.add_argument(
+        "--auto-anchor-size",
+        type=int,
+        default=2048,
+        help="If --cache-dir is missing, auto-build a fast compact bilingual anchor cache of this size (0=require prebuilt cache)",
+    )
     p3c.add_argument("--slg-skip", type=int, nargs="*", default=None, help="v7 Innovation-4a: SLG skip layers on negative branch (auto [22] for v7_*)")
     p3c.add_argument("--emit-plan-tokens", action="store_true", help="v7 Innovation-2: emit pre-suffix <PLAN_1..4> registers directly to MOSS DiT (auto ON for v7_*)")
     p3c.add_argument("--no-emit-plan-tokens", action="store_true", help="Disable auto <PLAN_1..4> emission on v7_*")

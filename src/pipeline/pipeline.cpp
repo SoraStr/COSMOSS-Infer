@@ -724,7 +724,7 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
     const double threshold = r.accel.step_cache_threshold > 0
                                  ? r.accel.step_cache_threshold
                                  : q.accel.step_cache_threshold.value_or(
-                                       accel::default_step_cache_threshold(q.accel.step_cache, ""));
+                                       accel::default_step_cache_threshold(q.accel.step_cache, "", q.steps));
     m.extra.emplace_back("step_cache_threshold", num(threshold));
   }
   return m;
@@ -993,13 +993,14 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
                                    exact_when_no_q8);
     if (lora_requested) r.tier.reason += "; runtime LoRAs active";
     if (req.accel.step_cache_on()) {
-      // An unset threshold takes the model's default for the selected step cache kind (fbcache: 0.02 base / 0.03 sft;
-      // taylorseer: 0.045 base / 0.06 sft); one the user set stands.
-      r.accel.step_cache_threshold =
-          req.accel.step_cache_threshold.value_or(accel::default_step_cache_threshold(req.accel.step_cache, src.lineage));
+      // An unset threshold takes the model's step-scaled default for the selected step cache kind (at 50 steps:
+      // fbcache 0.02 base / 0.03 sft, taylorseer 0.045 base / 0.06 sft; scaled by clamp(50/steps, 1, 2.5) for fewer
+      // steps so 20-28 step schedules still hit the cache); one the user set stands.
+      r.accel.step_cache_threshold = req.accel.step_cache_threshold.value_or(
+          accel::default_step_cache_threshold(req.accel.step_cache, src.lineage, req.steps));
       r.accel.step_cache_threshold_source = accel::threshold_source(req.accel, src.lineage);
     }
-    if (std::string w = accel::base_model_threshold_warning(req.accel, src.lineage); !w.empty()) {
+    if (std::string w = accel::base_model_threshold_warning(req.accel, src.lineage, req.steps); !w.empty()) {
       r.accel_warnings.push_back(std::move(w));
     }
     if (req.accel.active(req.cfg != 1.0)) {

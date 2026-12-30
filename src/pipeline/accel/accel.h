@@ -71,9 +71,16 @@ inline constexpr double kBaseModelFbCacheThreshold = 0.02;
 // block-0 step deltas than 0th-order FBCache without layout drift (capped at 3 consecutive skipped calls).
 inline constexpr double kDefaultTaylorSeerThreshold = 0.06;
 inline constexpr double kBaseModelTaylorSeerThreshold = 0.045;
+// Reference step count at which the base Block-0 relative L1 thresholds above were calibrated (shift=5 flow matching).
+// Fewer steps have larger per-step |Δσ| (~50 / steps, e.g. 2.73x at 20 steps), so automatic default thresholds scale
+// linearly by clamp(50 / steps, 1.0, 2.5) to prevent 0% cache hit rate on 20-28 step schedules.
+inline constexpr int kReferenceStepCount = 50;
+// Scale a 50-step calibrated Block-0 L1 threshold to `num_steps` (identity for num_steps >= 50 or <= 0).
+double scale_step_cache_threshold(double base_threshold, int num_steps);
 // The default threshold for a DiT of `lineage` ("base", "sft" or "": pipeline.h dit_lineage).
 double default_fbcache_threshold(std::string_view lineage);
-double default_step_cache_threshold(StepCacheKind kind, std::string_view lineage);
+double default_step_cache_threshold(StepCacheKind kind, std::string_view lineage,
+                                    int num_steps = kReferenceStepCount);
 
 // Exact Lagrange/Newton extrapolation weights (w0, w1, w2) for degree <= 2 polynomial through up to 3 knots
 // `hist_steps[0..hist_len-1]` (most recent first, strictly decreasing) evaluated at `step`. Pure host helper.
@@ -115,9 +122,10 @@ struct Stats {
 // The report's words for where a run's threshold came from: "request", or "default for the <lineage> model"
 // ("unrecognized" for an empty lineage).
 std::string threshold_source(const Options& requested, std::string_view lineage);
-// A threshold the user set above kBaseModelFbCacheThreshold on the base model: the warning (empty otherwise; the
+// A threshold the user set above the base model's step-scaled safe limit: the warning (empty otherwise; the
 // threshold stands).
-std::string base_model_threshold_warning(const Options& requested, std::string_view lineage);
+std::string base_model_threshold_warning(const Options& requested, std::string_view lineage,
+                                         int num_steps = kReferenceStepCount);
 // A step cache that never reused over a whole run: the warning with what it measured (empty when it reused, was off,
 // or had fewer than 4 comparable calls: finite entries of step_cache_diffs).
 std::string never_engaged_warning(const Stats& stats);

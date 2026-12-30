@@ -2287,14 +2287,60 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
 
     Overcomes the teacher's own failure on tricky discourse phrasing (`order_flip + rows`,
     reversed anaphora) where Qwen3.5-9B drops from ~98% -> ~45%:
-      1. Anchors `x_t` and teacher CFG guidance `Δv_tea = v_DiT(x_t, t, R(p_canon)) - v_uncond`
+      1. Anchors `x_t` and teacher guidance `Δv_tea = v_DiT(x_t, t, R(p_canon)) - v_uncond`
          using the canonical explicit `named` phrasing `p_canon` of the EXACT SAME scene!
       2. Runs the student differentiably on `p_hard` (different length `L_hard != L_canon`)
          with its own `(rope_hard, sdpa_hard)` on the SAME `x_t`, yielding `Δv_stu` of
          IDENTICAL latent shape `[B, C, h, w]`!
       3. Adds fixed-length 7-token chat suffix Refiner alignment `s_ref_hard[:, -7:]` vs
          `t_ref_canon[:, -7:]` for fast, low-variance global layout signal.
+      4. Optionally operates in **8-Step DataSpace DMD mode** (`dmd_bundle` supplied with
+         `dataspace` + FP32 `time_embedding` + pre-merged DiT LoRA): performs exact `no_grad`
+         teacher DataSpace rollout `x_in[s] = z + Q @ x0[s-1]` up to step `s`, then aligns
+         student vs teacher in clean `x0`-space (`z` cancelled, `v_uncond` subtracted without
+         SLG) so the student encoder matches 9B's `CFG=1.0` 8-step DMD manifold on both
+         tricky (`p_hard`) and canonical (`p_nat` / `en named`) prompts!
     """
+
+    def __init__(
+        self,
+        dit,
+        dit_readout: MultiDepthDiTReadout,
+        *,
+        neg_4096: torch.Tensor | None = None,
+        skip_negative: tuple[int, ...] = (),
+        resolution: int = 384,
+        timesteps: tuple[float, ...] = (840.0, 740.0, 640.0, 520.0, 420.0),
+        shift: float = 5.0,
+        checkpoint_layers: bool = True,
+        dmd_bundle: dict[str, Any] | None = None,
+    ):
+        super().__init__(
+            dit,
+            dit_readout,
+            neg_4096=neg_4096,
+            skip_negative=skip_negative,
+            resolution=resolution,
+            timesteps=timesteps,
+            shift=shift,
+            checkpoint_layers=checkpoint_layers,
+        )
+        self.dmd_time_emb: dict[str, torch.Tensor] | None = (
+            dmd_bundle.get("time_embedding") if dmd_bundle else None
+        )
+        dmd_ds = dmd_bundle.get("dataspace") if dmd_bundle else None
+        self.is_dmd: bool = dmd_ds is not None
+        if self.is_dmd:
+            assert dmd_ds is not None
+            dev = next(dit.parameters()).device
+            self.dmd_Q: torch.Tensor | None = dmd_ds["Q"].to(device=dev, dtype=torch.float32)
+            self.dmd_step_codes: tuple[float, ...] = tuple(float(v) for v in dmd_ds["step_codes"])
+            # First 6 of 8 DataSpace steps govern layout, counting, color binding, and text
+            self.dmd_train_steps: tuple[int, ...] = tuple(range(min(len(self.dmd_step_codes), 6)))
+        else:
+            self.dmd_Q = None
+            self.dmd_step_codes = ()
+            self.dmd_train_steps = ()
 
     def compute_canonical_loss(
         self,
@@ -2307,6 +2353,7 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
         *,
         t_val: float,
         noise: torch.Tensor | None = None,
+        dmd_step_idx: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         dev = pred_hard_4096.device
         v_dtype = self.dit.video_embedder.weight.dtype
@@ -2331,31 +2378,70 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
                 self.dit, self.latent_h, self.latent_w, h_lens, dev, v_dtype
             )
             t_ref_c = self.dit_readout.refine(canon_y_4096, valid_mask=canon_mask).to(v_dtype)
-            if t_val >= 950.0:
-                x_t = noise
+            if self.is_dmd:
+                assert self.dmd_Q is not None and self.dmd_step_codes
+                s_idx = int(dmd_step_idx) if dmd_step_idx is not None else 0
+                s_idx = max(0, min(s_idx, len(self.dmd_step_codes) - 1))
+                q_mat = self.dmd_Q.to(device=dev, dtype=torch.float32)
+                x0 = torch.zeros_like(noise)
+                for k in range(s_idx):
+                    mod_k, head_k = compute_timestep_modulation(
+                        self.dit,
+                        self.dmd_step_codes[k],
+                        dev,
+                        dmd_time_emb=self.dmd_time_emb,
+                    )
+                    x_in_k = noise + torch.einsum("oc,bchw->bohw", q_mat, x0)
+                    v_k = dit_velocity_batch(self.dit, x_in_k, t_ref_c, rope_c, sdpa_c, mod_k, head_k)
+                    x0 = noise - v_k
+                x_t = noise + torch.einsum("oc,bchw->bohw", q_mat, x0)
+                t_eff = float(self.dmd_step_codes[s_idx])
+                mod_t, head_t = compute_timestep_modulation(
+                    self.dit, t_eff, dev, dmd_time_emb=self.dmd_time_emb
+                )
+                v_tea = dit_velocity_batch(self.dit, x_t, t_ref_c, rope_c, sdpa_c, mod_t, head_t)
+                v_uncond = None
+                if self.neg_ref is not None:
+                    neg_rope = self._get_neg_rope(b, dev, v_dtype)
+                    neg_cond = self.neg_ref.to(device=dev, dtype=v_dtype).expand(b, -1, -1)
+                    # DataSpace DMD has no SLG; subtracting v_uncond cancels BOTH z and image prior!
+                    v_uncond = dit_velocity_batch(
+                        self.dit,
+                        x_t,
+                        neg_cond,
+                        neg_rope,
+                        None,
+                        mod_t,
+                        head_t,
+                        skip_layers=frozenset(),
+                    )
             else:
-                mod_1000, head_1000 = compute_timestep_modulation(self.dit, 1000.0, dev)
-                v_init = dit_velocity_batch(
-                    self.dit, noise, t_ref_c, rope_c, sdpa_c, mod_1000, head_1000
-                )
-                x_t = noise + (self._shifted_sigma(t_val) - 1.0) * v_init
+                t_eff = float(t_val)
+                if t_eff >= 950.0:
+                    x_t = noise
+                else:
+                    mod_1000, head_1000 = compute_timestep_modulation(self.dit, 1000.0, dev)
+                    v_init = dit_velocity_batch(
+                        self.dit, noise, t_ref_c, rope_c, sdpa_c, mod_1000, head_1000
+                    )
+                    x_t = noise + (self._shifted_sigma(t_eff) - 1.0) * v_init
 
-            mod_t, head_t = compute_timestep_modulation(self.dit, t_val, dev)
-            v_tea = dit_velocity_batch(self.dit, x_t, t_ref_c, rope_c, sdpa_c, mod_t, head_t)
-            v_uncond = None
-            if self.neg_ref is not None:
-                neg_rope = self._get_neg_rope(b, dev, v_dtype)
-                neg_cond = self.neg_ref.to(device=dev, dtype=v_dtype).expand(b, -1, -1)
-                v_uncond = dit_velocity_batch(
-                    self.dit,
-                    x_t,
-                    neg_cond,
-                    neg_rope,
-                    None,
-                    mod_t,
-                    head_t,
-                    skip_layers=self.skip_negative,
-                )
+                mod_t, head_t = compute_timestep_modulation(self.dit, t_eff, dev)
+                v_tea = dit_velocity_batch(self.dit, x_t, t_ref_c, rope_c, sdpa_c, mod_t, head_t)
+                v_uncond = None
+                if self.neg_ref is not None:
+                    neg_rope = self._get_neg_rope(b, dev, v_dtype)
+                    neg_cond = self.neg_ref.to(device=dev, dtype=v_dtype).expand(b, -1, -1)
+                    v_uncond = dit_velocity_batch(
+                        self.dit,
+                        x_t,
+                        neg_cond,
+                        neg_rope,
+                        None,
+                        mod_t,
+                        head_t,
+                        skip_layers=self.skip_negative,
+                    )
 
         # Differentiable student forward on `p_hard`
         s_ref_h = self.dit_readout.refine(pred_hard_4096, valid_mask=hard_mask)
@@ -2370,14 +2456,24 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
             checkpoint_layers=self.checkpoint_layers,
         )
 
-        # 1. Batch-pooled Tikhonov-stabilized CFG-Delta velocity matching in latent space
+        # 1. Batch-pooled Tikhonov-stabilized velocity / clean-x0 delta matching in latent space
+        # Note: in DataSpace DMD, x0 = z - v so (v_stu - v_tea) == -(x0_stu - x0_tea), and
+        # (v - v_uncond) == -(x0 - x0_uncond) cancels BOTH raw Gaussian noise z AND prior!
         err_sq = (v_stu - v_tea).square().mean(dim=(1, 2, 3))
-        v_sq = v_tea.square().mean(dim=(1, 2, 3))
+        if self.is_dmd:
+            x0_tea = noise - v_tea
+            x0_stu = noise - v_stu
+            ref_energy_sq = x0_tea.square().mean(dim=(1, 2, 3))
+        else:
+            x0_tea = v_tea
+            x0_stu = v_stu
+            ref_energy_sq = v_tea.square().mean(dim=(1, 2, 3))
+
         if v_uncond is not None:
             dv_stu = v_stu - v_uncond
             dv_tea = v_tea - v_uncond
             dv_sq = dv_tea.square().mean(dim=(1, 2, 3))
-            denom_stable = dv_sq.mean() + 0.02 * v_sq.mean() + 1e-4
+            denom_stable = dv_sq.mean() + 0.02 * ref_energy_sq.mean() + 1e-4
             rel_l2_loss = err_sq.mean() / denom_stable
             cos_batch = F.cosine_similarity(
                 dv_stu.reshape(1, -1), dv_tea.reshape(1, -1), dim=-1, eps=1e-6
@@ -2386,9 +2482,9 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
             metric_rel_l2 = err_sq.detach().mean() / dv_sq.detach().mean().clamp_min(1e-4)
             metric_cos = cos_batch.detach()
         else:
-            rel_l2_loss = err_sq.mean() / v_sq.mean().clamp_min(1e-4)
+            rel_l2_loss = err_sq.mean() / ref_energy_sq.mean().clamp_min(1e-4)
             cos_batch = F.cosine_similarity(
-                v_stu.reshape(1, -1), v_tea.reshape(1, -1), dim=-1, eps=1e-6
+                x0_stu.reshape(1, -1), x0_tea.reshape(1, -1), dim=-1, eps=1e-6
             ).squeeze(0)
             vel_loss = rel_l2_loss + 0.25 * (1.0 - cos_batch)
             metric_rel_l2 = rel_l2_loss.detach()
@@ -2409,7 +2505,7 @@ class CanonicalVelocitySuperDistiller(FrozenDiTVelocityDistiller):
             "canon_vel_rmse": float(metric_rel_l2.clamp_min(0.0).sqrt().item()),
             "canon_vel_cos": float(metric_cos.item()),
             "canon_suf_rmse": float(suf_rel.detach().mean().clamp_min(0.0).sqrt().item()),
-            "t_val": float(t_val),
+            "t_val": float(t_eff),
         }
 
 
@@ -2444,13 +2540,15 @@ def evaluate_dev_canonical(
             dtype=torch.float32,
         )
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            dev_dmd_step = min(2, len(distiller.dmd_step_codes) - 1) if distiller.is_dmd else None
+            dev_t = float(distiller.dmd_step_codes[dev_dmd_step]) if dev_dmd_step is not None else 740.0
             out = model(
                 cb["hard_input_ids"],
                 cb["hard_attention_mask"],
                 cb["hard_role_ids"],
                 num_loops=num_loops if model.cfg.is_looped else None,
                 emit_plan_tokens=emit_plan_tokens,
-                timestep=740.0 if use_time_adapter else None,
+                timestep=dev_t if use_time_adapter else None,
             )
             _, _, met = distiller.compute_canonical_loss(
                 out["pred"],
@@ -2459,8 +2557,9 @@ def evaluate_dev_canonical(
                 cb["canon_y"],
                 cb["canon_attention_mask"].bool(),
                 cb["canon_lengths"],
-                t_val=740.0,
+                t_val=dev_t,
                 noise=noise,
+                dmd_step_idx=dev_dmd_step,
             )
         w = len(sub)
         v_mse += (met["canon_vel_rmse"] ** 2) * w
@@ -2488,6 +2587,8 @@ def run_canonical_super_distillation(
     skip_negative: tuple[int, ...] = (),
     emit_plan_tokens: bool = False,
     use_time_adapter: bool = False,
+    dmd_bundle: dict[str, Any] | None = None,
+    w_nat_vel: float = -1.0,
     device: str = "cuda",
     arm_tag: str | None = None,
     canon_steps: int = 600,
@@ -2512,6 +2613,9 @@ def run_canonical_super_distillation(
         consistently on BOTH canonical (`p_hard -> p_canon`) AND natural anchor (`p_nat -> p_nat`)!
       - Dual-phase `TimestepConditionAdapter` (`use_time_adapter=True`): high-noise `t in [840..520]`
         drives canonical layout while low-noise `t in [420..220]` pins natural detail & typography!
+      - 8-Step DataSpace DMD manifold alignment (`dmd_bundle` supplied): aligns BOTH canonical pairs
+        AND natural prompts (`w_nat_vel`, auto `0.50` in DMD mode) through the exact DMD-merged DiT
+        (`CFG=1.0`, `Q`-mixed trajectory, FP32 `time_embedding`) to fix EN/long-prompt CFG=1 drop!
     """
     dev = torch.device(device)
     rng = random.Random(tcfg.seed + 6099)
@@ -2521,6 +2625,8 @@ def run_canonical_super_distillation(
 
     eff_emit_plan = bool(emit_plan_tokens and model.plan_tokens is not None)
     eff_time_adp = bool(use_time_adapter and model.time_adapter is not None)
+    is_dmd = bool(dmd_bundle is not None and dmd_bundle.get("dataspace") is not None)
+    eff_w_nat_vel = float(w_nat_vel) if w_nat_vel >= 0.0 else (0.50 if is_dmd else 0.0)
 
     distiller = CanonicalVelocitySuperDistiller(
         dit,
@@ -2529,10 +2635,16 @@ def run_canonical_super_distillation(
         skip_negative=skip_negative,
         resolution=canon_resolution,
         checkpoint_layers=True,
+        dmd_bundle=dmd_bundle,
+    )
+    dmd_info = (
+        f" dmd={dmd_bundle.get('dmd_spec', 'custom')}(steps={len(distiller.dmd_step_codes)},w_nat_vel={eff_w_nat_vel})"
+        if is_dmd and dmd_bundle is not None
+        else ""
     )
     print(
         f"CANON_DISTILL_MODE {canon_tag}: cfg_delta={distiller.neg_ref is not None} "
-        f"slg_skip={sorted(distiller.skip_negative)} emit_plan={eff_emit_plan} time_adapter={eff_time_adp} "
+        f"slg_skip={sorted(distiller.skip_negative)} emit_plan={eff_emit_plan} time_adapter={eff_time_adp}{dmd_info} "
         f"(pairs={len(canon_bank.train_indices)}/{len(canon_bank.dev_indices)}, res={canon_resolution}, "
         f"lr_scale={canon_lr_scale}, w_vel={w_canon_vel}, w_suf={w_canon_suf}, "
         f"w_anchor_ref={w_anchor_ref}, clip={canon_grad_clip})",
@@ -2558,6 +2670,7 @@ def run_canonical_super_distillation(
         "canon_lr_scale": canon_lr_scale,
         "w_canon_vel": w_canon_vel,
         "w_canon_suf": w_canon_suf,
+        "w_nat_vel": eff_w_nat_vel,
         "w_anchor_raw": w_anchor_raw,
         "w_anchor_ref": w_anchor_ref,
         "w_anchor_kv": w_anchor_kv,
@@ -2565,6 +2678,7 @@ def run_canonical_super_distillation(
         "skip_negative": sorted(distiller.skip_negative),
         "emit_plan_tokens": eff_emit_plan,
         "use_time_adapter": eff_time_adp,
+        "dmd_spec": str(dmd_bundle.get("dmd_spec", "")) if (is_dmd and dmd_bundle is not None) else "",
         "source_arm": base_tag,
     }
     write_json(
@@ -2627,7 +2741,12 @@ def run_canonical_super_distillation(
 
         optim.zero_grad(set_to_none=True)
         loops_t = rng.randint(tcfg.loop_min, tcfg.loop_max) if model.cfg.is_looped else None
-        t_val = rng.choice(layout_timesteps)
+        if distiller.is_dmd:
+            dmd_step_idx = rng.choice(distiller.dmd_train_steps)
+            t_val = float(distiller.dmd_step_codes[dmd_step_idx])
+        else:
+            dmd_step_idx = None
+            t_val = rng.choice(layout_timesteps)
 
         # Micro-batch 0: Canonical Super-Distill (`p_hard` -> `teacher_9B(p_canon)`)
         if not canon_queue:
@@ -2654,6 +2773,7 @@ def run_canonical_super_distillation(
                 cb["canon_attention_mask"].bool(),
                 cb["canon_lengths"],
                 t_val=t_val,
+                dmd_step_idx=dmd_step_idx,
             )
             loss_canon = 0.5 * (w_canon_vel * c_vel_loss + w_canon_suf * c_suf_loss)
         loss_canon.backward()
@@ -2667,6 +2787,7 @@ def run_canonical_super_distillation(
         a_ids = anchor_queue.pop()
         ab = nat_bank.collate(a_ids, dev)
         t_lo = rng.choice(detail_timesteps) if eff_time_adp else None
+        nat_vel_rmse_val: float | None = None
 
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
             out_a = model(
@@ -2685,7 +2806,7 @@ def run_canonical_super_distillation(
             use_svd_a = bool(tcfg.dit_svd_raw and hasattr(dit_readout, "svd_proj"))
             if eff_emit_plan:
                 # Train emitted <PLAN_1..4> tokens cleanly on natural prompts too via length-agnostic DiT vel+suffix!
-                nat_vel_loss, nat_suf_loss, _ = distiller.compute_canonical_loss(
+                nat_vel_loss, nat_suf_loss, nat_vmet = distiller.compute_canonical_loss(
                     out_a["pred"],
                     out_a["out_mask"],
                     out_a["out_lengths"],
@@ -2693,7 +2814,9 @@ def run_canonical_super_distillation(
                     vm_a,
                     ab["lengths"],
                     t_val=t_lo if t_lo is not None else rng.choice(distiller.timesteps),
+                    dmd_step_idx=dmd_step_idx,
                 )
+                nat_vel_rmse_val = nat_vmet["canon_vel_rmse"]
                 r_plan = model.plan_tokens.shape[0]
                 orig_lens = [int(x) for x in ab["lengths"].tolist()]
                 pred_a = model._unsplice_pre_suffix(out_a["pred"], orig_lens, r_plan, y_a.shape[1])
@@ -2723,7 +2846,26 @@ def run_canonical_super_distillation(
                     0.5 * (weighted_feature_loss(sk, tk, w_full, 0.25) + weighted_feature_loss(sv, tv, w_full, 0.25))
                     for (_, sk, sv), (_, tk, tv) in zip(s_kvs_a, t_kvs_a, strict=True)
                 ) / max(len(s_kvs_a), 1)
-                loss_anchor = 0.5 * (w_anchor_raw * raw_loss + w_anchor_ref * ref_loss + w_anchor_kv * kv_loss)
+                anchor_total = w_anchor_raw * raw_loss + w_anchor_ref * ref_loss + w_anchor_kv * kv_loss
+                if eff_w_nat_vel > 0.0:
+                    # Direct end-to-end DMD8 / DiT velocity alignment on natural (including EN named!) prompts
+                    nv_b = min(pred_a.shape[0], canon_batch_size)
+                    nat_dmd_step = (
+                        rng.choice(distiller.dmd_train_steps) if distiller.is_dmd else None
+                    )
+                    nat_vel_loss, _, nat_vmet = distiller.compute_canonical_loss(
+                        pred_a[:nv_b],
+                        vm_a[:nv_b],
+                        ab["lengths"][:nv_b],
+                        y_a[:nv_b],
+                        vm_a[:nv_b],
+                        ab["lengths"][:nv_b],
+                        t_val=t_val,
+                        dmd_step_idx=nat_dmd_step,
+                    )
+                    nat_vel_rmse_val = nat_vmet["canon_vel_rmse"]
+                    anchor_total = anchor_total + eff_w_nat_vel * nat_vel_loss
+                loss_anchor = 0.5 * anchor_total
         loss_anchor.backward()
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), canon_grad_clip))
@@ -2733,10 +2875,11 @@ def run_canonical_super_distillation(
 
         if step == 1 or step % 25 == 0 or step == canon_steps or skipped:
             sk_str = " [SKIPPED_SPIKE]" if skipped else ""
+            nv_str = f" n_vel={nat_vel_rmse_val:.4f}" if nat_vel_rmse_val is not None else ""
             print(
                 f"[{canon_tag}] step {step}/{canon_steps} "
                 f"c_vel={float(c_vel_loss.detach()):.4f} (rmse={c_met['canon_vel_rmse']:.4f} cos={c_met['canon_vel_cos']:.4f}) "
-                f"c_suf={float(c_suf_loss.detach()):.4f} | a_ref={float(ref_loss.detach()):.4f} "
+                f"c_suf={float(c_suf_loss.detach()):.4f} | a_ref={float(ref_loss.detach()):.4f}{nv_str} "
                 f"gn={grad_norm:.2f}{sk_str} ({time.perf_counter() - t_start:.1f}s)",
                 flush=True,
             )

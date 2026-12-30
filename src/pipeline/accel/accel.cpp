@@ -64,10 +64,11 @@ std::string threshold_source(const Options& requested, std::string_view lineage)
   return "default for the " + (lineage.empty() ? std::string("unrecognized") : std::string(lineage)) + " model";
 }
 
-std::string base_model_threshold_warning(const Options& requested, std::string_view lineage) {
+std::string base_model_threshold_warning(const Options& requested, std::string_view lineage, int num_steps) {
   if (!requested.step_cache_on() || lineage != "base" || !requested.step_cache_threshold) return {};
-  const double limit = requested.step_cache == StepCacheKind::kTaylorSeer ? kBaseModelTaylorSeerThreshold
-                                                                          : kBaseModelFbCacheThreshold;
+  const double base_limit = requested.step_cache == StepCacheKind::kTaylorSeer ? kBaseModelTaylorSeerThreshold
+                                                                               : kBaseModelFbCacheThreshold;
+  const double limit = scale_step_cache_threshold(base_limit, num_steps);
   if (*requested.step_cache_threshold <= limit) return {};
   return std::string("step cache: ") + step_cache_name(requested.step_cache) + " " + number(*requested.step_cache_threshold) +
          " on the base model can change the composition (use " + number(limit) +
@@ -87,15 +88,21 @@ std::string never_engaged_warning(const Stats& stats) {
          " comparable DiT calls, so no call reused the cache";
 }
 
+double scale_step_cache_threshold(double base_threshold, int num_steps) {
+  if (num_steps <= 0 || num_steps >= kReferenceStepCount) return base_threshold;
+  const double scale = std::min(2.5, static_cast<double>(kReferenceStepCount) / static_cast<double>(num_steps));
+  return std::min(0.5, base_threshold * scale);
+}
+
 double default_fbcache_threshold(std::string_view lineage) {
   return lineage == "base" ? kBaseModelFbCacheThreshold : kDefaultFbCacheThreshold;
 }
 
-double default_step_cache_threshold(StepCacheKind kind, std::string_view lineage) {
-  if (kind == StepCacheKind::kTaylorSeer) {
-    return lineage == "base" ? kBaseModelTaylorSeerThreshold : kDefaultTaylorSeerThreshold;
-  }
-  return default_fbcache_threshold(lineage);
+double default_step_cache_threshold(StepCacheKind kind, std::string_view lineage, int num_steps) {
+  const double base = kind == StepCacheKind::kTaylorSeer
+                          ? (lineage == "base" ? kBaseModelTaylorSeerThreshold : kDefaultTaylorSeerThreshold)
+                          : default_fbcache_threshold(lineage);
+  return scale_step_cache_threshold(base, num_steps);
 }
 
 void taylor_weights(int step, int hist_len, const int hist_steps[3], float& w0, float& w1, float& w2) {
