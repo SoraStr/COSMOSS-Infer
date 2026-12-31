@@ -32,9 +32,15 @@ tags:
 
 # COSMOSS (`COSMOSS-Image`)
 
-**Run MOSS-Image in `~4.6–5.1 GiB` GPU VRAM (`82%` smaller than the `~28.5 GiB` BF16 baseline) with `+14` to `+16` higher strict bilingual compositional prompt following.**
+**Single-file `.safetensors` MOSS-Image distributions powered by `<1 GiB` GPU `COSMOSS-TE 2B` — zero Python, drag-and-run.**
 
-COSMOSS combines a `<1 GiB` distilled bilingual text encoder (**COSMOSS-TE 2B**) with a **boundary-protected mixed-precision 8-step DMD DiT** (`3.3–3.8 GiB`), shipped as a single flat, shell-free folder (`COSMOSS/`) for native C++/CUDA (`mossimage.cpp`), ComfyUI, Apple Silicon MLX, and Intel/AMD OpenVINO.
+- **`COSMOSS 550C v1.0`** (`cosmoss-550c-v1.0.safetensors`, **6.7G** on disk, **Universal RTX 20–50 INT8**, 8 steps / `CFG=1`): measured `1024x1024` first-image generation **`1.01 s`** (`2.58 s` incl. cold load, `0.10 s/step`), **`6.75 GiB` peak GPU VRAM** (`0.68 GiB` host RAM).
+- **`COSMOSS 550W v1.0`** (`cosmoss-550w-v1.0.safetensors`, **12G** on disk, **Universal RTX 20–50 BF16**, 20 steps / `CFG=3`): replaces the 18 GiB 9B text encoder with `COSMOSS-TE 2B` (**`8.3×` faster text encoding**, `0.049 s` vs `0.407 s`), preserving painterly and dark cinematic quality close to official `MOSS-Image-Base`.
+- **RTX 50 Blackwell `NVFP4` option** (`180 int8 + 72 nvfp4` P2 8-step DiT + `COSMOSS-TE 2B`): measured warm `1024x1024` **`0.708 s/image` (`8.53×` faster than 20-step official)** at **`5.64 GiB` peak GPU VRAM**.
+
+> **Status note on Universal 4-bit INT4 (`36 bf16 + 216 int4_convrot256`)**: withdrawn from release recommendations after live testing revealed severe color/collage artifacts. Use **Universal INT8 (`550C`)**, **Universal BF16 (`550W`)**, or **RTX 50 `NVFP4`** instead.
+
+COSMOSS ships both as **single-file All-in-One checkpoints (`cosmoss-aio-v1`)** and as modular flat bundles (`COSMOSS/`) for native C++/CUDA (`mossimage.cpp`), ComfyUI, Apple Silicon MLX, and Intel/AMD OpenVINO.
 
 - **English documentation** is below.
 - **[中文说明请跳转到下半部分](#cosmoss中文说明)**.
@@ -43,13 +49,15 @@ COSMOSS combines a `<1 GiB` distilled bilingual text encoder (**COSMOSS-TE 2B**)
 
 ## Key Highlights
 
-- **`~4.6–5.1 GiB` peak GPU VRAM** (down from `~28.5 GiB` for official `18 GiB` Qwen3.5-9B + `10.5 GiB` BF16 DiT). Fits resident on 8 GB GPUs and streams cleanly on 4–6 GB GPUs (`<350 MiB` TE workspace).
-- **`~0.5 s/image` at 8 steps (8 NFE)** on RTX 50 / Blackwell (`4.55×` faster than 20-step / 40-NFE base generation).
+- **Drag-and-run single-file checkpoints (`cosmoss-aio-v1`)**: `Dit + TE + VAE decoder + optional DMD8 + tokenizer.json` in one `.safetensors` file — `./moss-infer generate --model cosmoss-550c-v1.0.safetensors --prompt "..." -o out.png`.
+- **Measured `1024x1024` speed & memory (Colab G4 `sm_120`, native C++ `moss-infer`)**:
+  - **`COSMOSS 550C v1.0` (Universal INT8, 6.7G)**: cold first frame **`1.01 s`** (`encode 0.12s`, `denoise 0.79s`, `decode 0.10s`; `2.58 s` total w/ load), **`6.75 GiB` peak GPU VRAM** (`denoise` `5.37 GiB`, untiled `decode` `6.68 GiB`), **`0.68 GiB` host RAM**.
+  - **`COSMOSS 550W v1.0` (Universal BF16, 12G)**: warm avg **`5.675 s`** (`encode 0.049s` vs official **`0.407s`**, **`8.3×` faster TE**), saves ~17 GiB disk/RAM vs official `MOSS-Image-Base`.
+  - **RTX 50 `NVFP4` P2 DiT (`180 int8 + 72 nvfp4`) + `TE 2B`**: warm avg **`0.708 s`** (`denoise 0.595s`, **`8.53×` faster** than official `6.042 s`), **`5.64 GiB` peak GPU VRAM** (**−49.6%** vs `11.18 GiB` staged official peak).
 - **Stronger bilingual compositional prompt following** (counting, color-object binding, spatial placement including anaphoric row order, title banners, and backgrounds):
   - `COSMOSS-TE 2B` (`<1 GiB`) + Stock 20-step DiT: Strict **`80/128 (62.50%)`** vs official `64/128 (50.00%)` (**+16 prompts**), Wild **`11/12 (91.67%, Soft 0.9787)`**.
-  - **COSMOSS Full 5 GiB Stack** (`COSMOSS-TE 2B` + 8-step P2 DiT, 8 NFE): Strict **`78/128 (60.94%)`** (**+14 prompts**), Soft **`0.9107`**, Placement **`96.09%`**, Color **`84.38%`**, BG **`100.00%`**.
-- **Hot-pluggable COSMOSS Concept Cartridges (`cosmoss-cartridge-v1`)**: tens-of-KB `.safetensors` plugins injecting missing rare entities, characters, or styles with zero encoder retraining — compatible across C++ CLI, ComfyUI, and MLX.
-- **Turnkey single-folder UX**: `./moss-infer generate --model ./COSMOSS --prompt "..." -o out.png` — auto-selects hardware-optimal DiT precision, baked DMD8 schedule, and base 20-step fallback for img2img/inpaint/hires/edit.
+  - **COSMOSS 8-step P2 NVFP4 Stack** (`COSMOSS-TE 2B` + 8-step P2 DiT, 8 NFE): Strict **`78/128 (60.94%)`** (**+14 prompts**), Soft **`0.9107`**, Placement **`96.09%`**, Color **`84.38%`**, BG **`100.00%`**.
+- **Hot-pluggable COSMOSS Concept Cartridges (`cosmoss-cartridge-v1`)**: tens-of-KB `.safetensors` plugins (e.g. `160 KB` Luo Tianyi) injecting rare entities, characters, or styles with zero encoder retraining — compatible across C++ CLI (including single-file `550C`/`550W`), ComfyUI, and MLX.
 
 ---
 
@@ -78,8 +86,8 @@ All metrics are reproduced directly from the repository audit files: `audit_v65_
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Official `MOSS-Image-Base` (9B + BF16 DiT) | `~28.5 GiB` | 20 / 40 | `64/128 (50.00%)` | `43.75%` | `56.25%` | `0.8736` | `53.91%` | `81.25%` | `89.84%` | `100.00%` | `100.00%` | `10/12 (83.33%, 0.9568)` |
 | `COSMOSS-TE 2B` + Stock 20-step DiT | `<1 GiB` (TE) | 20 / 40 | **`80/128 (62.50%)`** | **`60.94%`** | **`64.06%`** | `0.8955` | `64.84%` | `75.00%` | `93.75%` | `100.00%` | `100.00%` | **`11/12 (91.67%, 0.9787)`** |
-| **COSMOSS Full 5 GiB Stack** (TE + 8-step P2 DiT) | **`~4.6–5.1 GiB`** | **8 / 8** | **`78/128 (60.94%)`** | `57.81%` | **`64.06%`** | **`0.9107`** | `64.84%` | **`84.38%`** | **`96.09%`** | `98.44%` | **`100.00%`** | `7/12 (58.33%, 0.8689)` |
-| Ablation: No Velocity-Field Calibration (same 2B + 8-step P2 DiT) | `~4.6–5.1 GiB` | 8 / 8 | `48/128 (37.50%)` | `45.31%` | `29.69%` | `0.8084` | `38.28%` | `78.91%` | `83.59%` | `98.44%` | `100.00%` | `9/12 (75.00%, 0.8723)` |
+| **COSMOSS 8-step P2 NVFP4 Stack** (RTX 50, TE + 8-step P2 DiT) | **`~5.1 GiB` (`5.64 GiB` peak @1024²)** | **8 / 8** | **`78/128 (60.94%)`** | `57.81%` | **`64.06%`** | **`0.9107`** | `64.84%` | **`84.38%`** | **`96.09%`** | `98.44%` | **`100.00%`** | `7/12 (58.33%, 0.8689)` |
+| Ablation: No Velocity-Field Calibration (same 2B + 8-step P2 NVFP4 DiT) | `5.64 GiB` peak | 8 / 8 | `48/128 (37.50%)` | `45.31%` | `29.69%` | `0.8084` | `38.28%` | `78.91%` | `83.59%` | `98.44%` | `100.00%` | `9/12 (75.00%, 0.8723)` |
 
 *Notes*:
 - The **`+14` to `+16` prompt gain** measures **bilingual compositional prompt following** specifically (counting, color binding, spatial placement, banners, backgrounds), not open-ended aesthetic preference or encyclopedic recall.
@@ -97,9 +105,8 @@ COSMOSS/
 ├── vae.safetensors                           # FLUX.2 VAE
 ├── cosmoss-te-2b-w4a8.safetensors            # COSMOSS-TE 2B (0.98 GiB GPU + CPU-mmap INT8 embed)
 ├── cosmoss-dit-8step-rtx50-nvfp4.safetensors # RTX 50 Blackwell 8-step P2 DiT (~3.8 GiB)
-├── cosmoss-dit-8step-int4.safetensors        # Universal RTX 20–50 8-step P2 DiT (~3.3 GiB)
-├── cosmoss-dit-8step-int8.safetensors        # Lossless 8-step INT8 DiT (~4.9 GiB, optional)
-├── cosmoss-dit-base-int4.safetensors         # 20-step base DiT for img2img/inpaint/hires/edit (optional)
+├── cosmoss-dit-8step-int8.safetensors        # Universal RTX 20–50 8-step INT8 DiT (~5.1 GiB, used in 550C)
+├── cosmoss-dit-base-int8.safetensors         # 20-step base INT8 DiT for img2img/inpaint/hires/edit (optional)
 ├── time_embedding.safetensors                # FP32 DMD8 time embedding
 ├── dataspace.safetensors                     # 8-step DataSpace schedule (txt2img only)
 └── cartridges/                               # Hot-pluggable Concept Cartridges
@@ -109,18 +116,23 @@ COSMOSS/
 
 ## Quickstart
 
-### 1. Native C++/CUDA (`mossimage.cpp`, zero Python)
+### 1. Native C++/CUDA — Single-File AIO (`cosmoss-aio-v1`, recommended)
 
 ```bash
-# Auto-selects optimal DiT, baked DMD8 schedule, and tier (omit --model if ./cosmoss.json is in cwd)
-./moss-infer generate --model ./COSMOSS \
-  --prompt "A red ceramic mug on the left of a blue glass vase on a dark wooden table." \
-  -o out.png
+# Universal INT8 8-step (6.7G, RTX 20–50, 8 GB+ resident; --mode min_memory for 6 GB)
+./moss-infer generate --model ./cosmoss-550c-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "赛博朋克日漫插画，雨夜中文霓虹招牌写着「夜光拉面」和「星云书店」" \
+  -o out_550c.png
 
-# 4–6 GB GPUs (streaming DiT + <350 MiB TE workspace)
-./moss-infer generate --model ./COSMOSS --mode min_memory --vram-budget 5.0 \
-  --prompt "左上方是一只红色陶瓷杯，右下方是一只蓝色玻璃花瓶" -o lowvram.png
+# Universal BF16 20-step (12G, RTX 20–50, painterly/cinematic fidelity matching 9B)
+./moss-infer generate --model ./cosmoss-550w-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "A red ceramic mug on the left of a blue glass vase on a dark wooden table." \
+  -o out_550w.png
 ```
+
+Pack your own single-file checkpoints from loose components with `tools/seft_comb_deploy/pack_cosmoss_aio.py --preset 550c --tier high` or `--preset 550w`. Modular folder bundles (`./moss-infer generate --model ./COSMOSS ...`) remain fully supported.
 
 > **No LoRA double-application**: Pre-baked `cosmoss-dit-8step-*.safetensors` files carry `baked_dmd_lora: "true"` / `mossinfer_baked_dmd: "true"` metadata (`cosmoss.json` also sets `dmd8.baked_lora: true`). Passing `--distill` manually skips `lora.safetensors` automatically with a notice to `stderr`.
 
@@ -155,6 +167,8 @@ Create, optimize, merge, or inspect `cosmoss-cartridge-v1` files with `tools/sef
 
 ## Limitations & Responsible Use
 
+- **Universal 4-bit INT4 (`36 bf16 + 216 int4_convrot256`) withdrawn**: live testing on Blackwell `sm_120` produced severe high-saturation painterly/collage artifacts. Do not ship that variant; use **Universal INT8 (`COSMOSS 550C v1.0`)**, **Universal BF16 (`COSMOSS 550W v1.0`)**, or **RTX 50 `NVFP4` (`180 int8 + 72 nvfp4`)**.
+- **8-step anime/illustration style trade-off**: across a 15-prompt `1024x1024` anime A/B/C comparison (`bench_anime_ab.py`), the 8-step DMD stack excelled on speed (`8.53×`) and crisp Chinese signage/mecha structure, while rendering slightly brighter/flatter cel-shading than 20-step `CFG=3` and showing an occasional rounded frame border (`04_guofeng_xianxia`). Prefer **`COSMOSS 550W v1.0`** for thick painterly or dark cinematic scenes.
 - **Long-tail encyclopedic entities**: Because `COSMOSS-TE 2B` has fewer parameters than the 9B teacher, ultra-rare encyclopedic objects, niche historical artifacts, or uncommon proper nouns may be confused or simplified. Use **COSMOSS Concept Cartridges** (extracted in seconds from the 9B teacher or optimized from a few examples) or pair with the 20-step `cosmoss-dit-base-*` fallback to close this gap.
 - **8-step Wild trade-off**: On the 12-prompt open-world Wild subset, the 8-step P2 stack scored `7/12 (58.33%, Soft 0.8689)` compared to `11/12 (91.67%, Soft 0.9787)` for `COSMOSS-TE 2B` + Stock 20-step DiT and `10/12 (83.33%, Soft 0.9568)` for official 9B. Prefer the 20-step base DiT for demanding open-world prompts and editing workflows.
 - **8-step `dataspace` scope**: Intended for txt2img only; img2img, inpainting, hires fix, ControlNet, and reference editing require a 20-step `cosmoss-dit-base-*` file.
@@ -175,9 +189,13 @@ Released under **Apache-2.0** (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`). B
 
 # COSMOSS（中文说明）
 
-**仅需 `~4.6–5.1 GiB` GPU 显存（较官方 `~28.5 GiB` 全精度栈下降 `82%`），中英双语组合指令遵循较官方 9B 提升 `+14` 至 `+16` 题。**
+**单文件 `.safetensors` 即拖即跑，零 Python 依赖，以 `<1 GiB` GPU 权重的 `COSMOSS-TE 2B` 替代 18 GiB 的 9B 文本编码器。**
 
-COSMOSS 将 `<1 GiB` 蒸馏双语文本编码器（**COSMOSS-TE 2B**）与**边界保护混合精度 8 步 DMD DiT**（`3.3–3.8 GiB`）整合为单一扁平目录（`COSMOSS/`），原生支持 C++/CUDA（`mossimage.cpp`）、ComfyUI、Apple Silicon MLX 与 Intel/AMD OpenVINO。
+- **`COSMOSS 550C v1.0`**（`cosmoss-550c-v1.0.safetensors`，磁盘 **6.7G**，**全系 RTX 20–50 通用 INT8**，8 步 / `CFG=1`）：Colab G4 `1024x1024` 实测首帧生成 **`1.01s`**（含冷启动加载 **`2.58s`**，`0.10 s/step`），GPU 峰值 **`6.75 GiB`**（`denoise` 阶段 `5.37 GiB`，untiled `decode` `6.68 GiB`），CPU 内存峰值 **`0.68 GiB`**。
+- **`COSMOSS 550W v1.0`**（`cosmoss-550w-v1.0.safetensors`，磁盘 **12G**，**全系 RTX 20–50 通用 BF16**，20 步 / `CFG=3`）：文本编码 **`0.049s` vs 官方 `0.407s`（提速 8.3×）**，厚涂与暗调电影光影对齐原版 9B。
+- **RTX 50 Blackwell `NVFP4` 档**（`180 int8 + 72 nvfp4` P2 8 步 DiT + `TE 2B`）：15 图二次元 A/B 实测热态 **`0.708s/张`（提速 `8.53×`）**、GPU 峰值 **`5.64 GiB`（−49.6%）**。
+
+> **撤回说明**：此前 `36 bf16 + 216 int4_convrot256` 的 Universal INT4 版实测出现严重高饱和拼贴伪影，已从推荐矩阵撤回；全平台请使用 **`550C`（INT8）** 或 **`550W`（BF16）**。
 
 ## 核心亮点与真实技术路线
 
@@ -195,23 +213,30 @@ COSMOSS 将 `<1 GiB` 蒸馏双语文本编码器（**COSMOSS-TE 2B**）与**边�
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 官方 `MOSS-Image-Base`（9B + BF16 DiT） | `~28.5 GiB` | 20 / 40 | `64/128 (50.00%)` | `43.75%` | `56.25%` | `0.8736` | `89.84%` | `81.25%` | `100.00%` | `10/12 (83.33%, 0.9568)` |
 | `COSMOSS-TE 2B` + 官方 20 步 DiT | `<1 GiB` (TE) | 20 / 40 | **`80/128 (62.50%)`** | **`60.94%`** | **`64.06%`** | `0.8955` | `93.75%` | `75.00%` | `100.00%` | **`11/12 (91.67%, 0.9787)`** |
-| **COSMOSS 完整 5 GiB 栈**（TE + 8 步 P2 DiT） | **`~4.6–5.1 GiB`** | **8 / 8** | **`78/128 (60.94%)`** | `57.81%` | **`64.06%`** | **`0.9107`** | **`96.09%`** | **`84.38%`** | **`100.00%`** | `7/12 (58.33%, 0.8689)` |
-| 消融：无速度场蒸馏（同 2B + 8 步 P2 DiT） | `~4.6–5.1 GiB` | 8 / 8 | `48/128 (37.50%)` | `45.31%` | `29.69%` | `0.8084` | `83.59%` | `78.91%` | `100.00%` | `9/12 (75.00%, 0.8723)` |
+| **COSMOSS 8 步 P2 NVFP4 栈**（RTX 50，TE + 8 步 P2 DiT） | **`5.64 GiB` 峰值（@1024²）** | **8 / 8** | **`78/128 (60.94%)`** | `57.81%` | **`64.06%`** | **`0.9107`** | **`96.09%`** | **`84.38%`** | **`100.00%`** | `7/12 (58.33%, 0.8689)` |
+| 消融：无速度场蒸馏（同 2B + 8 步 P2 NVFP4 DiT） | `5.64 GiB` 峰值 | 8 / 8 | `48/128 (37.50%)` | `45.31%` | `29.69%` | `0.8084` | `83.59%` | `78.91%` | `100.00%` | `9/12 (75.00%, 0.8723)` |
 
 *诚实边界说明*：提升范围为**中英双语组合指令遵循**（计数、颜色绑定、空间位置、横幅、背景）。2B 主干在极冷门长尾百科实体上存在参数量局限，且 8 步 P2 极速栈在 12 题开放域 Wild 集上为 `7/12 (58.33%, Soft 0.8689)`；可通过自动切换 20 步 `cosmoss-dit-base-*` 或热插拔 **COSMOSS Concept Cartridges（`cosmoss-cartridge-v1`）** 补全知识。
 
 ## 快速开始
 
 ```bash
-# 单目录零 Python 一键出图（RTX 50 约 0.5 s/张；当前目录含 cosmoss.json 时可省略 --model）
-./moss-infer generate --model ./COSMOSS \
+# 单文件即拖即跑：COSMOSS 550C v1.0（Universal INT8，6.7G，8 步，8 GB+ 原生常驻）
+./moss-infer generate --model ./cosmoss-550c-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "赛博朋克日漫插画，雨夜中文霓虹招牌写着「夜光拉面」和「星云书店」" \
+  -o out_550c.png
+
+# 单文件画质旗舰：COSMOSS 550W v1.0（Universal BF16，12G，20 步）
+./moss-infer generate --model ./cosmoss-550w-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
   --prompt "左上方是一只红色陶瓷杯，右下方是一只蓝色玻璃花瓶，放在深色木桌上" \
-  -o out.png
+  -o out_550w.png
 
 # 挂载概念卡带补全特定实体/角色（可多次重复串联）
-./moss-infer generate --model ./COSMOSS \
-  --cartridge ./COSMOSS/cartridges/char.safetensors --cartridge-scale 1.0 \
-  --prompt "char standing in a rainy street" -o char.png
+./moss-infer generate --model ./cosmoss-550c-v1.0.safetensors \
+  --cartridge ./cartridges/luo_tianyi.safetensors --cartridge-scale 0.75 \
+  --prompt "半身像，少女穿着水蓝色浴衣站在夏日祭典的河边" -o lty.png
 ```
 
 - **预烘焙 DMD8 防重复叠加 LoRA**：`cosmoss-dit-8step-*.safetensors` 自动跳过 `lora.safetensors`。

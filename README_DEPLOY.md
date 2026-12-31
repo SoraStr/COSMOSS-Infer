@@ -1,13 +1,15 @@
 # COSMOSS (`COSMOSS-Image`) 部署与使用指南
 
-本指南面向终端用户与开发者，说明如何部署和使用 **COSMOSS** 全栈轻量化生图系统：**COSMOSS-TE 2B（`<1 GiB` GPU 显存文本编码器）** + **边界保护混合精度 P2 8 步 DMD DiT（`3.3–3.8 GiB`）**。
+本指南面向终端用户与开发者，说明如何部署和使用 **COSMOSS** 全栈轻量化生图系统：**COSMOSS-TE 2B（`<1 GiB` GPU 显存文本编码器）** + **8 步 DMD DiT（Universal INT8 / RTX 50 NVFP4）或官方 20 步 BF16 DiT**。
 
-> **对比官方全精度 `MOSS-Image-Base` 栈（`18 GiB` Qwen3.5-9B + `10.5 GiB` BF16 DiT，20 步 / 40 NFE）**：
-> - **显存占用**：总 GPU 显存从 `~28.5 GiB` 降至 **`~4.6–5.1 GiB`**（下降约 **82%**）。8 GB 显卡可全程常驻免换页；4–6 GB 显卡开启流式加载同样可流畅出图。
-> - **推理速度**：8 步 DMD 在 RTX 50 / Blackwell 上 **`~0.5 s/张`**（相对官方 20 步提速 **`4.55×`**）。
-> - **双语组合指令遵循（128 题全量盲测，含计数、颜色绑定、空间布局、标题横幅与背景）**：
->   - `COSMOSS-TE 2B`（`<1 GiB`）+ 官方 20 步 DiT：Strict **`80/128 (62.50%)`**（较官方 `64/128 (50.00%)` 高出 **+16 题**），Soft **`0.8955`**，Wild **`11/12 (91.67%, Soft 0.9787)`**。
->   - **COSMOSS 完整 5 GiB 栈**（`COSMOSS-TE 2B` + 8 步 P2 DiT，8 NFE）：Strict **`78/128 (60.94%)`**（较官方高出 **+14 题**），Soft **`0.9107`**，空间定位 **`96.09%`**，颜色绑定 **`84.38%`**，背景 **`100.00%`**。
+> **实测对比官方 `MOSS-Image-Base`（`18 GiB` Qwen3.5-9B + `10.5 GiB` BF16 DiT，20 步 / `CFG=3`）**：
+> - **`COSMOSS 550C v1.0`（Universal INT8 单文件 `6.7G`，8 步 / `CFG=1`，全系 RTX 20–50）**：Colab G4 `1024x1024` 实测首帧 **`1.01 s`**（`encode 0.12s` + `denoise 0.79s` @ `0.10 s/step` + `decode 0.10s`，含加载 **`2.58 s`**），GPU 峰值 **`6.75 GiB`**（`arena high-water 6.68 GiB`；`denoise` 仅 `5.37 GiB`，untiled `decode` `6.68 GiB`），CPU 内存峰值 **`0.68 GiB`**。
+> - **`COSMOSS 550W v1.0`（Universal BF16 单文件 `12G`，20 步 / `CFG=3`，全系 RTX 20–50）**：15 图二次元 A/B 实测文本编码 **`0.049 s` vs 官方 `0.407 s`（提速 `8.3×`）**，单图热态 `5.675 s` vs `6.042 s`，厚涂与暗调光影对齐原版 9B。
+> - **RTX 50 Blackwell `NVFP4` 档（`180 int8 + 72 nvfp4` P2 8 步 DiT + `TE 2B`）**：15 图二次元 A/B 实测热态 **`0.708 s/张`（提速 `8.53×`，去噪 `0.595 s` / `9.36×`）**，GPU 峰值 **`5.64 GiB`（−49.6%）**。
+> - **撤回说明**：此前 `36 bf16 + 216 int4_convrot256` 的 Universal INT4 版实测出现严重高饱和拼贴伪影，**不予推荐/发布**；全平台通用请用 **`550C`（INT8）** 或 **`550W`（BF16）**。
+> - **双语组合指令遵循（128 题全量盲测）**：
+>   - `COSMOSS-TE 2B` + 官方 20 步 DiT：Strict **`80/128 (62.50%)`**（较官方 `64/128 (50.00%)` 高出 **+16 题**），Wild **`11/12 (91.67%, Soft 0.9787)`**。
+>   - `COSMOSS-TE 2B` + 8 步 P2 NVFP4 DiT：Strict **`78/128 (60.94%)`**（较官方高出 **+14 题**），Soft **`0.9107`**，空间定位 **`96.09%`**，颜色绑定 **`84.38%`**，背景 **`100.00%`**。
 
 ---
 
@@ -34,8 +36,8 @@
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 官方 `MOSS-Image-Base`（9B + BF16 DiT） | `~28.5 GiB` | 20 / 40 | `64/128 (50.00%)` | `43.75%` | `56.25%` | `0.8736` | `53.91%` | `81.25%` | `89.84%` | `100.00%` | `100.00%` | `10/12 (83.33%, 0.9568)` |
 | `COSMOSS-TE 2B` + 官方 20 步 DiT | `<1 GiB` (TE) | 20 / 40 | **`80/128 (62.50%)`** | **`60.94%`** | **`64.06%`** | `0.8955` | `64.84%` | `75.00%` | `93.75%` | `100.00%` | `100.00%` | **`11/12 (91.67%, 0.9787)`** |
-| **COSMOSS 完整 5 GiB 栈**（TE + 8 步 P2 DiT） | **`~4.6–5.1 GiB`** | **8 / 8** | **`78/128 (60.94%)`** | `57.81%` | **`64.06%`** | **`0.9107`** | `64.84%` | **`84.38%`** | **`96.09%`** | `98.44%` | **`100.00%`** | `7/12 (58.33%, 0.8689)` |
-| 消融：无速度场蒸馏（同 2B + 8 步 P2 DiT） | `~4.6–5.1 GiB` | 8 / 8 | `48/128 (37.50%)` | `45.31%` | `29.69%` | `0.8084` | `38.28%` | `78.91%` | `83.59%` | `98.44%` | `100.00%` | `9/12 (75.00%, 0.8723)` |
+| **COSMOSS 8 步 P2 NVFP4 栈**（RTX 50，TE + 8 步 P2 DiT） | **`5.64 GiB` 峰值（@1024²）** | **8 / 8** | **`78/128 (60.94%)`** | `57.81%` | **`64.06%`** | **`0.9107`** | `64.84%` | **`84.38%`** | **`96.09%`** | `98.44%` | **`100.00%`** | `7/12 (58.33%, 0.8689)` |
+| 消融：无速度场蒸馏（同 2B + 8 步 P2 NVFP4 DiT） | `5.64 GiB` 峰值 | 8 / 8 | `48/128 (37.50%)` | `45.31%` | `29.69%` | `0.8084` | `38.28%` | `78.91%` | `83.59%` | `98.44%` | `100.00%` | `9/12 (75.00%, 0.8723)` |
 
 > **说明与已知边界（诚实披露）**：
 > - 上述 `+14` 至 `+16` 题的提升严格衡量 **中英双语组合指令遵循（Bilingual Compositional Prompt Following）**：计数、颜色-物体绑定、空间方位（含“先提到的一组在上”等指代排序）、标题横幅与背景约束。
@@ -49,16 +51,18 @@
 
 ## 二、按硬件选择部署方案
 
-| 你的硬件 | 推荐 DiT 权重 | 推荐文本编码器 | 推荐运行方式 | 峰值 GPU 显存 |
-| :--- | :--- | :--- | :--- | :---: |
-| **RTX 50 系列（Blackwell `sm_120`）** | `cosmoss-dit-8step-rtx50-nvfp4.safetensors` (`~3.8 GiB`) | `cosmoss-te-2b-w4a8.safetensors` (`0.98 GiB`) | **方式 A：纯 C++ 零 Python** | **`~5.1 GiB`** |
-| **RTX 20 / 30 / 40（`sm_75 / 80 / 89`，≥ 8 GB）** | `cosmoss-dit-8step-int4.safetensors` (`~3.3 GiB`) 或 `cosmoss-dit-8step-int8.safetensors` (`~4.9 GiB`) | `cosmoss-te-2b-w4a8.safetensors` | **方式 A：纯 C++ 零 Python** | **`~4.6–6.2 GiB`** |
-| **NVIDIA 4–6 GB 显卡（GTX 1660 / RTX 3050 4G 等）** | `cosmoss-dit-8step-int4.safetensors`（自动分块流式加载） | `cosmoss-te-2b-w4a8.safetensors`（逐层流式 `<350 MiB`） | **方式 A + `--mode min_memory`** | **`< 4.0 GiB`** |
-| **NVIDIA Volta（Tesla V100，`sm_70`）** | `cosmoss-dit-8step-int4.safetensors` / `int8.safetensors` | `cosmoss-te-2b-w4a8.safetensors` | **Linux CUDA 12 SM70 构建**（见 [`docs/sm70.md`](docs/sm70.md)） | **`~4.6–6.2 GiB`** |
-| **ComfyUI（任意 NVIDIA / Mac / Intel）** | 任意 MOSS-Image DiT + 8 步 DMD | `pt_sub1g/`（`0.94 GiB`）或 `openvino/` | **方式 C：ComfyUI-COSMOSS 节点** | **`~0.94 GiB`（TE）** |
-| **Apple Silicon Mac（M1–M4，≥ 16 GB 统一内存）** | MLX P2 DiT（`4.01 GiB`） | MLX `<1 GiB` 编码器 | **方式 D：原生 MLX** | **`~4.0–4.9 GiB`** |
-| **Intel / AMD CPU 与核显** | 配合远程 GPU 或离线 `--conditioning` | OpenVINO IR 包（`openvino:CPU` / `GPU`） | **方式 E：OpenVINO / 分离部署** | **CPU / iGPU** |
+| 你的硬件 | 推荐产品 / 权重 | 磁盘体积 | 推荐运行方式 | 实测 / 预估 GPU 峰值 |
+| :--- | :--- | :---: | :--- | :---: |
+| **RTX 20 / 30 / 40 / 50（≥ 8 GB，主推）** | **`cosmoss-550c-v1.0.safetensors`**（Universal INT8，8 步） | **6.7G** | **方式 A：单文件 `cosmoss-aio-v1`** | **`6.75 GiB`（实测）** |
+| **全系 N 卡（≥ 12 GB，画质旗舰）** | **`cosmoss-550w-v1.0.safetensors`**（Universal BF16，20 步） | **12G** | **方式 A：单文件 `cosmoss-aio-v1`** | **`~11.2 GiB`（`te2b_dit20` 实测 `11.17 GiB`）** |
+| **RTX 50 系列（Blackwell `sm_120`，极致档）** | `moss_base_dmd8_p2_nvfp4.safetensors`（`180 int8 + 72 nvfp4`）+ `TE 2B` | `~5.8 GiB` | **方式 A：散装或打包 `550c`** | **`5.64 GiB`（实测，热态 `0.708s`）** |
+| **NVIDIA 6 GB 显卡（流式加载）** | **`cosmoss-550c-v1.0.safetensors`** | **6.7G** | **方式 A + `--mode min_memory`** | **`~5.4 GiB`（分块解码避免 `6.68 GiB` 峰值）** |
+| **NVIDIA Volta（Tesla V100，`sm_70`）** | `cosmoss-550c-v1.0.safetensors`（INT8） | **6.7G** | **Linux CUDA 12 SM70 构建**（见 [`docs/sm70.md`](docs/sm70.md)） | **`~6.75 GiB`** |
+| **ComfyUI（任意 NVIDIA / Mac / Intel）** | 任意 MOSS-Image DiT + 8 步 DMD | — | **方式 C：ComfyUI-COSMOSS 节点** | **`~0.94 GiB`（TE）** |
+| **Apple Silicon Mac（M1–M4，≥ 16 GB 统一内存）** | MLX P2 DiT（`4.01 GiB`） | `~4.9 GiB` | **方式 D：原生 MLX** | **`~4.0–4.9 GiB`** |
+| **Intel / AMD CPU 与核显** | 配合远程 GPU 或离线 `--conditioning` | — | **方式 E：OpenVINO / 分离部署** | **CPU / iGPU** |
 
+> 此前 `36 bf16 + 216 int4_convrot256` 的 Universal INT4 版实测存在严重高饱和拼贴伪影，已撤回；请勿使用该版本。
 > AMD ROCm 7（`moss-infer-hip`，见 [`docs/hip.md`](docs/hip.md)）和 Vulkan 兜底后端（`moss-infer-vulkan`，见 [`docs/vulkan.md`](docs/vulkan.md)）当前支持标准 BF16 `reference` 档位文生图。
 
 ---
@@ -74,9 +78,8 @@ COSMOSS/
 ├── vae.safetensors                           # FLUX.2 VAE 权重
 ├── cosmoss-te-2b-w4a8.safetensors            # COSMOSS-TE 2B 原生 C++ 权重（0.98 GiB GPU + CPU-mmap INT8 词表）
 ├── cosmoss-dit-8step-rtx50-nvfp4.safetensors # [RTX 50] 8 步预烘焙 DMD P2 DiT（~3.8 GiB）
-├── cosmoss-dit-8step-int4.safetensors        # [全平台] 8 步预烘焙 DMD P2 DiT（~3.3 GiB）
-├── cosmoss-dit-8step-int8.safetensors        # [可选]   8 步预烘焙 DMD INT8 DiT（~4.9 GiB）
-├── cosmoss-dit-base-int4.safetensors         # [可选]   20 步基础 DiT（用于图生图/重绘/高清修复/编辑）
+├── cosmoss-dit-8step-int8.safetensors        # [全平台] 8 步预烘焙 DMD INT8 DiT（~5.1 GiB，550C 采用）
+├── cosmoss-dit-base-int8.safetensors         # [可选]   20 步基础 INT8 DiT（用于图生图/重绘/高清修复/编辑）
 ├── time_embedding.safetensors                # 8 步 DMD FP32 时间嵌入
 ├── dataspace.safetensors                     # 8 步 DataSpace 采样调度表（仅文生图）
 └── cartridges/                               # COSMOSS Concept Cartridges 热插拔概念卡带目录
@@ -95,9 +98,8 @@ COSMOSS/
   "text_encoder": "cosmoss-te-2b-w4a8.safetensors",
   "dit": {
     "8step_nvfp4": "cosmoss-dit-8step-rtx50-nvfp4.safetensors",
-    "8step_int4": "cosmoss-dit-8step-int4.safetensors",
     "8step_int8": "cosmoss-dit-8step-int8.safetensors",
-    "base_int4": "cosmoss-dit-base-int4.safetensors"
+    "base_int8": "cosmoss-dit-base-int8.safetensors"
   },
   "dmd8": {
     "time_embedding": "time_embedding.safetensors",
@@ -156,24 +158,16 @@ moss-infer quantize ./MOSS-Image-Base \
   --lora ./base8/lora.safetensors --lora-scale 1.0 \
   -o ./COSMOSS/cosmoss-dit-8step-rtx50-nvfp4.safetensors
 
-# 2) 全平台通用 8 步 P2 INT4 DiT（~3.3 GiB，RTX 20/30/40/50 通用）
-moss-infer quantize ./MOSS-Image-Base \
-  --format int4 --recipe mse --fuse-qkv \
-  --keep-bf16 'layers.0.*,layers.1.*,layers.2.*,layers.39.*,layers.40.*,layers.41.*,layers.*.proj.qkv,layers.*.proj.o' \
-  --lora ./base8/lora.safetensors --lora-scale 1.0 \
-  -o ./COSMOSS/cosmoss-dit-8step-int4.safetensors
-
-# 3) 全平台无损 8 步 INT8 DiT（~4.9 GiB）
+# 2) 全平台通用 8 步 INT8 DiT（~5.1 GiB，RTX 20/30/40/50 通用，550C 主推）
 moss-infer quantize ./MOSS-Image-Base \
   --format int8 --fuse-qkv \
   --lora ./base8/lora.safetensors --lora-scale 1.0 \
   -o ./COSMOSS/cosmoss-dit-8step-int8.safetensors
 
-# 4) 可选：20 步基础 INT4 DiT（供图生图 / 重绘 / 高清修复 / 编辑自动切换）
+# 3) 可选：20 步基础 INT8 DiT（供图生图 / 重绘 / 高清修复 / 编辑自动切换）
 moss-infer quantize ./MOSS-Image-Base \
-  --format int4 --recipe mse --fuse-qkv \
-  --keep-bf16 'layers.0.*,layers.1.*,layers.2.*,layers.39.*,layers.40.*,layers.41.*,layers.*.proj.qkv,layers.*.proj.o' \
-  -o ./COSMOSS/cosmoss-dit-base-int4.safetensors
+  --format int8 --fuse-qkv \
+  -o ./COSMOSS/cosmoss-dit-base-int8.safetensors
 ```
 
 导出 `COSMOSS-TE 2B` 并自动写出 `cosmoss.json`（需安装 PyTorch、NumPy、safetensors）：
@@ -211,7 +205,27 @@ python -m tools.seft_comb_deploy.export_portable \
 
 ### 方式 A：纯 C++20/CUDA 零 Python（推荐）
 
-#### A.1 一条命令开箱即用
+#### A.0 单文件 All-in-One Checkpoint（`cosmoss-aio-v1`，最简单）
+
+`cosmoss-550c-v1.0.safetensors`（`6.7G`）和 `cosmoss-550w-v1.0.safetensors`（`12G`）已内置 DiT、`COSMOSS-TE 2B`、FLUX.2 VAE decoder、`tokenizer.json` 及默认参数（`550C` 另含 DMD8 `time_embedding` 与 `dataspace`），无需任何额外目录或参数：
+
+```bash
+# COSMOSS 550C v1.0（Universal INT8，6.7G，8 步极速，8 GB+ 原生常驻直跑）
+./moss-infer generate --model ./cosmoss-550c-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "赛博朋克日漫插画，雨夜中文霓虹招牌写着「夜光拉面」和「星云书店」" \
+  -o out_550c.png
+
+# COSMOSS 550W v1.0（Universal BF16，12G，20 步画质旗舰，对齐原版 9B）
+./moss-infer generate --model ./cosmoss-550w-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "左上方是一只红色陶瓷杯，右下方是一只蓝色玻璃花瓶，放在深色木桌上" \
+  -o out_550w.png
+```
+
+自行打包单文件可用 [`tools/seft_comb_deploy/pack_cosmoss_aio.py`](tools/seft_comb_deploy/pack_cosmoss_aio.py)（流式分块拷贝，内存 `<128 MiB`；Universal INT8 传 `--preset 550c --tier high`，Universal BF16 传 `--preset 550w`）。
+
+#### A.1 模块化单目录开箱即用（`cosmoss.json`）
 
 ```bash
 ./moss-infer generate --model ./COSMOSS \
@@ -248,10 +262,10 @@ python -m tools.seft_comb_deploy.export_portable \
 ./moss-infer generate \
   --model ./COSMOSS \
   --te ./COSMOSS/cosmoss-te-2b-w4a8.safetensors \
-  --dit ./COSMOSS/cosmoss-dit-8step-int4.safetensors \
+  --dit ./COSMOSS/cosmoss-dit-8step-int8.safetensors \
   --vae ./COSMOSS/vae.safetensors \
   --distill ./base8 \
-  --tier turbo \
+  --tier high \
   --size 1024x1024 --seed 42 \
   --prompt "左上方是一只红色陶瓷杯，右下方是一只蓝色玻璃花瓶" \
   -o out.png
@@ -282,7 +296,7 @@ python -m tools.seft_comb_deploy.export_portable \
 
 # ControlNet 色彩 / 深度控制（Ampere+）
 ./moss-infer generate --model ./COSMOSS \
-  --dit ./COSMOSS/cosmoss-dit-base-int4.safetensors --tier turbo \
+  --dit ./COSMOSS/cosmoss-dit-base-int8.safetensors --tier high \
   --control ./moss_depth_control.safetensors --control-scale 1.0 \
   --control-image depth=./depth.png --control-strength 0.9 \
   --steps 20 --cfg 3.0 --prompt "minimalist concrete museum atrium" -o ctrl.png
