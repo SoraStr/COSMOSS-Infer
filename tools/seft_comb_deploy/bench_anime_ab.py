@@ -249,7 +249,7 @@ def build_arm_cmd(arm: str, rows: list[dict[str, str]], out_dir: Path, args: arg
         cmd.extend([
             "--model", str(args.official_dir),
             "--te", str(args.te),
-            "--tier", "reference",
+            "--tier", "high", "--attention", "exact",
             "--steps", "20", "--cfg", "3", "--shift", "5", "--skip-layers", "22",
         ])
     elif arm == "cosmoss_5g":
@@ -386,6 +386,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out-dir", default="/content/cosmoss_anime_ab")
     p.add_argument("--zip-out", default="/content/cosmoss_anime_ab.zip")
+    p.add_argument("--overwrite", action="store_true", help="Re-run arms even if a valid report.json already exists")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -431,10 +432,20 @@ def main(argv: list[str] | None = None) -> None:
     for arm in arms:
         arm_dir = out_dir / arm
         arm_dir.mkdir(parents=True, exist_ok=True)
+        report_path = arm_dir / "report.json"
+        if report_path.is_file() and not args.overwrite:
+            try:
+                cached = parse_session_report(report_path, rows)
+                if all(Path(e["image"]).is_file() for e in cached["items"].values()):
+                    results[arm] = cached
+                    print(f"\n[{arm}] Reusing existing report.json (warm_gen={cached['warm_avg_gen_s']:.2f}s peak={cached['peak_gib']:.2f} GiB)", flush=True)
+                    continue
+            except (json.JSONDecodeError, OSError, RuntimeError, KeyError) as exc:
+                print(f"\n[{arm}] Existing report.json unusable ({exc}); re-running.", flush=True)
         cmd = build_arm_cmd(arm, rows, out_dir, args)
         print(f"\n[{arm}] Running {len(rows)} prompts in one warm session...", flush=True)
         subprocess.run(cmd, check=True)
-        results[arm] = parse_session_report(arm_dir / "report.json", rows)
+        results[arm] = parse_session_report(report_path, rows)
         s = results[arm]
         print(f"[{arm}] Done: warm_gen={s['warm_avg_gen_s']:.2f}s peak={s['peak_gib']:.2f} GiB", flush=True)
 
