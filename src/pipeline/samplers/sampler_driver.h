@@ -55,6 +55,8 @@
 #include "pipeline/samplers/schedules.h"
 #include "runtime/device_arena.h"
 
+#include "weights/safetensors.h"
+
 namespace mi::pipeline {
 
 enum class SamplerKind {
@@ -105,6 +107,7 @@ class DataspaceError : public std::runtime_error {
 // Reads `latent_mix.Q` (F32 [C, C]) and `step_codes` (F32/F64/I64 [N]) from a dataspace.safetensors file.
 // Throws DataspaceError for a malformed or invalid file (std::runtime_error: unreadable).
 DataSpaceParams load_dataspace(const std::string& path);
+DataSpaceParams load_dataspace(const weights::SafetensorsFile& file);
 // Sigmas for the first `steps` codes: code / 1000, then 0. Throws std::invalid_argument if steps is out of range.
 std::vector<float> dataspace_sigmas(const DataSpaceParams& params, int steps);
 

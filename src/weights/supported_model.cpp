@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "models/qwen35_text/seft_comb_encoder.h"
+#include "weights/cosmoss_aio.h"
 #include "util/json.h"
 #include "util/path.h"
 #include "util/regular_file.h"
@@ -416,7 +417,7 @@ void check_supported_dit_file(const fs::path& file) {
     return;
   }
   refuse_other_container(file, "DiT");
-  check_supported_dit_file(SafetensorsFile(file));
+  check_supported_dit_file(open_aio_component(file, kCosmossAioDitPrefix, kCosmossAioDitMetaKey));
 }
 
 void check_supported_gguf_dit(const GgufFile& g) {
@@ -488,7 +489,7 @@ void check_supported_dit_file(const SafetensorsFile& st) {
 
 void check_supported_text_encoder_file(const fs::path& file) {
   refuse_other_container(file, "text encoder");
-  check_supported_text_encoder_file(SafetensorsFile(file));
+  check_supported_text_encoder_file(open_aio_component(file, kCosmossAioTePrefix, kCosmossAioTeMetaKey));
 }
 
 void check_supported_text_encoder_file(const SafetensorsFile& st) {

@@ -21,12 +21,14 @@
 #include <vector>
 
 #include "weights/model_index.h"
+#include "weights/safetensors.h"
 
 namespace mi::flux2_vae {
 
 // Throws weights::FormatError / IoError for unreadable files and weights::IndexError for a file without a complete
 // FLUX.2 decoder (missing or unexpected decoder tensors, non-F32 data).
 weights::ModelIndex index_vae_file(const std::filesystem::path& file);
+weights::ModelIndex index_vae_file(const weights::SafetensorsFile& st);
 
 // The latent statistics of an index's VAE "decoder" group: bn.running_mean and bn.running_var, F32 [128], read from its
 // files. bf16_rounded: rounded to bf16 (round to nearest even), still F32, as the MOSS-Image bundle stores them: the

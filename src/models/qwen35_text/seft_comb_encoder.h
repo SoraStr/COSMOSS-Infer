@@ -164,6 +164,7 @@ struct SeftLinearDesc {
 class SeftCombModel {
  public:
   explicit SeftCombModel(const std::filesystem::path& path);
+  explicit SeftCombModel(weights::SafetensorsFile st);
 
   const std::filesystem::path& path() const { return st_.path(); }
   const weights::SafetensorsFile& safetensors() const { return st_; }

@@ -174,4 +174,21 @@ const TensorInfo* SafetensorsFile::find(std::string_view name) const {
   return nullptr;
 }
 
+SafetensorsFile SafetensorsFile::prefixed_view(std::string_view prefix,
+                                               std::map<std::string, std::string> metadata_override) const {
+  SafetensorsFile view;
+  view.path_ = path_;
+  view.file_size_ = file_size_;
+  view.data_start_ = data_start_;
+  view.metadata_ = std::move(metadata_override);
+  for (const TensorInfo& t : tensors_) {
+    if (t.name.size() > prefix.size() && std::string_view(t.name).starts_with(prefix)) {
+      TensorInfo copy = t;
+      copy.name.erase(0, prefix.size());
+      view.tensors_.push_back(std::move(copy));
+    }
+  }
+  return view;
+}
+
 }  // namespace mi::weights

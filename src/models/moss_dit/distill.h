@@ -16,6 +16,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "weights/safetensors.h"
+
 namespace mi::moss_dit {
 
 struct DistillError : std::runtime_error {
@@ -50,6 +52,7 @@ struct TimeEmbeddingFp32 {
 // [6144]; F32, BF16 or F16; names optionally prefixed "diffusion_model." or "model.diffusion_model.". Any other tensor,
 // a missing or misshaped one, or a non-finite value: DistillError (also wrapping the reader's format / I/O errors).
 TimeEmbeddingFp32 load_time_embedding(const std::filesystem::path& file);
+TimeEmbeddingFp32 load_time_embedding(const weights::SafetensorsFile& st);
 
 // The fp32 step embedder's output for `timestep`: time [3072] (silu MLP over the fp32 sinusoid, sums in double).
 std::vector<float> time_vector_fp32(const TimeEmbeddingFp32& te, float timestep);

@@ -65,7 +65,14 @@ class SafetensorsFile {
   // `__metadata__` string map (empty if absent).
   const std::map<std::string, std::string>& metadata() const { return metadata_; }
 
+  // Returns a zero-copy logical view containing only tensors whose names start with `prefix`,
+  // with `prefix` stripped while keeping absolute file offsets and byte sizes intact.
+  // `metadata_override` replaces `__metadata__` for the view (e.g. a sub-component's saved metadata).
+  SafetensorsFile prefixed_view(std::string_view prefix,
+                                std::map<std::string, std::string> metadata_override = {}) const;
+
  private:
+  SafetensorsFile() = default;
   std::filesystem::path path_;
   std::uint64_t file_size_ = 0;
   std::uint64_t data_start_ = 0;

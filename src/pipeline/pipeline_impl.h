@@ -47,9 +47,11 @@
 #include "runtime/device_arena.h"
 #include "runtime/stream_set.h"
 #include "tokenizer/qwen_bpe.h"
+#include "util/json.h"
 #include "util/path.h"
 #include "util/regular_file.h"
 #include "util/xxh64.h"
+#include "weights/cosmoss_aio.h"
 #include "weights/file_reader.h"
 #include "weights/gguf.h"
 #include "weights/model_index.h"
@@ -337,7 +339,11 @@ inline std::unique_ptr<DitSource> open_dit_file(const std::filesystem::path& fil
     if (converted.unlocked) d->remarks += "; " + gguf_unlocked_remark();
     return d;
   }
-  DitFileInfo info = inspect_dit_file(file, [] { return moss_dit::nvfp4_unsupported_reason(); });
+  DitFileInfo info = (stamp.regular() && weights::is_cosmoss_aio_file(file))
+                         ? inspect_dit_file(
+                               weights::open_aio_component(file, weights::kCosmossAioDitPrefix, weights::kCosmossAioDitMetaKey),
+                               [] { return moss_dit::nvfp4_unsupported_reason(); })
+                         : inspect_dit_file(file, [] { return moss_dit::nvfp4_unsupported_reason(); });
   if (!info.refusal.empty()) throw weights::UnsupportedModelError(info.refusal);
   auto d = std::make_unique<DitSource>();
   d->path = file;
@@ -618,6 +624,16 @@ struct Pipeline::Impl {
     auto it = bundles.find(key);
     if (it == bundles.end()) {
       const auto t0 = Clock::now();
+      if (util::file_info(dir).regular() && weights::is_cosmoss_aio_file(dir)) {
+        if (replaced.has(weights::Component::kTransformer)) dit_file_source(load_s);
+        if (replaced.has(weights::Component::kTextEncoder) && !options.skip_text_encoder) te_file_source(load_s);
+        if (replaced.has(weights::Component::kVae)) vae_file_index();
+        const std::string tok_text = weights::read_aio_tokenizer_json(dir);
+        tok::Tokenizer tokenizer = tok::Tokenizer::from_json(json::parse(tok_text, {.max_values = tok::kMaxTokenizerValues}));
+        it = bundles.emplace(key, std::unique_ptr<Bundle>(new Bundle{dir, weights::ModelIndex{}, std::move(tokenizer), 0})).first;
+        load_s = since(t0);
+        return *it->second;
+      }
       if (!util::file_info(dir).directory()) throw std::invalid_argument("model bundle not found: " + util::path_utf8(dir));
       const bool all_replaced = replaced.has(weights::Component::kTextEncoder) &&
                                 replaced.has(weights::Component::kTransformer) &&

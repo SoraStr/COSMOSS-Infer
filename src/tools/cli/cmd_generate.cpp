@@ -33,6 +33,7 @@
 #include "util/json.h"
 #include "util/path.h"
 #include "util/regular_file.h"
+#include "weights/cosmoss_aio.h"
 
 namespace mi::cli {
 namespace {
@@ -550,20 +551,23 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   const auto given = [&](const char* flag) {
     return std::any_of(flags.begin(), flags.end(), [&](const auto& fv) { return fv.first == flag; });
   };
-  // COSMOSS turnkey single-folder discovery (`cosmoss.json` in --model, or in ./ when --model is omitted).
+  // COSMOSS single-file AIO checkpoint (`cosmoss-aio-v1`) or single-folder bundle (`cosmoss.json`).
+  std::optional<weights::CosmossAioInfo> aio;
   std::optional<CosmossBundle> cosmoss;
   std::optional<CosmossSelection> cosmoss_sel;
   try {
-    if (const auto manifest = find_cosmoss_manifest(req.model)) {
+    if (!req.model.empty() && weights::is_cosmoss_aio_file(req.model)) {
+      aio = weights::read_cosmoss_aio_info(req.model);
+    } else if (const auto manifest = find_cosmoss_manifest(req.model)) {
       cosmoss = load_cosmoss_bundle(*manifest);
       if (req.model.empty()) req.model = cosmoss->dir;
     }
-  } catch (const std::invalid_argument& e) {
+  } catch (const std::exception& e) {
     if (check) return check_refused(e.what(), quiet);
     std::cerr << "moss-infer generate: " << e.what() << "\n" << kUsage;
     return 2;
   }
-  if (!given("--tier") && !cosmoss.has_value()) {
+  if (!given("--tier") && !cosmoss.has_value() && !(aio.has_value() && !aio->defaults.tier.empty())) {
     std::cerr << "moss-infer generate: --tier is required: reference, high or turbo\n" << kUsage;
     return 2;
   }
@@ -605,6 +609,32 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
     if (mask.empty()) mask = param_path("mask");
     if (hires.empty()) hires = param_string("hires");
     const bool image_conditioned = !init_image.empty() || !mask.empty() || !hires.empty() || !reference_images.empty();
+
+    if (aio.has_value()) {
+      if (!given("--dit") && aio->has_dit) options.dit_file = req.model;
+      if (!given("--te") && conditioning_file.empty() && aio->has_te) options.text_encoder_file = req.model;
+      if (!given("--vae") && aio->has_vae) options.vae_file = req.model;
+      if (aio->defaults.has_dmd8) {
+        if (aio->has_dmd8_te && !given("--time-embedding")) options.time_embedding_file = req.model;
+        if (aio->has_dmd8_ds && !given("--sampler") && !given("--dataspace") && !distill_dataspace) {
+          req.sampler = pipeline::SamplerKind::kDataSpace;
+          req.dataspace_path = req.model;
+        }
+      } else if (!given("--sampler") && !distill_dataspace && !aio->defaults.sampler.empty()) {
+        req.sampler = pipeline::parse_sampler(aio->defaults.sampler);
+      }
+      if (!given("--steps") && !in_params("steps") && aio->defaults.steps) req.steps = *aio->defaults.steps;
+      if (!given("--cfg") && !in_params("cfg") && aio->defaults.cfg) req.cfg = *aio->defaults.cfg;
+      if (!given("--shift") && !in_params("shift") && aio->defaults.shift) req.shift = *aio->defaults.shift;
+      if (!given("--skip-layers") && !in_params("uncond_skip_layers") && aio->defaults.skip_layers) {
+        req.uncond_skip_layers = *aio->defaults.skip_layers;
+      }
+      if (!given("--tier") && !aio->defaults.tier.empty()) options.tier = planner::parse_tier(aio->defaults.tier);
+      if (!given("--attention") && !aio->defaults.attention.empty()) {
+        options.attention = aio->defaults.attention == "auto" ? std::optional<planner::AttentionMode>()
+                                                              : planner::parse_attention(aio->defaults.attention);
+      }
+    }
 
     if (cosmoss.has_value()) {
       if (!given("--vae")) {
@@ -653,10 +683,11 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       if (!given("--steps") && !in_params("steps") && distill_steps > 0) req.steps = distill_steps;
     }
     if (!pending_distill_loras.empty()) {
+      const bool baked_by_aio = aio.has_value() && aio->defaults.baked_dmd_lora;
       const bool baked_by_manifest = cosmoss.has_value() && cosmoss_sel.has_value() && cosmoss_sel->is_8step &&
                                      cosmoss->dmd8.baked_lora;
       const bool baked_by_header = !options.dit_file.empty() && file_has_baked_dmd_lora(options.dit_file);
-      if (baked_by_manifest || baked_by_header) {
+      if (baked_by_aio || baked_by_manifest || baked_by_header) {
         for (const auto& pd : pending_distill_loras) {
           std::fprintf(stderr,
                        "note: skipping distill LoRA %s because the selected DiT already has baked DMD8 LoRA\n",

@@ -14,6 +14,7 @@
 #include "util/path.h"
 #include "util/regular_file.h"
 #include "weights/file_reader.h"
+#include "weights/cosmoss_aio.h"
 #include "weights/gguf.h"
 #include "weights/model_index.h"
 #include "weights/safetensors.h"
@@ -292,7 +293,8 @@ bool has_baked_dmd_lora(const std::map<std::string, std::string>& metadata) {
 bool file_has_baked_dmd_lora(const fs::path& dit_path) {
   if (dit_path.empty() || !util::file_info(dit_path).regular() || weights::is_gguf_file(dit_path)) return false;
   try {
-    const weights::SafetensorsFile st(dit_path);
+    const weights::SafetensorsFile st = weights::open_aio_component(
+        dit_path, weights::kCosmossAioDitPrefix, weights::kCosmossAioDitMetaKey);
     return has_baked_dmd_lora(st.metadata());
   } catch (const std::exception&) {
     return false;

@@ -12,6 +12,7 @@
 #include "util/regular_file.h"
 #include "weights/file_reader.h"
 #include "weights/quant/quant_codec.h"
+#include "weights/cosmoss_aio.h"
 #include "weights/safetensors.h"
 
 namespace mi::moss_dit {
@@ -78,7 +79,17 @@ DistillBundle open_distill_bundle(const fs::path& dir) {
 
 TimeEmbeddingFp32 load_time_embedding(const fs::path& file) {
   try {
-    const weights::SafetensorsFile st(file);
+    return load_time_embedding(weights::open_aio_component(file, weights::kCosmossAioDmd8TePrefix, nullptr));
+  } catch (const DistillError&) {
+    throw;
+  } catch (const std::exception& e) {
+    fail(util::path_utf8(file) + ": " + e.what());
+  }
+}
+
+TimeEmbeddingFp32 load_time_embedding(const weights::SafetensorsFile& st) {
+  const fs::path& file = st.path();
+  try {
     struct Want {
       std::vector<float>* dst;
       std::vector<std::int64_t> shape;

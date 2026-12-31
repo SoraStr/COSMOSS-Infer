@@ -14,6 +14,8 @@
 #include "pipeline/report_json.h"
 #include "util/path.h"
 #include "util/regular_file.h"
+#include "weights/cosmoss_aio.h"
+#include "weights/safetensors.h"
 
 namespace mi::api {
 
@@ -102,8 +104,15 @@ JobShape job_shape(const pipeline::Request& q) {
 ModelBytes model_bytes(const std::filesystem::path& model, const std::filesystem::path& text_encoder_file,
                        const std::filesystem::path& vae_file, bool skip_text_encoder) {
   ModelBytes b;
-  b.text_encoder = skip_text_encoder ? 0 : weight_bytes(text_encoder_file, model / "text_encoder");
-  b.vae = weight_bytes(vae_file, model / "vae");
+  const auto component_bytes = [](const std::filesystem::path& file, const std::filesystem::path& folder,
+                                  std::string_view prefix) -> std::uint64_t {
+    if (!file.empty() && weights::is_cosmoss_aio_file(file)) {
+      return weights::aio_component_bytes(weights::SafetensorsFile(file), prefix);
+    }
+    return weight_bytes(file, folder);
+  };
+  b.text_encoder = skip_text_encoder ? 0 : component_bytes(text_encoder_file, model / "text_encoder", weights::kCosmossAioTePrefix);
+  b.vae = component_bytes(vae_file, model / "vae", weights::kCosmossAioVaePrefix);
   return b;
 }
 

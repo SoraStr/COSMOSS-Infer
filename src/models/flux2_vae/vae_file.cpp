@@ -1,4 +1,5 @@
 #include "models/flux2_vae/vae_file.h"
+#include "weights/cosmoss_aio.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -65,7 +66,11 @@ std::string vae_file_tensor_name(const std::string& key) {
 }
 
 weights::ModelIndex index_vae_file(const std::filesystem::path& file) {
-  const weights::SafetensorsFile st(file);
+  return index_vae_file(weights::open_aio_component(file, weights::kCosmossAioVaePrefix, weights::kCosmossAioVaeMetaKey));
+}
+
+weights::ModelIndex index_vae_file(const weights::SafetensorsFile& st) {
+  const std::filesystem::path& file = st.path();
   // Optional common prefix.
   std::string prefix;
   for (const char* p : {"vae.", "first_stage_model."}) {

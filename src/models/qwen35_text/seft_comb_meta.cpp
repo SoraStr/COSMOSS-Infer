@@ -1,6 +1,7 @@
 // Pure-host metadata parsing, strict validation, role-ID assignment, and SeftCombModel loader
 // for native SEFT-COMB v8.2 text encoders (zero CUDA dependency; directly unit-testable on host).
 #include "models/qwen35_text/seft_comb_encoder.h"
+#include "weights/cosmoss_aio.h"
 
 #include <algorithm>
 #include <cmath>
@@ -181,7 +182,8 @@ bool is_seft_comb_file(const weights::SafetensorsFile& st) {
 bool is_seft_comb_file(const std::filesystem::path& path) {
   if (!util::file_info(path).regular()) return false;
   try {
-    const weights::SafetensorsFile st(path);
+    const weights::SafetensorsFile st = weights::open_aio_component(
+        path, weights::kCosmossAioTePrefix, weights::kCosmossAioTeMetaKey);
     return is_seft_comb_file(st);
   } catch (const std::exception&) {
     return false;
@@ -288,9 +290,12 @@ std::vector<std::int32_t> build_moss_role_ids(std::span<const std::int64_t> cu_s
 }
 
 SeftCombModel::SeftCombModel(const std::filesystem::path& path)
-    : st_(path), cfg_(parse_and_validate_seft_comb(st_)) {
+    : SeftCombModel(weights::open_aio_component(path, weights::kCosmossAioTePrefix, weights::kCosmossAioTeMetaKey)) {}
+
+SeftCombModel::SeftCombModel(weights::SafetensorsFile st)
+    : st_(std::move(st)), cfg_(parse_and_validate_seft_comb(st_)) {
   using weights::DType;
-  const weights::FileReader reader(path);
+  const weights::FileReader reader(st_.path());
 
   // 1. Validate host-resident embedding table
   if (cfg_.embed_bits == 16) {

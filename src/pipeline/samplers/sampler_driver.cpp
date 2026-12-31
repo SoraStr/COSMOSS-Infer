@@ -13,6 +13,7 @@
 #include "pipeline/samplers/sampler_kernels.h"
 #include "pipeline/samplers/torch_cuda_randn.h"
 #include "weights/file_reader.h"
+#include "weights/cosmoss_aio.h"
 #include "weights/safetensors.h"
 
 namespace mi::pipeline {
@@ -133,11 +134,15 @@ NoiseSource parse_noise_source(std::string_view name) {
 DataSpaceParams load_dataspace(const std::string& path) {
   std::optional<weights::SafetensorsFile> opened;
   try {
-    opened.emplace(util::path_from_utf8(path));
+    opened.emplace(weights::open_aio_component(util::path_from_utf8(path), weights::kCosmossAioDmd8DsPrefix, nullptr));
   } catch (const weights::FormatError& e) {
     throw DataspaceError(e.what());
   }
-  const weights::SafetensorsFile& file = *opened;
+  return load_dataspace(*opened);
+}
+
+DataSpaceParams load_dataspace(const weights::SafetensorsFile& file) {
+  const std::string path = util::path_utf8(file.path());
   const weights::TensorInfo* q = file.find("latent_mix.Q");
   const weights::TensorInfo* codes = file.find("step_codes");
   if (q == nullptr || codes == nullptr) throw DataspaceError(path + ": expected tensors latent_mix.Q and step_codes");
