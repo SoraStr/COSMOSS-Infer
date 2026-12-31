@@ -37,6 +37,7 @@
 #include "planner/planner.h"
 #include "util/path.h"
 #include "util/regular_file.h"
+#include "weights/cosmoss_aio.h"
 
 namespace mi::api {
 
@@ -158,17 +159,41 @@ bool is_none_sentinel(const char* utf8) {
   return s == "none";
 }
 
-// The bundle directory `p` names, after the format checks.
-fs::path model_dir(const mi_engine_params& p) {
+// The bundle directory or cosmoss-aio-v1 single file `p` names, after the format checks.
+fs::path resolve_model(const mi_engine_params& p, std::optional<weights::CosmossAioInfo>& out_aio) {
+  out_aio.reset();
   if (p.model_path == nullptr || *p.model_path == '\0') throw std::invalid_argument("model_path is required.");
   const fs::path path = user_path(p.model_path, "model_path");
   const util::FileInfo info = util::file_info(path);
-  if (p.model_format == MI_MODEL_FORMAT_COMFYUI || (p.model_format == MI_MODEL_FORMAT_AUTO && info.regular())) {
+  if (p.model_format == MI_MODEL_FORMAT_COMFYUI) {
     throw NotSupportedError("ComfyUI model files are not supported as model_path; pass a Hugging Face bundle directory "
-                            "(component files go in dit_file, text_encoder_file and vae_file).");
+                            "or a cosmoss-aio-v1 checkpoint (component files go in dit_file, text_encoder_file and vae_file).");
   }
   if (p.model_format != MI_MODEL_FORMAT_AUTO && p.model_format != MI_MODEL_FORMAT_HF_BUNDLE) {
     unknown("model_format", static_cast<int>(p.model_format));
+  }
+  if (p.model_format == MI_MODEL_FORMAT_AUTO && info.regular()) {
+    if (weights::is_cosmoss_aio_file(path)) {
+      weights::CosmossAioInfo aio = weights::read_cosmoss_aio_info(path);
+      const bool skip_te = is_none_sentinel(p.text_encoder_file);
+      if (!given(p.dit_file) && !aio.has_dit) {
+        throw ModelError("cosmoss-aio-v1 checkpoint has no DiT weights (dit.*): " + std::string(p.model_path));
+      }
+      if (!skip_te && !given(p.text_encoder_file) && !aio.has_te) {
+        throw ModelError("cosmoss-aio-v1 checkpoint has no text encoder weights (te.*): " + std::string(p.model_path));
+      }
+      if (!given(p.vae_file) && !aio.has_vae) {
+        throw ModelError("cosmoss-aio-v1 checkpoint has no VAE weights (vae.*): " + std::string(p.model_path));
+      }
+      if (!aio.has_tokenizer) {
+        throw ModelError("cosmoss-aio-v1 checkpoint has no embedded tokenizer (meta.tokenizer_json): " +
+                         std::string(p.model_path));
+      }
+      out_aio = std::move(aio);
+      return path;
+    }
+    throw NotSupportedError("ComfyUI model files are not supported as model_path; pass a Hugging Face bundle directory "
+                            "(component files go in dit_file, text_encoder_file and vae_file).");
   }
   if (!info.directory()) throw std::invalid_argument("model bundle not found: " + std::string(p.model_path));
   const bool skip_te = is_none_sentinel(p.text_encoder_file);
@@ -400,7 +425,10 @@ pipeline::ResizeMode to_resize(mi_resize_mode m) {
   unknown("resize", static_cast<int>(m));
 }
 
-pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embedding, bool load_images, bool preload) {
+namespace {
+
+pipeline::Request to_request_aio(const mi_gen_params& p, fs::path* distill_time_embedding, bool load_images, bool preload,
+                                 const weights::CosmossAioInfo* aio) {
   if (p.prompt == nullptr && !preload) throw std::invalid_argument("Enter a prompt.");
   // A distill bundle supplies what the caller left unset (cmd_generate's --distill).
   std::optional<moss_dit::DistillBundle> distill;
@@ -447,19 +475,47 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
     q.loras.push_back({existing_file(l.path, name + ".path"), static_cast<float>(l.strength)});
   }
   if (p.preview_interval < 1) throw std::invalid_argument("preview_interval must be at least 1.");
+  if (p.cartridges_count > 0 && p.cartridges == nullptr) {
+    throw std::invalid_argument("cartridges: NULL array with a nonzero count.");
+  }
+  if (p.cartridges_count > kMaxCartridges) {
+    throw std::invalid_argument("cartridges: at most " + std::to_string(kMaxCartridges) + " entries (got " +
+                                std::to_string(p.cartridges_count) + ").");
+  }
+  for (std::size_t i = 0; i < p.cartridges_count; ++i) {
+    const mi_cartridge& c = p.cartridges[i];
+    const std::string name = "cartridges[" + std::to_string(i) + "]";
+    if (c.path == nullptr || *c.path == '\0') throw std::invalid_argument(name + ".path is required.");
+    if (!std::isfinite(c.scale) || std::fabs(c.scale) > FLT_MAX) {
+      throw std::invalid_argument(name + ".scale must be a finite number.");
+    }
+    q.cartridges.push_back({existing_file(c.path, name + ".path"), static_cast<float>(c.scale)});
+  }
 
-  // The distill bundle: its LoRA, and its dataspace file for the sampler when that is unset (EULER without a dataspace
-  // file) and for an explicit DATASPACE without one.
+  // The distill bundle: its LoRA (unless baked into an AIO checkpoint), and its dataspace file for the sampler when
+  // that is unset (EULER without a dataspace file) and for an explicit DATASPACE without one.
   bool distill_dataspace = false;
   if (distill) {
-    if (!distill->lora.empty()) q.loras.push_back({distill->lora, 1.0f});
-    check_lora_count(q.loras.size(), ", the distill bundle's included");
+    if (!distill->lora.empty() && !(aio != nullptr && aio->defaults.baked_dmd_lora)) {
+      q.loras.push_back({distill->lora, 1.0f});
+      check_lora_count(q.loras.size(), ", the distill bundle's included");
+    }
     if (!distill->dataspace.empty() && p.sampler == MI_SAMPLER_EULER && q.dataspace_path.empty()) {
       q.sampler = pipeline::SamplerKind::kDataSpace;
       distill_dataspace = true;
     }
     if (!distill->dataspace.empty() && q.sampler == pipeline::SamplerKind::kDataSpace && q.dataspace_path.empty()) {
       q.dataspace_path = distill->dataspace;
+    }
+  }
+  bool aio_dataspace = false;
+  if (aio != nullptr && p.sampler == MI_SAMPLER_EULER && q.dataspace_path.empty() && !distill_dataspace) {
+    if (aio->defaults.has_dmd8 && aio->has_dmd8_ds) {
+      q.sampler = pipeline::SamplerKind::kDataSpace;
+      q.dataspace_path = aio->path;
+      aio_dataspace = true;
+    } else if (!aio->defaults.sampler.empty()) {
+      q.sampler = pipeline::parse_sampler(aio->defaults.sampler);
     }
   }
   // The dataspace sampler's file, read whenever it runs: its step codes bound the steps.
@@ -469,15 +525,19 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
     try {
       step_codes = pipeline::load_dataspace(util::path_utf8(file)).step_codes.size();
     } catch (const pipeline::DataspaceError& e) {
-      throw ModelError(std::string(distill_dataspace ? "distill_dir: " : "dataspace_path: ") + e.what());
+      throw ModelError(std::string(aio_dataspace ? "model_path: " : distill_dataspace ? "distill_dir: " : "dataspace_path: ") +
+                       e.what());
     }
   }
 
   // The unset markers (mossinfer.h): steps 0, a negative cfg, a negative denoise strength.
   if (p.steps < 0) throw std::invalid_argument("Steps must be positive (0 means unset).");
-  q.steps = p.steps != 0 ? p.steps : step_codes ? static_cast<int>(*step_codes) : MI_DEFAULT_STEPS;
+  q.steps = p.steps != 0 ? p.steps
+            : step_codes ? static_cast<int>(*step_codes)
+            : (aio != nullptr && aio->defaults.steps) ? *aio->defaults.steps
+            : MI_DEFAULT_STEPS;
   if (!std::isfinite(p.cfg)) throw std::invalid_argument("CFG must be a finite number (a negative value means unset).");
-  q.cfg = p.cfg >= 0 ? p.cfg : distill ? 1.0 : MI_DEFAULT_CFG;
+  q.cfg = p.cfg >= 0 ? p.cfg : distill ? 1.0 : (aio != nullptr && aio->defaults.cfg) ? *aio->defaults.cfg : MI_DEFAULT_CFG;
   if (!std::isfinite(p.denoise_strength)) {
     throw std::invalid_argument("Denoise strength must be a finite number (a negative value means unset).");
   }
@@ -653,6 +713,10 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
     throw std::invalid_argument("distill_dir selected the bundle's dataspace sampler, which cannot start from an image "
                                 "(init_image, hires_width / hires_height); set sampler to use another sampler.");
   }
+  if (aio_dataspace && (init.given() || q.hires.enabled())) {
+    throw std::invalid_argument("model_path uses an 8-step dataspace schedule, which cannot start from an image "
+                                "(init_image, hires_width / hires_height); set sampler or load a 20-step model.");
+  }
   if (preload) {
     // The prompt is the one thing a preload need not have: the rest is checked as for a generation.
     std::string prompt = std::move(q.prompt);
@@ -669,9 +733,18 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
   return q;
 }
 
-void validate(const mi_gen_params& params) { to_request(params, nullptr, false); }
+}  // namespace
 
-pipeline::PipelineOptions to_options(const mi_engine_params& p) {
+pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embedding, bool load_images, bool preload) {
+  return to_request_aio(p, distill_time_embedding, load_images, preload, nullptr);
+}
+
+void validate(const mi_gen_params& params) { to_request_aio(params, nullptr, false, false, nullptr); }
+
+namespace {
+
+pipeline::PipelineOptions to_options_aio(const mi_engine_params& p,
+                                         const std::optional<weights::CosmossAioInfo>& aio) {
   pipeline::PipelineOptions o;
   switch (p.mode) {
     case MI_MODE_MIN_MEMORY: o.mode = planner::Mode::kMinMemory; break;
@@ -702,8 +775,28 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
     o.text_encoder_file = component(p.text_encoder_file, "text_encoder_file");
   }
   o.vae_file = component(p.vae_file, "vae_file");
-  o.tier = to_tier(p.tier);
+  if (aio.has_value()) {
+    if (o.dit_file.empty() && aio->has_dit) o.dit_file = aio->path;
+    if (!o.skip_text_encoder && o.text_encoder_file.empty() && aio->has_te) o.text_encoder_file = aio->path;
+    if (o.vae_file.empty() && aio->has_vae) o.vae_file = aio->path;
+  }
+  if (p.tier == MI_TIER_AUTO && aio.has_value() && !aio->defaults.tier.empty()) {
+    try {
+      o.tier = planner::parse_tier(aio->defaults.tier);
+    } catch (const std::invalid_argument& e) {
+      throw ModelError(std::string("cosmoss_defaults.tier: ") + e.what());
+    }
+  } else {
+    o.tier = to_tier(p.tier);
+  }
   o.attention = to_attention(p.attention);
+  if (!o.attention.has_value() && aio.has_value() && !aio->defaults.attention.empty() && aio->defaults.attention != "auto") {
+    try {
+      o.attention = planner::parse_attention(aio->defaults.attention);
+    } catch (const std::invalid_argument& e) {
+      throw ModelError(std::string("cosmoss_defaults.attention: ") + e.what());
+    }
+  }
   o.lora_strict = p.lora_strict != 0;
   // certificate_dirs / certificate_dirs_count: reserved since 2.0, ignored.
   switch (p.dit_direct_io) {
@@ -732,7 +825,16 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
       o.time_embedding_file = b.time_embedding;
     }
   }
+  if (aio.has_value() && aio->defaults.has_dmd8 && aio->has_dmd8_te && o.time_embedding_file.empty()) {
+    o.time_embedding_file = aio->path;
+  }
   return o;
+}
+
+}  // namespace
+
+pipeline::PipelineOptions to_options(const mi_engine_params& p) {
+  return to_options_aio(p, std::nullopt);
 }
 
 Generation to_generation(const pipeline::Request& q, pipeline::Result& r, bool include_prompts) {
@@ -904,6 +1006,7 @@ Generation to_generation(const pipeline::Request& q, pipeline::Result& r, bool i
 
 struct PipelineAdapter::Impl {
   fs::path model;
+  std::optional<weights::CosmossAioInfo> aio;
   fs::path time_embedding;  // PipelineOptions::time_embedding_file
   fs::path cache_dir;       // PipelineOptions::cache_dir (the hardware profile's directory)
   int device = 0;
@@ -930,8 +1033,8 @@ const planner::HardwareProfile& PipelineAdapter::Impl::rates() {
 }
 
 PipelineAdapter::PipelineAdapter(const mi_engine_params& params, bool plan_only) : impl_(std::make_unique<Impl>()) {
-  impl_->model = model_dir(params);
-  pipeline::PipelineOptions options = to_options(params);
+  impl_->model = resolve_model(params, impl_->aio);
+  pipeline::PipelineOptions options = to_options_aio(params, impl_->aio);
   options.plan_only = plan_only;
   impl_->time_embedding = options.time_embedding_file;
   impl_->cache_dir = options.cache_dir;
@@ -1022,7 +1125,7 @@ auto cold_on_throw(HeldModels& held, F&& call) {
 Generation PipelineAdapter::generate(const mi_gen_params& params, const std::atomic<bool>& cancel) {
   const auto t0 = Clock::now();
   fs::path distill_te;
-  pipeline::Request q = to_request(params, &distill_te, true);
+  pipeline::Request q = to_request_aio(params, &distill_te, true, false, impl_->aio ? &*impl_->aio : nullptr);
   q.model = impl_->model;
   check_distill_time_embedding(impl_->time_embedding, distill_te);
   // The CUDA device is per host thread; the caller's thread may not be the one that created the engine.
@@ -1075,7 +1178,7 @@ Generation PipelineAdapter::generate(const mi_gen_params& params, const std::ato
 void PipelineAdapter::check(const mi_gen_params& params, CheckFindings& out) {
   // As generate(): the request, the distill bundle's step embedder, the device.
   fs::path distill_te;
-  pipeline::Request q = to_request(params, &distill_te, true);
+  pipeline::Request q = to_request_aio(params, &distill_te, true, false, impl_->aio ? &*impl_->aio : nullptr);
   q.model = impl_->model;
   check_distill_time_embedding(impl_->time_embedding, distill_te);
   const backend::ScopedCurrentContext restore;
@@ -1129,7 +1232,7 @@ Generation PipelineAdapter::preload(const mi_gen_params& params, const std::atom
   // the request's size and which images it has, but the plan's explanation names the init image's own size (a 1x1
   // stand-in would show there), and a file that cannot be decoded fails the preload as it would the generation instead
   // of passing it. One decode is small next to the model loads.
-  options.request = to_request(params, &distill_te, true, true);
+  options.request = to_request_aio(params, &distill_te, true, true, impl_->aio ? &*impl_->aio : nullptr);
   pipeline::Request& q = options.request;
   q.model = impl_->model;
   q.save_metadata = false;  // no image
@@ -1185,7 +1288,7 @@ int PipelineAdapter::device() const { return impl_->device; }
 
 pipeline::Request PipelineAdapter::session_request(const mi_gen_params& params) {
   fs::path distill_te;
-  pipeline::Request q = to_request(params, &distill_te, true, true);  // as preload(): the prompt optional
+  pipeline::Request q = to_request_aio(params, &distill_te, true, true, impl_->aio ? &*impl_->aio : nullptr);  // as preload(): the prompt optional
   q.model = impl_->model;
   q.save_metadata = false;
   check_distill_time_embedding(impl_->time_embedding, distill_te);

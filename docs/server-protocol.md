@@ -133,6 +133,8 @@ The server's environment steers the search: `MOSSINFER_CUDA_LIBS` (`auto`: the b
 | `references` | `MI_CAP_REFERENCE_IMAGES` | true | `generate`'s and `preload`'s `references` |
 | `vision_references` | `MI_CAP_VISION_REFERENCES` | true | `generate`'s, `preload`'s and `check`'s `vision_references` |
 | `vision_guidance` | `MI_CAP_VISION_GUIDANCE` | true | `vision_references`' `weight` guides the sampling, and its `start` / `stop` |
+| `cartridges` | `MI_CAP_CARTRIDGES` | true | `generate`'s, `preload`'s and `check`'s `cartridges` (`cosmoss-cartridge-v1` concept plugins) |
+| `cosmoss_aio` | `MI_CAP_COSMOSS_AIO` | true | `load`'s `model` accepts a single-file `cosmoss-aio-v1` `.safetensors` checkpoint (`tier` optional) |
 | `accel` | `MI_CAP_ACCEL` | true | `generate`'s `cfg_truncation`, `step_cache`, `step_cache_threshold` |
 | `preload` | `MI_CAP_PRELOAD` | true | the `preload` method |
 | `release` | `MI_CAP_RELEASE` | true | the `release` method; the report's `dit_load` |
@@ -151,8 +153,8 @@ Creates the engine. A loaded engine is released first, because two engines would
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
-| `model` | string | required | bundle directory (`{text_encoder, tokenizer, transformer, vae}`) |
-| `tier` | string | required | `"reference"`, `"high"`, `"turbo"` ([c-api.md](c-api.md#tier-and-attention)). Absent or null: `invalid_params` (`"tier" is required: reference, high or turbo`), checked once every other parameter is valid. |
+| `model` | string | required | bundle directory (`{text_encoder, tokenizer, transformer, vae}`), or a single-file `cosmoss-aio-v1` `.safetensors` checkpoint (with `capabilities.cosmoss_aio`) |
+| `tier` | string | required for bundles | `"reference"`, `"high"`, `"turbo"` ([c-api.md](c-api.md#tier-and-attention)). Absent or null for a bundle (or non-`.safetensors` path): `invalid_params` (`"tier" is required: reference, high or turbo`). A `cosmoss-aio-v1` file may omit `tier` to use its `cosmoss_defaults.tier`. |
 | `mode` | string | `"balanced"` | `"min_memory"`, `"balanced"`, `"max_speed"` |
 | `device` | integer | 0 | CUDA ordinal |
 | `vram_budget_bytes` | integer | 0 (auto) | cap on the process's device memory, CUDA context included |
@@ -216,6 +218,7 @@ The params are those of `parameters.json`, plus `output`:
 | `s_noise` | number | 1.0 (the stochastic samplers); finite and ≥ 0 |
 | `dataspace` | string | none. The `dataspace` sampler's parameters file: required by it, and then it must exist. |
 | `loras` | array | `[]`. Objects `{"path": string, "strength": number}`, applied in order, at most 64. `path` is required and must name an existing file; `strength` defaults to 1 and must be finite. Other members, and a member given twice, are rejected. |
+| `cartridges` | array | `[]`. Objects `{"path": string, "scale": number}`, applied in order, at most 64 (with `capabilities.cartridges`). `path` is required and must name an existing `cosmoss-cartridge-v1` file; `scale` defaults to 1 and must be finite. Requires a native SEFT-COMB text encoder (e.g. `cosmoss-te-2b-*` or a `cosmoss-aio-v1` checkpoint). Other members, and a member given twice, are rejected. |
 | `save_metadata` | bool | true: the PNG carries the generation settings (`generation` and `parameters` text chunks, [c-api.md](c-api.md#png-metadata)) |
 | `include_prompts` | bool | true: the metadata includes the prompt and negative prompt |
 | `preview_output` | string | none. A PNG path that the server rewrites with a latent preview during sampling (see the `preview` event). |

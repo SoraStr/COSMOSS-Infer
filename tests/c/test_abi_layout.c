@@ -118,7 +118,7 @@ int main(void) {
   FIELD(mi_progress, fraction, 40);
   FIELD(mi_progress, eta_seconds, 48);
 
-  SIZE(mi_gen_params, 464);
+  SIZE(mi_gen_params, 480);
   FIELD(mi_gen_params, struct_size, 0);
   FIELD(mi_gen_params, prompt, 8);
   FIELD(mi_gen_params, negative_prompt, 16);
@@ -191,6 +191,12 @@ int main(void) {
   FIELD(mi_gen_params, vision_start, 448);
   FIELD(mi_gen_params, vision_stop, 456);
   FIELD(mi_gen_params, _reserved7, 444);
+  FIELD(mi_gen_params, cartridges, 464);
+  FIELD(mi_gen_params, cartridges_count, 472);
+
+  SIZE(mi_cartridge, 16); /* array element without struct_size: frozen */
+  FIELD(mi_cartridge, path, 0);
+  FIELD(mi_cartridge, scale, 8);
 
   SIZE(mi_reference_image, 24); /* array element without struct_size: frozen */
   FIELD(mi_reference_image, image, 0);

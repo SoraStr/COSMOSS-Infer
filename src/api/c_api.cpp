@@ -148,7 +148,7 @@ MI_LAYOUT(mi_progress, step_seconds, 24);
 MI_LAYOUT(mi_progress, elapsed_seconds, 32);  // the 1.0.0 layout ends here (40 bytes)
 MI_LAYOUT(mi_progress, fraction, 40);
 MI_LAYOUT(mi_progress, eta_seconds, 48);
-static_assert(sizeof(mi_gen_params) == 464);
+static_assert(sizeof(mi_gen_params) == 480);
 MI_LAYOUT(mi_gen_params, struct_size, 0);
 MI_LAYOUT(mi_gen_params, prompt, 8);
 MI_LAYOUT(mi_gen_params, negative_prompt, 16);
@@ -220,6 +220,11 @@ MI_LAYOUT(mi_gen_params, reference_max_edge, 392);
 MI_LAYOUT(mi_gen_params, _reserved5, 396);
 MI_LAYOUT(mi_gen_params, lora_placement, 400);
 MI_LAYOUT(mi_gen_params, _reserved6, 404);
+MI_LAYOUT(mi_gen_params, cartridges, 464);
+MI_LAYOUT(mi_gen_params, cartridges_count, 472);
+static_assert(sizeof(mi_cartridge) == 16);  // array element: no struct_size, frozen
+MI_LAYOUT(mi_cartridge, path, 0);
+MI_LAYOUT(mi_cartridge, scale, 8);
 static_assert(sizeof(mi_reference_image) == 24);  // array element: no struct_size, frozen
 MI_LAYOUT(mi_reference_image, image, 0);
 MI_LAYOUT(mi_reference_image, image_path, 8);
@@ -513,7 +518,7 @@ constexpr std::size_t kEngineParamsSizes[] = {offsetof(mi_engine_params, dit_fil
 constexpr std::size_t kGenParamsSizes[] = {offsetof(mi_gen_params, scheduler), offsetof(mi_gen_params, init_image),
                                             offsetof(mi_gen_params, control_adapter), offsetof(mi_gen_params, reference_images),
                                             offsetof(mi_gen_params, vision_images), offsetof(mi_gen_params, vision_start),
-                                            sizeof(mi_gen_params)};
+                                            offsetof(mi_gen_params, cartridges), sizeof(mi_gen_params)};
 // Output structs that grew: mi_timings (0.1.0: 104 bytes, 1.0.0: 128), mi_probe_info (0.2.0: 576 bytes).
 constexpr std::size_t kTimingsSizes[] = {offsetof(mi_timings, vae_encoder_load_s), offsetof(mi_timings, lora_load_s),
                                          sizeof(mi_timings)};
@@ -530,8 +535,9 @@ static_assert(kEngineParamsSizes[2] == 136 && kTimingsSizes[1] == 128 && kMemory
 static_assert(kEngineParamsSizes[0] == 80 && kGenParamsSizes[0] == 168 && kTimingsSizes[0] == 104, "the 0.1.0 layouts");
 static_assert(kProbeInfoSizes[0] == 576, "the 0.2.0 mi_probe_info");
 static_assert(kEngineParamsSizes[1] == 120 && kGenParamsSizes[1] == 240, "the first 0.2.0 layouts");
-static_assert(kGenParamsSizes[2] == 320 && kGenParamsSizes[3] == 376 && kGenParamsSizes[4] == 408 && kGenParamsSizes[5] == 448,
-              "the 1.0.0, 2.0.0, 2.1.0 and first vision mi_gen_params");
+static_assert(kGenParamsSizes[2] == 320 && kGenParamsSizes[3] == 376 && kGenParamsSizes[4] == 408 &&
+                  kGenParamsSizes[5] == 448 && kGenParamsSizes[6] == 464,
+              "the 1.0.0, 2.0.0, 2.1.0, first vision and pre-cartridge mi_gen_params");
 // The component structs (2.1): one size each so far.
 constexpr std::size_t kSessionParamsSize = sizeof(mi_session_params);
 constexpr std::size_t kTextParamsSize = sizeof(mi_text_params);
@@ -892,7 +898,8 @@ uint32_t mi_capabilities(void) {
          MI_CAP_DISTILL | MI_CAP_SYSTEM_CUDA | MI_CAP_CONTROL | MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
          MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT |
          MI_CAP_COMPONENTS | MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES |
-         MI_CAP_VISION_GUIDANCE;  // MI_CAP_CERTIFICATE_DIRS: reserved since 2.0
+         MI_CAP_VISION_GUIDANCE | MI_CAP_CARTRIDGES |
+         MI_CAP_COSMOSS_AIO;  // MI_CAP_CERTIFICATE_DIRS: reserved since 2.0
 }
 
 mi_status mi_probe(mi_probe_info* info) {
@@ -1551,6 +1558,10 @@ mi_status mi_session_open(mi_engine* engine, const mi_session_params* params) {
       check_reserved(plan);
       if (plan.reference_images_count > 0) {
         throw std::invalid_argument("mi_session_params.plan_request: reference images are mi_generate()'s only (not the "
+                                    "component API's).");
+      }
+      if (plan.cartridges_count > 0) {
+        throw std::invalid_argument("mi_session_params.plan_request: cartridges are mi_generate()'s only (not the "
                                     "component API's).");
       }
       p.plan_request = &plan;

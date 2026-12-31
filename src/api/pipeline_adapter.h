@@ -50,6 +50,8 @@ struct ModelError : std::runtime_error {
 
 // At most this many runtime LoRAs per generation.
 inline constexpr std::size_t kMaxLoras = 64;
+// At most this many concept cartridges per generation.
+inline constexpr std::size_t kMaxCartridges = 64;
 // At most this many control images per generation (one per kind; the published adapters have two).
 inline constexpr std::size_t kMaxControlImages = 16;
 

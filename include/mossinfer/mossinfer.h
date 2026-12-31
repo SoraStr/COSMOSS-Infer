@@ -165,6 +165,13 @@ MOSSINFER_API const char* mi_last_error_message(void);
  * vision_start / vision_stop (the 464-byte mi_gen_params) limit them to a window of the steps. A build with
  * MI_CAP_VISION_REFERENCES but not this faded the images toward gray with vision_weight. */
 #define MI_CAP_VISION_GUIDANCE 0x400000u
+/* Concept cartridges (cosmoss-cartridge-v1): mi_gen_params.cartridges / cartridges_count (the 480-byte mi_gen_params),
+ * applied in order by native SEFT-COMB text encoders. Refused when a non-SEFT-COMB text encoder runs. */
+#define MI_CAP_CARTRIDGES 0x800000u
+/* Single-file COSMOSS checkpoints (cosmoss-aio-v1): mi_engine_params.model_path with MI_MODEL_FORMAT_AUTO accepts an
+ * AIO .safetensors file, resolving its embedded DiT / text encoder / VAE / DMD8 / tokenizer and defaults (including
+ * MI_TIER_AUTO when the checkpoint names a default tier). */
+#define MI_CAP_COSMOSS_AIO 0x1000000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -554,6 +561,12 @@ typedef void (*mi_plan_fn)(const char* explanation, const char* plan_json, void*
 typedef void (*mi_preview_fn)(const uint8_t* rgb, int32_t width, int32_t height, int32_t step, void* user_data);
 
 /* One generation. Defaults mirror the MOSS-Image app's parameters.json. */
+/* Concept cartridge (MI_CAP_CARTRIDGES): an element of mi_gen_params.cartridges (no struct_size: frozen). */
+typedef struct mi_cartridge {
+  const char* path; /* UTF-8 path to a cosmoss-cartridge-v1 .safetensors file */
+  double scale;     /* finite strength scale */
+} mi_cartridge;
+
 typedef struct mi_gen_params {
   size_t struct_size;
   const char* prompt;              /* required, not blank */
@@ -682,6 +695,10 @@ typedef struct mi_gen_params {
    * images. */
   double vision_start;
   double vision_stop;
+  /* Fields after the 464-byte layout (MI_CAP_CARTRIDGES). Concept cartridges applied in order by native SEFT-COMB text
+   * encoders (e.g. cosmoss-te-2b-* or a cosmoss-aio-v1 checkpoint). Read during the call only. Default none. */
+  const mi_cartridge* cartridges;
+  size_t cartridges_count;
 } mi_gen_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_gen_params) of the

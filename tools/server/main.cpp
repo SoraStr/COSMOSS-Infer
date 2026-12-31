@@ -373,6 +373,39 @@ class Params {
     }
     return out;
   }
+  // `cartridges`: an array of {"path": string, "scale": number (default 1)}.
+  std::optional<std::vector<std::pair<std::string, double>>> cartridges(std::string_view key) const {
+    const Value* v = find(key);
+    if (v == nullptr) return std::nullopt;
+    if (!v->is_array()) throw bad(key, "an array of {\"path\", \"scale\"} objects");
+    std::vector<std::pair<std::string, double>> out;
+    for (const Value& e : v->as_array()) {
+      const std::string item = std::string(key) + "[" + std::to_string(out.size()) + "]";
+      if (!e.is_object()) throw bad(item, "an object {\"path\": string, \"scale\": number}");
+      std::optional<std::string> path;
+      double scale = 1.0;
+      bool have_scale = false;
+      for (const auto& [k, m] : e.as_object()) {
+        if ((k == "path" && path) || (k == "scale" && have_scale)) {
+          throw RequestError("invalid_params", "\"" + item + "\" has \"" + k + "\" more than once");
+        }
+        if (k == "path") {
+          if (!m.is_string() || m.as_string().empty()) throw bad(item + ".path", "a non-empty string (the cartridge file)");
+          if (m.as_string().find('\0') != std::string::npos) throw bad(item + ".path", "a string without NUL characters");
+          path = m.as_string();
+        } else if (k == "scale") {
+          if (!m.is_number()) throw bad(item + ".scale", "a number");
+          scale = m.as_double();
+          have_scale = true;
+        } else {
+          throw RequestError("invalid_params", "\"" + item + "\" has an unknown member \"" + k + "\"");
+        }
+      }
+      if (!path) throw RequestError("invalid_params", "\"" + item + ".path\" (the cartridge file) is required");
+      out.emplace_back(*path, scale);
+    }
+    return out;
+  }
   // `control`: {"adapter": path, "lora_strength": number (optional), "images": [{"kind": string, "path": path,
   // "strength", "start", "end": numbers (optional)}] (optional)}. Absent numbers keep the C API's defaults.
   struct ControlImage {
@@ -786,6 +819,8 @@ class Server {
            ",\"components\":" + tf(caps & MI_CAP_COMPONENTS) +
            ",\"vision_references\":" + tf(caps & MI_CAP_VISION_REFERENCES) +
            ",\"vision_guidance\":" + tf(caps & MI_CAP_VISION_GUIDANCE) +
+           ",\"cartridges\":" + tf(caps & MI_CAP_CARTRIDGES) +
+           ",\"cosmoss_aio\":" + tf(caps & MI_CAP_COSMOSS_AIO) +
            "},\"values\":{" + values + "},\"probe\":{\"driver_cuda_version\":" +
            std::to_string(probe.driver_cuda_version) + ",\"runtime_cuda_version\":" + std::to_string(probe.runtime_cuda_version) +
            ",\"driver_compatible\":" + tf(probe.driver_compatible) + ",\"device_count\":" + std::to_string(probe.device_count) +
@@ -801,6 +836,16 @@ class Server {
     mi_engine_params e{};
     std::optional<std::string> model, cache_dir, dit_file, te_file, vae_file, te, distill;
   };
+  static bool has_safetensors_suffix(std::string_view p) {
+    constexpr std::string_view kExt = ".safetensors";
+    if (p.size() < kExt.size()) return false;
+    const std::string_view tail = p.substr(p.size() - kExt.size());
+    for (std::size_t i = 0; i < kExt.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(tail[i]);
+      if (static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c) != kExt[i]) return false;
+    }
+    return true;
+  }
   static void engine_request(const Params& p, EngineRequest& r) {
     p.only({"model", "mode", "device", "vram_budget_bytes", "vram_reserve_bytes", "host_ram_budget_bytes", "cache_dir",
             "embedding_cache", "direct_io", "block_path", "dit_file", "text_encoder_file", "vae_file", "tier", "attention",
@@ -837,9 +882,13 @@ class Server {
     // "certificate_dirs": reserved since 2.0, accepted and ignored.
     if (const auto v = p.name("dit_direct_io", mi::server::kDitDirectIoNames)) e.dit_direct_io = *v;
     if (const auto v = p.name("te_host_pin", mi::server::kTeHostPinNames)) e.te_host_pin = *v;
-    // Required since 2.0 (the C API refuses MI_TIER_AUTO); checked once every parameter is valid.
-    if (!tier) throw RequestError("invalid_params", "\"tier\" is required: reference, high or turbo");
-    e.tier = *tier;
+    // Required since 2.0 for bundles (the C API refuses MI_TIER_AUTO); a cosmoss-aio-v1 .safetensors file may omit
+    // "tier" and let the engine resolve its default tier from cosmoss_defaults.
+    if (tier) {
+      e.tier = *tier;
+    } else if (!has_safetensors_suffix(*r.model)) {
+      throw RequestError("invalid_params", "\"tier\" is required: reference, high or turbo");
+    }
   }
 
   std::string load(const Params& p, const std::string& id) {
@@ -874,7 +923,7 @@ class Server {
             "include_prompts", "preview_output", "preview_every", "init_image", "mask", "mask_encoding",
             "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation", "step_cache",
             "references", "lora_placement",
-            "step_cache_threshold", "vision_references"});
+            "step_cache_threshold", "vision_references", "cartridges"});
     auto w = std::make_unique<Work>();
     const auto output = p.string("output");
     if (!output || output->empty()) throw RequestError("invalid_params", "\"output\" (PNG path) is required");
@@ -890,7 +939,7 @@ class Server {
             "flow_multiplier", "noise_layout", "noise_source", "eta", "s_noise", "dataspace", "loras", "init_image", "mask",
             "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation", "step_cache",
             "references", "lora_placement",
-            "step_cache_threshold", "vision_references"});
+            "step_cache_threshold", "vision_references", "cartridges"});
     auto w = std::make_unique<Work>();
     request_params(p, *w, true);
     return start(std::move(w), id, Kind::kPreload);
@@ -962,6 +1011,12 @@ class Server {
       for (std::size_t i = 0; i < v->size(); ++i) w->loras.push_back({w->lora_paths[i].c_str(), (*v)[i].second});
       g.loras = w->loras.data();
       g.loras_count = w->loras.size();
+    }
+    if (auto v = p.cartridges("cartridges")) {
+      for (auto& [path, scale] : *v) w->cartridge_paths.push_back(std::move(path));
+      for (std::size_t i = 0; i < v->size(); ++i) w->cartridges.push_back({w->cartridge_paths[i].c_str(), (*v)[i].second});
+      g.cartridges = w->cartridges.data();
+      g.cartridges_count = w->cartridges.size();
     }
     if (const auto v = p.boolean("save_metadata")) g.save_metadata = *v ? 1 : 0;
     if (const auto v = p.boolean("include_prompts")) g.include_prompts = *v ? 1 : 0;
@@ -1286,7 +1341,7 @@ class Server {
                        "dataspace", "loras", "save_metadata", "include_prompts", "preview_output", "preview_every",
                        "init_image", "mask", "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control",
                        "cfg_truncation", "step_cache", "references", "lora_placement", "step_cache_threshold",
-                       "vision_references"});
+                       "vision_references", "cartridges"});
       request_params(gen_params, w, false);
     } catch (const RequestError& e) {
       request_error = e;
@@ -2385,6 +2440,8 @@ class Server {
     std::vector<std::int32_t> uncond, slg;
     std::vector<std::string> lora_paths;
     std::vector<mi_lora> loras;  // points into lora_paths
+    std::vector<std::string> cartridge_paths;
+    std::vector<mi_cartridge> cartridges;  // points into cartridge_paths
     std::string control_adapter;
     std::vector<std::string> control_strings;    // kind, path of each control image
     std::vector<mi_control_image> control_images;  // points into control_strings
