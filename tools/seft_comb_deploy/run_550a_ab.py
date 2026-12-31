@@ -119,7 +119,10 @@ def _extract_full_metrics(report_path: Path, prompt_rows: list[dict[str, str]]) 
     summary = parse_session_report(report_path, prompt_rows)
     entries = [raw] + list(raw.get("followups", []))
     arena_hw = max(float(e.get("memory_gib", {}).get("arena_high_water", 0.0)) for e in entries)
-    host_pk = max(float(e.get("memory_gib", {}).get("host_private_peak", 0.0)) for e in entries)
+    host_pk = max(
+        float(e.get("host_memory_gib", {}).get("private_peak", e.get("memory_gib", {}).get("host_private_peak", 0.0)))
+        for e in entries
+    )
     summary["arena_high_water_gib"] = round(arena_hw, 2)
     summary["host_private_peak_gib"] = round(host_pk, 2)
     summary["dit_linears"] = raw.get("dit_linears", "")
@@ -136,6 +139,7 @@ def build_moss_infer(repo: Path, build_dir: Path, cuda_arch: str) -> Path:
         "-B",
         str(build_dir),
         "-DCMAKE_BUILD_TYPE=Release",
+        "-DMOSSINFER_WERROR=OFF",
         "-DMOSSINFER_TESTS=OFF",
     ]
     if cuda_arch:
@@ -231,8 +235,6 @@ def eval_arm(
             str(te),
             "--dit",
             str(dit),
-            "--vae",
-            str(base_model / "vae"),
             "--time-embedding",
             str(base8 / "time_embedding.safetensors"),
             "--sampler",
@@ -266,6 +268,7 @@ def build_strips(
     out_dir: Path,
 ) -> list[str]:
     from PIL import Image, ImageDraw
+
     from bench_anime_ab import _load_font
 
     strips_dir = out_dir / "strips"

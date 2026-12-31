@@ -1,12 +1,13 @@
 # COSMOSS (`COSMOSS-Image`) 部署与使用指南
 
-本指南面向终端用户与开发者，说明如何部署和使用 **COSMOSS** 全栈轻量化生图系统：**COSMOSS-TE 2B（`<1 GiB` GPU 显存文本编码器）** + **8 步 DMD DiT（Universal INT8 / RTX 50 NVFP4）或官方 20 步 BF16 DiT**。
+本指南面向终端用户与开发者，说明如何部署和使用 **COSMOSS** 全栈轻量化生图系统：**COSMOSS-TE 2B（`<1 GiB` GPU 显存文本编码器）** + **8 步 DMD DiT（Universal W4A8 `550A` / Universal INT8 `550C` / RTX 50 `NVFP4`）或官方 20 步 BF16 DiT（`550W`）**。
 
 > **实测对比官方 `MOSS-Image-Base`（`18 GiB` Qwen3.5-9B + `10.5 GiB` BF16 DiT，20 步 / `CFG=3`）**：
-> - **`COSMOSS 550C v1.0`（Universal INT8 单文件 `6.7G`，8 步 / `CFG=1`，全系 RTX 20–50）**：Colab G4 `1024x1024` 实测首帧 **`1.01 s`**（`encode 0.12s` + `denoise 0.79s` @ `0.10 s/step` + `decode 0.10s`，含加载 **`2.58 s`**），GPU 峰值 **`6.75 GiB`**（`arena high-water 6.68 GiB`；`denoise` 仅 `5.37 GiB`，untiled `decode` `6.68 GiB`），CPU 内存峰值 **`0.68 GiB`**。
+> - **`COSMOSS 550A v1.0`（Universal W4A8 单文件 `5.3G` / `5.286 GiB`，8 步 / `CFG=1`，全系 RTX 20–50，自动 `--tier high`）**：`5,675,830,577` 字节（`dit 3745.34 MiB`, `te 1502.51 MiB`, `vae_decoder 106.61 MiB`, `dmd8_te 39.12 MiB`, `dmd8_ds 0.06 MiB`, `tokenizer 19.06 MiB`），`168 int8_convrot256`（全部 42 层注意力 `qkv`/`o`）+ `84 w4a8_convrot256_g32`（全部 FFN，4-bit 反对称 Lloyd-Max MSE）。Colab G4 `1024x1024` 单文件直跑实测冷态首帧 **`1.047 s`**（`load 0.927s`, `encode 0.118s`, `denoise 0.827s`, `decode 0.102s`），热态 **`0.866 s`**（`encode 0.050s`, `denoise 0.752s` @ `0.093 s/step`, `decode 0.065s`），GPU 峰值 **`5.37 GiB`**（`arena high-water 5.29 GiB`），CPU 内存峰值 **`0.68–0.69 GiB`**（7 图 A/B 热态均 **`0.861s`** / 去噪 **`0.746s`** / CPU max **`0.70 GiB`**）。`sha256: ddd1f5b2995283e83ee94f65a3f7481aa9341454b6d28c185265425346e92316`。
+> - **`COSMOSS 550C v1.0`（Universal INT8 单文件 `6.7G`，8 步 / `CFG=1`，全系 RTX 20–50）**：Colab G4 `1024x1024` 实测首帧 **`1.01 s`**（`encode 0.12s` + `denoise 0.79s` @ `0.10 s/step` + `decode 0.10s`，含加载 **`2.58 s`**），GPU 峰值 **`6.75 GiB`**（`arena high-water 6.68 GiB`；`denoise` 仅 `5.37 GiB`，untiled `decode` `6.68 GiB`），CPU 内存峰值 **`0.68 GiB`**（7 图 A/B 热态均 **`0.837s`** / 去噪 **`0.722s`** / CPU max **`0.70 GiB`** / 加载 `0.922s`）。
 > - **`COSMOSS 550W v1.0`（Universal BF16 单文件 `12G`，20 步 / `CFG=3`，全系 RTX 20–50）**：15 图二次元 A/B 实测文本编码 **`0.049 s` vs 官方 `0.407 s`（提速 `8.3×`）**，单图热态 `5.675 s` vs `6.042 s`，厚涂与暗调光影对齐原版 9B。
-> - **RTX 50 Blackwell `NVFP4` 档（`180 int8 + 72 nvfp4` P2 8 步 DiT + `TE 2B`）**：15 图二次元 A/B 实测热态 **`0.708 s/张`（提速 `8.53×`，去噪 `0.595 s` / `9.36×`）**，GPU 峰值 **`5.64 GiB`（−49.6%）**。
-> - **撤回说明**：此前 `36 bf16 + 216 int4_convrot256` 的 Universal INT4 版实测出现严重高饱和拼贴伪影，**不予推荐/发布**；全平台通用请用 **`550C`（INT8）** 或 **`550W`（BF16）**。
+> - **RTX 50 Blackwell `NVFP4` 档（`180 int8 + 72 nvfp4` P2 8 步 DiT + `TE 2B`）**：7 图 A/B 热态 **`0.709 s/张`**（去噪 `0.593s`，加载 `14.042s`，CPU max `0.71 GiB`；15 图二次元 A/B **`0.708 s/张`** / `8.53×`），GPU 峰值 **`5.64 GiB`（−49.6%）**。
+> - **W4A4 撤回与替代说明**：此前 `36 bf16 + 216 int4_convrot256` 的 Universal W4A4 版因复合 W4A4 数值坍缩（按行未裁剪 4-bit 激活占 63% 误差方差，叠加注意力 4-bit 权重）出现高饱和拼贴伪影，已由 **Universal W4A8（`COSMOSS 550A v1.0`，`5.3G`，全 INT8 激活 + 全注意力 INT8，运行于 `--tier high` / `int8_convrot` / `q8_fp8`）** 正式替代。
 > - **双语组合指令遵循（128 题全量盲测）**：
 >   - `COSMOSS-TE 2B` + 官方 20 步 DiT：Strict **`80/128 (62.50%)`**（较官方 `64/128 (50.00%)` 高出 **+16 题**），Wild **`11/12 (91.67%, Soft 0.9787)`**。
 >   - `COSMOSS-TE 2B` + 8 步 P2 NVFP4 DiT：Strict **`78/128 (60.94%)`**（较官方高出 **+14 题**），Soft **`0.9107`**，空间定位 **`96.09%`**，颜色绑定 **`84.38%`**，背景 **`100.00%`**。
@@ -53,16 +54,17 @@
 
 | 你的硬件 | 推荐产品 / 权重 | 磁盘体积 | 推荐运行方式 | 实测 / 预估 GPU 峰值 |
 | :--- | :--- | :---: | :--- | :---: |
-| **RTX 20 / 30 / 40 / 50（≥ 8 GB，主推）** | **`cosmoss-550c-v1.0.safetensors`**（Universal INT8，8 步） | **6.7G** | **方式 A：单文件 `cosmoss-aio-v1`** | **`6.75 GiB`（实测）** |
+| **RTX 20 / 30 / 40 / 50（≥ 6–8 GB，轻量主推）** | **`cosmoss-550a-v1.0.safetensors`**（Universal W4A8，8 步） | **5.3G** | **方式 A：单文件 `cosmoss-aio-v1`** | **`5.37 GiB`（实测，`--tier high`）** |
+| **RTX 20 / 30 / 40 / 50（≥ 8 GB，INT8 全量）** | **`cosmoss-550c-v1.0.safetensors`**（Universal INT8，8 步） | **6.7G** | **方式 A：单文件 `cosmoss-aio-v1`** | **`6.75 GiB`（实测）** |
 | **全系 N 卡（≥ 12 GB，画质旗舰）** | **`cosmoss-550w-v1.0.safetensors`**（Universal BF16，20 步） | **12G** | **方式 A：单文件 `cosmoss-aio-v1`** | **`~11.2 GiB`（`te2b_dit20` 实测 `11.17 GiB`）** |
-| **RTX 50 系列（Blackwell `sm_120`，极致档）** | `moss_base_dmd8_p2_nvfp4.safetensors`（`180 int8 + 72 nvfp4`）+ `TE 2B` | `~5.8 GiB` | **方式 A：散装或打包 `550c`** | **`5.64 GiB`（实测，热态 `0.708s`）** |
-| **NVIDIA 6 GB 显卡（流式加载）** | **`cosmoss-550c-v1.0.safetensors`** | **6.7G** | **方式 A + `--mode min_memory`** | **`~5.4 GiB`（分块解码避免 `6.68 GiB` 峰值）** |
-| **NVIDIA Volta（Tesla V100，`sm_70`）** | `cosmoss-550c-v1.0.safetensors`（INT8） | **6.7G** | **Linux CUDA 12 SM70 构建**（见 [`docs/sm70.md`](docs/sm70.md)） | **`~6.75 GiB`** |
+| **RTX 50 系列（Blackwell `sm_120`，极致档）** | `moss_base_dmd8_p2_nvfp4.safetensors`（`180 int8 + 72 nvfp4`）+ `TE 2B` | `~5.8 GiB` | **方式 A：散装或打包** | **`5.64 GiB`（实测，热态 `0.708–0.709s`）** |
+| **NVIDIA 6 GB 显卡（流式加载）** | **`cosmoss-550a-v1.0.safetensors`** 或 `550c` | **5.3G / 6.7G** | **方式 A + `--mode min_memory`** | **`~5.0–5.4 GiB`（流式分块解码）** |
+| **NVIDIA Volta（Tesla V100，`sm_70`）** | `cosmoss-550a-v1.0.safetensors`（W4A8）或 `550c`（INT8） | **5.3G / 6.7G** | **Linux CUDA 12 SM70 构建**（见 [`docs/sm70.md`](docs/sm70.md)） | **`~5.37 / 6.75 GiB`** |
 | **ComfyUI（任意 NVIDIA / Mac / Intel）** | 任意 MOSS-Image DiT + 8 步 DMD | — | **方式 C：ComfyUI-COSMOSS 节点** | **`~0.94 GiB`（TE）** |
 | **Apple Silicon Mac（M1–M4，≥ 16 GB 统一内存）** | MLX P2 DiT（`4.01 GiB`） | `~4.9 GiB` | **方式 D：原生 MLX** | **`~4.0–4.9 GiB`** |
 | **Intel / AMD CPU 与核显** | 配合远程 GPU 或离线 `--conditioning` | — | **方式 E：OpenVINO / 分离部署** | **CPU / iGPU** |
 
-> 此前 `36 bf16 + 216 int4_convrot256` 的 Universal INT4 版实测存在严重高饱和拼贴伪影，已撤回；请勿使用该版本。
+> 此前 `36 bf16 + 216 int4_convrot256` 的 Universal W4A4 版已撤回并由 **`cosmoss-550a-v1.0.safetensors`（Universal W4A8 `g32` Lloyd-Max MSE，`5.3G`）** 替代。
 > AMD ROCm 7（`moss-infer-hip`，见 [`docs/hip.md`](docs/hip.md)）和 Vulkan 兜底后端（`moss-infer-vulkan`，见 [`docs/vulkan.md`](docs/vulkan.md)）当前支持标准 BF16 `reference` 档位文生图。
 
 ---
@@ -152,19 +154,25 @@ cmake --preset linux-cuda12-sm70 && cmake --build --preset linux-cuda12-sm70
 如果不想直接下载成品包，可基于官方 `OpenMOSS-Team/MOSS-Image-Base`、`lodestones/MOSS-Image-Base-8-steps-dmd` 与训练 checkpoint 自行生成：
 
 ```bash
-# 1) RTX 50 Blackwell 8 步 P2 NVFP4 DiT（~3.8 GiB）
+# 1) 全平台通用 8 步 W4A8 DiT（3.66 GiB，550A 主推：168 INT8 注意力 + 84 W4A8 g32 Lloyd-Max MSE FFN）
+moss-infer quantize ./MOSS-Image-Base/transformer \
+  --format w4a8 --w4a8-group 32 --codebook lloyd_max --recipe mse --keep all_ffn \
+  --lora ./base8/lora.safetensors --lora-scale 1.0 \
+  -o ./COSMOSS/cosmoss-dit-8step-w4a8.safetensors
+
+# 2) RTX 50 Blackwell 8 步 P2 NVFP4 DiT（~3.93 GiB）
 moss-infer quantize ./MOSS-Image-Base \
   --format nvfp4 --recipe mse --keep boundary_attn \
   --lora ./base8/lora.safetensors --lora-scale 1.0 \
   -o ./COSMOSS/cosmoss-dit-8step-rtx50-nvfp4.safetensors
 
-# 2) 全平台通用 8 步 INT8 DiT（~5.1 GiB，RTX 20/30/40/50 通用，550C 主推）
+# 3) 全平台通用 8 步 INT8 DiT（~5.04 GiB，RTX 20/30/40/50 通用，550C 采用）
 moss-infer quantize ./MOSS-Image-Base \
   --format int8 --fuse-qkv \
   --lora ./base8/lora.safetensors --lora-scale 1.0 \
   -o ./COSMOSS/cosmoss-dit-8step-int8.safetensors
 
-# 3) 可选：20 步基础 INT8 DiT（供图生图 / 重绘 / 高清修复 / 编辑自动切换）
+# 4) 可选：20 步基础 INT8 DiT（供图生图 / 重绘 / 高清修复 / 编辑自动切换）
 moss-infer quantize ./MOSS-Image-Base \
   --format int8 --fuse-qkv \
   -o ./COSMOSS/cosmoss-dit-base-int8.safetensors
@@ -207,9 +215,15 @@ python -m tools.seft_comb_deploy.export_portable \
 
 #### A.0 单文件 All-in-One Checkpoint（`cosmoss-aio-v1`，最简单）
 
-`cosmoss-550c-v1.0.safetensors`（`6.7G`）和 `cosmoss-550w-v1.0.safetensors`（`12G`）已内置 DiT、`COSMOSS-TE 2B`、FLUX.2 VAE decoder、`tokenizer.json` 及默认参数（`550C` 另含 DMD8 `time_embedding` 与 `dataspace`），无需任何额外目录或参数：
+`cosmoss-550a-v1.0.safetensors`（`5.3G`）、`cosmoss-550c-v1.0.safetensors`（`6.7G`）和 `cosmoss-550w-v1.0.safetensors`（`12G`）已内置 DiT、`COSMOSS-TE 2B`、FLUX.2 VAE decoder、`tokenizer.json` 及默认参数（`550A`/`550C` 另含 DMD8 `time_embedding` 与 `dataspace`），无需任何额外目录或参数：
 
 ```bash
+# COSMOSS 550A v1.0（Universal W4A8，5.3G，8 步极速，全系 RTX 20–50，自动 --tier high）
+./moss-infer generate --model ./cosmoss-550a-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "赛博朋克日漫插画，雨夜中文霓虹招牌写着「夜光拉面」和「星云书店」" \
+  -o out_550a.png
+
 # COSMOSS 550C v1.0（Universal INT8，6.7G，8 步极速，8 GB+ 原生常驻直跑）
 ./moss-infer generate --model ./cosmoss-550c-v1.0.safetensors \
   --size 1024x1024 --seed 42 \
@@ -223,7 +237,7 @@ python -m tools.seft_comb_deploy.export_portable \
   -o out_550w.png
 ```
 
-自行打包单文件可用 [`tools/seft_comb_deploy/pack_cosmoss_aio.py`](tools/seft_comb_deploy/pack_cosmoss_aio.py)（流式分块拷贝，内存 `<128 MiB`；Universal INT8 传 `--preset 550c --tier high`，Universal BF16 传 `--preset 550w`）。
+自行打包单文件可用 [`tools/seft_comb_deploy/pack_cosmoss_aio.py`](tools/seft_comb_deploy/pack_cosmoss_aio.py)（流式分块拷贝，内存 `<128 MiB`；Universal W4A8 传 `--preset 550a`，Universal INT8 传 `--preset 550c --tier high`，Universal BF16 传 `--preset 550w`）。
 
 #### A.1 模块化单目录开箱即用（`cosmoss.json`）
 

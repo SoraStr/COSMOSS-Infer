@@ -34,11 +34,12 @@ tags:
 
 **Single-file `.safetensors` MOSS-Image distributions powered by `<1 GiB` GPU `COSMOSS-TE 2B` — zero Python, drag-and-run.**
 
+- **`COSMOSS 550A v1.0`** (`cosmoss-550a-v1.0.safetensors`, **5.3G** / **`5.286 GiB`** on disk, **Universal RTX 20–50 W4A8**, 8 steps / `CFG=1`, `sha256: ddd1f5b2...e92316`): `168 int8_convrot256` (all 42 layers' attention `qkv`/`o`) + `84 w4a8_convrot256_g32` (all FFN linears, 4-bit antisymmetric Lloyd-Max MSE, decoded to INT8 Tensor Cores via `decode_grouped_int8`). Measured `1024x1024` standalone: cold first image **`1.047 s`** (`load 0.927 s`), warm **`0.866 s`** (`denoise 0.752 s`, `0.093 s/step`), **`5.37 GiB` peak GPU VRAM** (`arena 5.29 GiB`, `host 0.68–0.69 GiB`).
 - **`COSMOSS 550C v1.0`** (`cosmoss-550c-v1.0.safetensors`, **6.7G** on disk, **Universal RTX 20–50 INT8**, 8 steps / `CFG=1`): measured `1024x1024` first-image generation **`1.01 s`** (`2.58 s` incl. cold load, `0.10 s/step`), **`6.75 GiB` peak GPU VRAM** (`0.68 GiB` host RAM).
 - **`COSMOSS 550W v1.0`** (`cosmoss-550w-v1.0.safetensors`, **12G** on disk, **Universal RTX 20–50 BF16**, 20 steps / `CFG=3`): replaces the 18 GiB 9B text encoder with `COSMOSS-TE 2B` (**`8.3×` faster text encoding**, `0.049 s` vs `0.407 s`), preserving painterly and dark cinematic quality close to official `MOSS-Image-Base`.
-- **RTX 50 Blackwell `NVFP4` option** (`180 int8 + 72 nvfp4` P2 8-step DiT + `COSMOSS-TE 2B`): measured warm `1024x1024` **`0.708 s/image` (`8.53×` faster than 20-step official)** at **`5.64 GiB` peak GPU VRAM**.
+- **RTX 50 Blackwell `NVFP4` option** (`180 int8 + 72 nvfp4` P2 8-step DiT + `COSMOSS-TE 2B`): measured warm `1024x1024` **`0.709 s/image`** (7-prompt A/B; **`0.708 s`** across 15-prompt A/B, **`8.53×` faster** than 20-step official) at **`5.64 GiB` peak GPU VRAM** (`14.042 s` load).
 
-> **Status note on Universal 4-bit INT4 (`36 bf16 + 216 int4_convrot256`)**: withdrawn from release recommendations after live testing revealed severe color/collage artifacts. Use **Universal INT8 (`550C`)**, **Universal BF16 (`550W`)**, or **RTX 50 `NVFP4`** instead.
+> **Why `550A` uses W4A8 instead of W4A4**: the earlier `36 bf16 + 216 convrot_w4a4` Universal INT4 build was withdrawn after live testing revealed high-saturation collage artifacts caused by compound W4A4 numerical collapse (63% of error variance came from unclipped per-row 4-bit activations, plus per-row 4-bit weights on 36 middle attention layers). **`COSMOSS 550A v1.0`** keeps all 42 attention layers in INT8 ConvRot256 and quantizes all 84 FFN linears to **W4A8 `g32` Lloyd-Max MSE** (`+7.6 dB` / `~5.8×` lower MSE than old W4A4 in linear simulation; full INT8 activations), executing natively on `--tier high` (`int8_convrot` / `q8_fp8`) across RTX 20/30/40/50 (`sm_70..sm_120`).
 
 COSMOSS ships both as **single-file All-in-One checkpoints (`cosmoss-aio-v1`)** and as modular flat bundles (`COSMOSS/`) for native C++/CUDA (`mossimage.cpp`), ComfyUI, Apple Silicon MLX, and Intel/AMD OpenVINO.
 
@@ -49,11 +50,13 @@ COSMOSS ships both as **single-file All-in-One checkpoints (`cosmoss-aio-v1`)** 
 
 ## Key Highlights
 
-- **Drag-and-run single-file checkpoints (`cosmoss-aio-v1`)**: `Dit + TE + VAE decoder + optional DMD8 + tokenizer.json` in one `.safetensors` file — `./moss-infer generate --model cosmoss-550c-v1.0.safetensors --prompt "..." -o out.png`.
-- **Measured `1024x1024` speed & memory (Colab G4 `sm_120`, native C++ `moss-infer`)**:
+- **Drag-and-run single-file checkpoints (`cosmoss-aio-v1`)**: `DiT + TE + VAE decoder + optional DMD8 + tokenizer.json` in one `.safetensors` file — `./moss-infer generate --model cosmoss-550a-v1.0.safetensors --prompt "..." -o out.png`.
+- **Measured `1024x1024` speed & memory (Colab G4 `sm_120`, RTX PRO 6000 Blackwell, native C++ `moss-infer`)**:
+  - **`COSMOSS 550A v1.0` (Universal W4A8, 5.3G / `5.286 GiB`, `5,675,830,577` B)**: standalone `--model` cold first frame **`1.047 s`** (`load 0.927s`, `encode 0.118s`, `denoise 0.827s`, `decode 0.102s`), warm **`0.866 s`** (`encode 0.050s`, `denoise 0.752s` @ `0.093s/step`, `decode 0.065s`), **`5.37 GiB` peak GPU VRAM** (`arena 5.29 GiB`), **`0.68–0.69 GiB` host RAM** (`sha256: ddd1f5b2995283e83ee94f65a3f7481aa9341454b6d28c185265425346e92316`). Sections (MiB): `dit 3745.34`, `te 1502.51`, `vae_decoder 106.61`, `dmd8_te 39.12`, `dmd8_ds 0.06`, `tokenizer 19.06`.
   - **`COSMOSS 550C v1.0` (Universal INT8, 6.7G)**: cold first frame **`1.01 s`** (`encode 0.12s`, `denoise 0.79s`, `decode 0.10s`; `2.58 s` total w/ load), **`6.75 GiB` peak GPU VRAM** (`denoise` `5.37 GiB`, untiled `decode` `6.68 GiB`), **`0.68 GiB` host RAM**.
   - **`COSMOSS 550W v1.0` (Universal BF16, 12G)**: warm avg **`5.675 s`** (`encode 0.049s` vs official **`0.407s`**, **`8.3×` faster TE**), saves ~17 GiB disk/RAM vs official `MOSS-Image-Base`.
-  - **RTX 50 `NVFP4` P2 DiT (`180 int8 + 72 nvfp4`) + `TE 2B`**: warm avg **`0.708 s`** (`denoise 0.595s`, **`8.53×` faster** than official `6.042 s`), **`5.64 GiB` peak GPU VRAM** (**−49.6%** vs `11.18 GiB` staged official peak).
+  - **7-prompt `1024x1024` A/B warm avg (loose DiTs vs `550C` AIO)**: **`550A` (`all_ffn_w4a8_g32_lloyd`, `3.658 GiB` DiT)** **`0.861 s`** (`denoise 0.746s`, `5.37 GiB` VRAM, host max `0.70 GiB`, load `0.949s`) vs **`550C` INT8** **`0.837 s`** (`denoise 0.722s`, `6.75 GiB` VRAM, host max `0.70 GiB`, load `0.922s`) vs **`p2_nvfp4` (`3.932 GiB` DiT, RTX 50 only)** **`0.709 s`** (`denoise 0.593s`, `5.64 GiB` VRAM, host max `0.71 GiB`, load `14.042s`).
+  - **RTX 50 `NVFP4` P2 DiT (`180 int8 + 72 nvfp4`) + `TE 2B`**: 15-prompt warm avg **`0.708 s`** (`denoise 0.595s`, **`8.53×` faster** than official `6.042 s`), **`5.64 GiB` peak GPU VRAM** (**−49.6%** vs `11.18 GiB` staged official peak).
 - **Stronger bilingual compositional prompt following** (counting, color-object binding, spatial placement including anaphoric row order, title banners, and backgrounds):
   - `COSMOSS-TE 2B` (`<1 GiB`) + Stock 20-step DiT: Strict **`80/128 (62.50%)`** vs official `64/128 (50.00%)` (**+16 prompts**), Wild **`11/12 (91.67%, Soft 0.9787)`**.
   - **COSMOSS 8-step P2 NVFP4 Stack** (`COSMOSS-TE 2B` + 8-step P2 DiT, 8 NFE): Strict **`78/128 (60.94%)`** (**+14 prompts**), Soft **`0.9107`**, Placement **`96.09%`**, Color **`84.38%`**, BG **`100.00%`**.
@@ -119,6 +122,12 @@ COSMOSS/
 ### 1. Native C++/CUDA — Single-File AIO (`cosmoss-aio-v1`, recommended)
 
 ```bash
+# Universal W4A8 8-step (5.3G, RTX 20–50, 6–8 GB+ VRAM; auto-selects --tier high / int8_convrot / q8_fp8)
+./moss-infer generate --model ./cosmoss-550a-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "赛博朋克日漫插画，雨夜中文霓虹招牌写着「夜光拉面」和「星云书店」" \
+  -o out_550a.png
+
 # Universal INT8 8-step (6.7G, RTX 20–50, 8 GB+ resident; --mode min_memory for 6 GB)
 ./moss-infer generate --model ./cosmoss-550c-v1.0.safetensors \
   --size 1024x1024 --seed 42 \
@@ -132,7 +141,7 @@ COSMOSS/
   -o out_550w.png
 ```
 
-Pack your own single-file checkpoints from loose components with `tools/seft_comb_deploy/pack_cosmoss_aio.py --preset 550c --tier high` or `--preset 550w`. Modular folder bundles (`./moss-infer generate --model ./COSMOSS ...`) remain fully supported.
+Pack your own single-file checkpoints from loose components with `tools/seft_comb_deploy/pack_cosmoss_aio.py --preset 550a`, `--preset 550c --tier high`, or `--preset 550w`. Modular folder bundles (`./moss-infer generate --model ./COSMOSS ...`) remain fully supported.
 
 > **No LoRA double-application**: Pre-baked `cosmoss-dit-8step-*.safetensors` files carry `baked_dmd_lora: "true"` / `mossinfer_baked_dmd: "true"` metadata (`cosmoss.json` also sets `dmd8.baked_lora: true`). Passing `--distill` manually skips `lora.safetensors` automatically with a notice to `stderr`.
 
@@ -167,7 +176,7 @@ Create, optimize, merge, or inspect `cosmoss-cartridge-v1` files with `tools/sef
 
 ## Limitations & Responsible Use
 
-- **Universal 4-bit INT4 (`36 bf16 + 216 int4_convrot256`) withdrawn**: live testing on Blackwell `sm_120` produced severe high-saturation painterly/collage artifacts. Do not ship that variant; use **Universal INT8 (`COSMOSS 550C v1.0`)**, **Universal BF16 (`COSMOSS 550W v1.0`)**, or **RTX 50 `NVFP4` (`180 int8 + 72 nvfp4`)**.
+- **Old Universal W4A4 (`36 bf16 + 216 int4_convrot256`) withdrawn**: live testing on Blackwell `sm_120` produced severe high-saturation painterly/collage artifacts due to compound W4A4 collapse (unclipped per-row A4 activations + per-row 4-bit weights on attention). It has been replaced by **Universal W4A8 (`COSMOSS 550A v1.0`, `5.3G`, `--tier high`)**, which retains all 42 attention layers in INT8 ConvRot256 and quantizes all 84 FFN linears to W4A8 `g32` Lloyd-Max MSE with full INT8 activations.
 - **8-step anime/illustration style trade-off**: across a 15-prompt `1024x1024` anime A/B/C comparison (`bench_anime_ab.py`), the 8-step DMD stack excelled on speed (`8.53×`) and crisp Chinese signage/mecha structure, while rendering slightly brighter/flatter cel-shading than 20-step `CFG=3` and showing an occasional rounded frame border (`04_guofeng_xianxia`). Prefer **`COSMOSS 550W v1.0`** for thick painterly or dark cinematic scenes.
 - **Long-tail encyclopedic entities**: Because `COSMOSS-TE 2B` has fewer parameters than the 9B teacher, ultra-rare encyclopedic objects, niche historical artifacts, or uncommon proper nouns may be confused or simplified. Use **COSMOSS Concept Cartridges** (extracted in seconds from the 9B teacher or optimized from a few examples) or pair with the 20-step `cosmoss-dit-base-*` fallback to close this gap.
 - **8-step Wild trade-off**: On the 12-prompt open-world Wild subset, the 8-step P2 stack scored `7/12 (58.33%, Soft 0.8689)` compared to `11/12 (91.67%, Soft 0.9787)` for `COSMOSS-TE 2B` + Stock 20-step DiT and `10/12 (83.33%, Soft 0.9568)` for official 9B. Prefer the 20-step base DiT for demanding open-world prompts and editing workflows.
@@ -191,11 +200,12 @@ Released under **Apache-2.0** (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`). B
 
 **单文件 `.safetensors` 即拖即跑，零 Python 依赖，以 `<1 GiB` GPU 权重的 `COSMOSS-TE 2B` 替代 18 GiB 的 9B 文本编码器。**
 
+- **`COSMOSS 550A v1.0`**（`cosmoss-550a-v1.0.safetensors`，磁盘 **5.3G** / **`5.286 GiB`**，**全系 RTX 20–50 通用 W4A8**，8 步 / `CFG=1`，`--tier high`）：`168 int8_convrot256`（全部 42 层注意力 `qkv`/`o`）+ `84 w4a8_convrot256_g32`（全部 FFN 4-bit 反对称 Lloyd-Max MSE，运行时经 `decode_grouped_int8` 解码至 INT8 Tensor Core）。Colab G4 `1024x1024` 单文件直跑实测冷态首帧 **`1.047s`**（加载 `0.927s`），热态 **`0.866s`**（去噪 `0.752s` / `0.093s/step`），GPU 峰值 **`5.37 GiB`**（`arena 5.29 GiB`），CPU 内存峰值 **`0.68–0.69 GiB`**（`sha256: ddd1f5b2...e92316`）。
 - **`COSMOSS 550C v1.0`**（`cosmoss-550c-v1.0.safetensors`，磁盘 **6.7G**，**全系 RTX 20–50 通用 INT8**，8 步 / `CFG=1`）：Colab G4 `1024x1024` 实测首帧生成 **`1.01s`**（含冷启动加载 **`2.58s`**，`0.10 s/step`），GPU 峰值 **`6.75 GiB`**（`denoise` 阶段 `5.37 GiB`，untiled `decode` `6.68 GiB`），CPU 内存峰值 **`0.68 GiB`**。
 - **`COSMOSS 550W v1.0`**（`cosmoss-550w-v1.0.safetensors`，磁盘 **12G**，**全系 RTX 20–50 通用 BF16**，20 步 / `CFG=3`）：文本编码 **`0.049s` vs 官方 `0.407s`（提速 8.3×）**，厚涂与暗调电影光影对齐原版 9B。
 - **RTX 50 Blackwell `NVFP4` 档**（`180 int8 + 72 nvfp4` P2 8 步 DiT + `TE 2B`）：15 图二次元 A/B 实测热态 **`0.708s/张`（提速 `8.53×`）**、GPU 峰值 **`5.64 GiB`（−49.6%）**。
 
-> **撤回说明**：此前 `36 bf16 + 216 int4_convrot256` 的 Universal INT4 版实测出现严重高饱和拼贴伪影，已从推荐矩阵撤回；全平台请使用 **`550C`（INT8）** 或 **`550W`（BF16）**。
+> **W4A4 替代说明**：此前 `36 bf16 + 216 int4_convrot256` 的 Universal W4A4 版因复合量化坍缩（未裁剪按行 4-bit 激活占 63% 误差方差，叠加中段 36 层注意力按行 4-bit 权重）产生高饱和拼贴伪影，已由 **Universal W4A8（`550A`，`5.3G`）** 正式替代。
 
 ## 核心亮点与真实技术路线
 
@@ -221,6 +231,12 @@ Released under **Apache-2.0** (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`). B
 ## 快速开始
 
 ```bash
+# 单文件即拖即跑：COSMOSS 550A v1.0（Universal W4A8，5.3G，8 步，全系 RTX 20–50，自动 --tier high）
+./moss-infer generate --model ./cosmoss-550a-v1.0.safetensors \
+  --size 1024x1024 --seed 42 \
+  --prompt "赛博朋克日漫插画，雨夜中文霓虹招牌写着「夜光拉面」和「星云书店」" \
+  -o out_550a.png
+
 # 单文件即拖即跑：COSMOSS 550C v1.0（Universal INT8，6.7G，8 步，8 GB+ 原生常驻）
 ./moss-infer generate --model ./cosmoss-550c-v1.0.safetensors \
   --size 1024x1024 --seed 42 \
