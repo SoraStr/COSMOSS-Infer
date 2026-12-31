@@ -99,16 +99,31 @@ struct Nvfp4Linear {
   std::int64_t k() const { return 2 * w.dim(1); }
 };
 
+// A grouped W4A8 / W6A8 ConvRot (G = 256) linear (asym_w4a8_int8 / w6a8_int8), expanded into the INT8 unpack buffer
+// on the device via kernels::quant::decode_grouped_int8 immediately before the INT8 GEMMs.
+struct GroupedLinear {
+  Tensor w;          // I8 [N, K * bits / 8] (raw packed bytes)
+  Tensor s_rel;      // U8 [N, K / group] (e4m3fn group scales)
+  Tensor s_channel;  // F32 [N]
+  Tensor codebook;   // F32 [16] or empty (uniform levels)
+  int bits = 0;      // 4 or 6
+  int group = 0;
+  bool empty() const { return w.data == nullptr; }
+  std::int64_t k() const { return bits > 0 ? w.dim(1) * 8 / bits : 0; }
+};
+
 // Weight views of one block (P:126-148): norms, fused q/k/v, o, fused up/gate and down projections. Each linear is
-// exactly one of bf16 (the Tensor), INT8 ConvRot (the Int8Linear), INT4 ConvRot (the Int4Linear) or NVFP4 (the
-// Nvfp4Linear). q, k and v share one GEMM: fused (qkv / qkv8 / qkv4 / qkv_nvfp4) when they share a precision (NVFP4:
-// and a tensor scale, as the parts of a file's fused proj.qkv do); otherwise qkv_split holds each part.
+// exactly one of bf16 (the Tensor), INT8 ConvRot (the Int8Linear), INT4 ConvRot (the Int4Linear), grouped W4A8/W6A8
+// (the GroupedLinear) or NVFP4 (the Nvfp4Linear). q, k and v share one GEMM: fused (qkv / qkv8 / qkv4 / qkv_g /
+// qkv_nvfp4) when they share a precision (NVFP4: and a tensor scale; grouped: and identical codebook); otherwise
+// qkv_split holds each part.
 struct BlockTensors {
   Tensor norm1, norm2, q_norm, k_norm;
   Tensor qkv;  // proj.q/k/v fused along N: [3 * dim, dim]
   Tensor o, up_gate, down;
   Int8Linear qkv8, o8, up_gate8, down8;  // qkv8: [3 * dim, dim] with a [3 * dim] scale
   Int4Linear qkv4, o4, up_gate4, down4;  // qkv4: [3 * dim, dim / 2] with a [3 * dim] scale
+  GroupedLinear qkv_g, o_g, up_gate_g, down_g;
   // qkv_nvfp4: [3 * dim, dim / 2] with the three parts' block scales back to back (whole 128-row tiles: the fused
   // matrix's swizzled scales)
   Nvfp4Linear qkv_nvfp4, o_nvfp4, up_gate_nvfp4, down_nvfp4;
@@ -116,21 +131,27 @@ struct BlockTensors {
   Tensor qkv_part[3];                    // qkv_split: bf16 q, k, v (empty where quantized)
   Int8Linear qkv8_part[3];               // qkv_split: INT8 q, k, v (empty elsewhere)
   Int4Linear qkv4_part[3];               // qkv_split: INT4 q, k, v (empty elsewhere)
+  GroupedLinear qkv_g_part[3];           // qkv_split: grouped W4A8/W6A8 q, k, v (empty elsewhere)
   Nvfp4Linear qkv_nvfp4_part[3];         // qkv_split: NVFP4 q, k, v (empty elsewhere)
 
-  // Some linear of the block is INT4.
+  // Some linear of the block is INT4 (W4A4).
   bool int4() const {
     return !qkv4.empty() || !o4.empty() || !up_gate4.empty() || !down4.empty() || !qkv4_part[0].empty() ||
            !qkv4_part[1].empty() || !qkv4_part[2].empty();
+  }
+  // Some linear of the block is grouped W4A8/W6A8.
+  bool grouped() const {
+    return !qkv_g.empty() || !o_g.empty() || !up_gate_g.empty() || !down_g.empty() || !qkv_g_part[0].empty() ||
+           !qkv_g_part[1].empty() || !qkv_g_part[2].empty();
   }
   // Some linear of the block is NVFP4.
   bool nvfp4() const {
     return !qkv_nvfp4.empty() || !o_nvfp4.empty() || !up_gate_nvfp4.empty() || !down_nvfp4.empty() ||
            !qkv_nvfp4_part[0].empty() || !qkv_nvfp4_part[1].empty() || !qkv_nvfp4_part[2].empty();
   }
-  // Some linear of the block is INT8, INT4 or NVFP4.
+  // Some linear of the block is INT8, INT4, grouped W4A8/W6A8 or NVFP4.
   bool quantized() const {
-    return int4() || nvfp4() || !qkv8.empty() || !o8.empty() || !up_gate8.empty() || !down8.empty() ||
+    return int4() || grouped() || nvfp4() || !qkv8.empty() || !o8.empty() || !up_gate8.empty() || !down8.empty() ||
            !qkv8_part[0].empty() || !qkv8_part[1].empty() || !qkv8_part[2].empty();
   }
 };

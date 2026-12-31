@@ -105,12 +105,14 @@ bool read_bool(const json::Value& obj, std::string_view key, bool def, const fs:
 
 std::optional<planner::Tier> tier_from_token(std::string_view text) {
   const std::string low = to_lower_ascii(text);
+  if (low.find("w4a8") != std::string::npos || low.find("w6a8") != std::string::npos ||
+      low.find("550a") != std::string::npos || low.find("int8") != std::string::npos ||
+      low.find("w8a8") != std::string::npos) {
+    return planner::Tier::kHigh;
+  }
   if (low.find("nvfp4") != std::string::npos || low.find("int4") != std::string::npos ||
       low.find("w4a4") != std::string::npos) {
     return planner::Tier::kTurbo;
-  }
-  if (low.find("int8") != std::string::npos || low.find("w8a8") != std::string::npos) {
-    return planner::Tier::kHigh;
   }
   if (low.find("bf16") != std::string::npos || low.find("fp16") != std::string::npos ||
       low.find("f16") != std::string::npos) {
@@ -124,15 +126,21 @@ std::optional<planner::Tier> tier_from_safetensors(const fs::path& path) {
   try {
     const weights::SafetensorsFile st(path);
     const std::string_view prefixes[] = {"", "model.diffusion_model.", "diffusion_model."};
+    // First detect grouped W4A8/W6A8 (weight_s_rel) anywhere in representative early/middle layers: runs INT8 GEMMs -> kHigh.
     for (std::string_view pfx : prefixes) {
-      for (const char* mod : {"layers.0.proj.q", "layers.0.proj.qkv", "layers.0.proj.ffn_down"}) {
+      for (const char* mod : {"layers.0.proj.q", "layers.0.proj.qkv", "layers.0.proj.ffn_down", "layers.10.proj.ffn_down"}) {
+        if (st.find(std::string(pfx) + mod + ".weight_s_rel") != nullptr) return planner::Tier::kHigh;
+      }
+    }
+    for (std::string_view pfx : prefixes) {
+      for (const char* mod : {"layers.0.proj.q", "layers.0.proj.qkv", "layers.0.proj.ffn_down", "layers.10.proj.ffn_down"}) {
         const std::string base = std::string(pfx) + mod;
         if (st.find(base + ".weight_scale_2") != nullptr) return planner::Tier::kTurbo;  // NVFP4
         if (const weights::TensorInfo* w = st.find(base + ".weight"); w != nullptr) {
-          if (w->dtype == weights::DType::kU8) return planner::Tier::kTurbo;  // packed INT4 / NVFP4
+          if (w->dtype == weights::DType::kU8) return planner::Tier::kTurbo;  // packed NVFP4
           if (w->dtype == weights::DType::kI8) {
-            if (w->shape.size() == 2 && w->shape[1] == 1536 && std::string_view(mod) != "layers.0.proj.ffn_down") {
-              return planner::Tier::kTurbo;  // packed INT4 stored as I8
+            if (w->shape.size() == 2 && w->shape[1] == 1536 && std::string_view(mod).find("ffn_down") == std::string_view::npos) {
+              return planner::Tier::kTurbo;  // packed INT4 W4A4 stored as I8
             }
             return planner::Tier::kHigh;
           }

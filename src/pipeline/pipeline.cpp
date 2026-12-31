@@ -256,9 +256,9 @@ DitFileInfo inspect_dit_file(const weights::SafetensorsFile& header,
   }
   const auto scaled = [](const quant::QuantLinear& l) { return l.input_scale.has_value(); };
   info.static_input_scales = static_cast<int>(std::count_if(model.linears.begin(), model.linears.end(), scaled));
-  // INT4 ConvRot (convrot_w4a4) linears stay packed for the INT4 GEMMs (the Turbo tier).
+  // INT4 ConvRot (convrot_w4a4) and grouped W4A8/W6A8 linears stay packed for the device kernels.
   info.quant = std::make_unique<quant::QuantIndex>(
-      model_file_errors(file, [&] { return quant::to_model_index(model, {.native_int4 = true}); }));
+      model_file_errors(file, [&] { return quant::to_model_index(model, {.native_int4 = true, .native_grouped = true}); }));
   info.precision = moss_dit::has_int4_linears(info.quant.get())       ? planner::Precision::kInt4
                    : info.nvfp4                                         ? planner::Precision::kNvfp4
                    : moss_dit::has_quantized_linears(info.quant.get()) ? planner::Precision::kInt8
@@ -1161,7 +1161,9 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
             case quant::QuantFormat::kBF16: return lora::BaseFormat::kBf16;
             case quant::QuantFormat::kInt8ConvRot: return lora::BaseFormat::kInt8;
             case quant::QuantFormat::kInt8Plain: return lora::BaseFormat::kInt8Plain;
-            case quant::QuantFormat::kInt4ConvRot: return lora::BaseFormat::kInt4;
+            case quant::QuantFormat::kInt4ConvRot:
+            case quant::QuantFormat::kW4A8ConvRot:
+            case quant::QuantFormat::kW6A8ConvRot: return lora::BaseFormat::kInt4;
             case quant::QuantFormat::kNvfp4: return lora::BaseFormat::kNvfp4;
           }
           throw std::logic_error("LoRA placement: unknown quantization format of " + std::string(module));
@@ -1321,14 +1323,15 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
     in.shapes.te_embed_bytes = tes.seft_comb->embed_bytes();
   }
   in.shapes.dit_bytes = moss_dit::MossDit::persistent_bytes(*src.index);
-  if (src.quant) in.shapes.dit_int8_fraction = moss_dit::int8_gemm_fraction(src.quant.get());
+  const double grp_frac = src.quant ? moss_dit::grouped_gemm_fraction(src.quant.get()) : 0.0;
+  if (src.quant) in.shapes.dit_int8_fraction = std::min(1.0, moss_dit::int8_gemm_fraction(src.quant.get()) + grp_frac);
   if (src.quant) in.shapes.dit_int4_fraction = moss_dit::int4_gemm_fraction(src.quant.get());
   if (src.quant) in.shapes.dit_nvfp4_fraction = moss_dit::nvfp4_gemm_fraction(src.quant.get());
   if (src.quant && m.lora_sb) {
     // INT4 sites with an active LoRA side branch run the INT8 LoRA GEMMs: costed at INT8 speed.
     const double f = moss_dit::int4_side_branch_fraction(src.quant.get(), *m.lora_sb);
     in.shapes.dit_int4_fraction -= f;
-    in.shapes.dit_int8_fraction = moss_dit::int8_gemm_fraction(src.quant.get()) + f;
+    in.shapes.dit_int8_fraction = std::min(1.0, moss_dit::int8_gemm_fraction(src.quant.get()) + grp_frac + f);
   }
   in.shapes.dit_block_bytes = align_up(moss_dit::BlockWeights::block_device_bytes(*src.index));  // the buffers' size
   // The VAE side of the persistent region: the decoder and the encoder this request uses, plus those an earlier

@@ -43,10 +43,10 @@
 // beyond the model's.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <functional>
 #include <map>
 #include <optional>
@@ -71,25 +71,31 @@ struct QuantError : std::runtime_error {
 
 // kInt4ConvRot: the convrot_w4a4 weights kept packed (signed nibbles [N, K/2], even column in the low nibble, f32
 // per-row scale) for the INT4 GEMMs (kernels/quant4); only to_model_index(model, {.native_int4 = true}) gives it.
+// kW4A8ConvRot / kW6A8ConvRot: grouped 4-/6-bit ConvRot weights (asym_w4a8_int8 / w6a8_int8, decode_grouped_int8 ->
+// INT8 GEMMs); only to_model_index(model, {.native_grouped = true}) gives them.
 // kNvfp4: E2M1 [N, K/2] bytes (hi_first), UE4M3 block scales per 16 along K in the cuBLAS/CUTLASS swizzle and an F32
 // tensor scale (nvfp4_codec.h), for the sm_120a NVFP4 GEMMs (kernels/nvfp4).
-enum class QuantFormat : std::uint8_t { kBF16, kInt8ConvRot, kInt8Plain, kInt4ConvRot, kNvfp4 };
+enum class QuantFormat : std::uint8_t { kBF16, kInt8ConvRot, kInt8Plain, kInt4ConvRot, kW4A8ConvRot, kW6A8ConvRot, kNvfp4 };
 const char* format_name(QuantFormat f);
 
 // How one GEMM's weight is quantized.
 struct QuantSpec {
   QuantFormat format = QuantFormat::kBF16;
-  int group = 0;  // kInt8ConvRot / kInt4ConvRot: Hadamard size along K (power of 4); 0 otherwise
+  int group = 0;        // kInt8ConvRot / kInt4ConvRot / kW4A8ConvRot / kW6A8ConvRot: Hadamard size along K
+  int quant_group = 0;  // kW4A8ConvRot / kW6A8ConvRot: weight scale group size along K; 0 otherwise
 
   static QuantSpec bf16() { return {}; }
-  static QuantSpec int8_convrot(int g) { return {QuantFormat::kInt8ConvRot, g}; }
-  static QuantSpec int8_plain() { return {QuantFormat::kInt8Plain, 0}; }
-  static QuantSpec int4_convrot(int g) { return {QuantFormat::kInt4ConvRot, g}; }
-  static QuantSpec nvfp4() { return {QuantFormat::kNvfp4, 0}; }
+  static QuantSpec int8_convrot(int g) { return {QuantFormat::kInt8ConvRot, g, 0}; }
+  static QuantSpec int8_plain() { return {QuantFormat::kInt8Plain, 0, 0}; }
+  static QuantSpec int4_convrot(int g) { return {QuantFormat::kInt4ConvRot, g, 0}; }
+  static QuantSpec w4a8_convrot(int rot_g, int quant_g) { return {QuantFormat::kW4A8ConvRot, rot_g, quant_g}; }
+  static QuantSpec w6a8_convrot(int rot_g, int quant_g) { return {QuantFormat::kW6A8ConvRot, rot_g, quant_g}; }
+  static QuantSpec nvfp4() { return {QuantFormat::kNvfp4, 0, 0}; }
+  bool grouped() const { return format == QuantFormat::kW4A8ConvRot || format == QuantFormat::kW6A8ConvRot; }
   bool quantized() const { return format != QuantFormat::kBF16; }
   bool operator==(const QuantSpec&) const = default;
 };
-std::string describe(const QuantSpec& s);  // "bf16", "int8_convrot256", "int8_plain", "int4_convrot256", "nvfp4"
+std::string describe(const QuantSpec& s);  // "bf16", "int8_convrot256", "int8_plain", "int4_convrot256", "w4a8_convrot256_g16", "w6a8_convrot256_g32", "nvfp4"
 
 // How the stored bytes become the spec's weight (+ scale).
 enum class Encoding : std::uint8_t {
@@ -185,10 +191,12 @@ bool is_gemm_module(ModelKind kind, std::string_view module);
 struct QuantWeights {
   QuantSpec spec;
   std::int64_t n = 0, k = 0;
-  const void* weight = nullptr;  // bf16 or int8 [n, k] row-major; kInt4ConvRot / kNvfp4: packed [n, k/2] bytes
-  const float* scale = nullptr;  // [n] per-row scale; null for bf16 and kNvfp4
+  const void* weight = nullptr;  // bf16 or int8 [n, k] row-major; kInt4ConvRot / kNvfp4: packed [n, k/2]; kW6A8: [n, 3k/4]
+  const float* scale = nullptr;  // [n] per-row scale (s_channel for grouped); null for bf16 and kNvfp4
   const std::uint8_t* block_scale = nullptr;  // kNvfp4: swizzled UE4M3 [round_up(n,128) * round_up(k/16,4)] bytes
   float tensor_scale = 0.0f;                  // kNvfp4: the F32 weight_scale_2 (a host value, the GEMM's alpha)
+  const std::uint8_t* s_rel = nullptr;        // grouped: e4m3fn [n, k / quant_group]
+  const float* codebook = nullptr;            // kW4A8ConvRot: optional F32 [16] codebook (null = uniform)
   const void* bias = nullptr;    // [n] in bias_dtype, or null
   DType bias_dtype = DType::kBF16;
   Device device = Device::kCPU;
@@ -204,6 +212,7 @@ struct QuantIndex {
   weights::ModelIndex index;
   std::map<std::string, QuantSpec, std::less<>> specs;  // canonical module name -> spec, bf16 linears included
   std::map<std::string, float, std::less<>> tensor_scales;  // nvfp4 linears: module -> weight_scale_2
+  std::map<std::string, std::array<float, 16>, std::less<>> codebooks;  // grouped W4A8 linears with a 16-entry codebook
 
   const QuantSpec* find_spec(std::string_view module) const;
 };
@@ -211,8 +220,12 @@ struct QuantIndex {
 // native_int4: convrot_w4a4 linears (INT4 activations, quant_group_size absent or 64: the only value comfy-kitchen
 // runs) are listed as stored, kInt4ConvRot with their packed `<module>.weight` (I8 [N, K/2]) and `.weight_scale`,
 // instead of needing decoding.
+// native_grouped: asym_w4a8_int8 / w6a8_int8 ConvRot256 linears are listed as stored (kW4A8ConvRot / kW6A8ConvRot)
+// with `.weight`, `.weight_s_rel` (U8), `.weight_s_channel` (F32) and optional `.weight_codebook` (F32 [16]),
+// validated on the host for GPU decode_grouped_int8 -> INT8 GEMMs.
 struct IndexOptions {
   bool native_int4 = false;
+  bool native_grouped = false;
 };
 
 // Reads each quantized linear's scales to validate them (a few MB in all for INT8; nvfp4 block scales are 1/32 of the

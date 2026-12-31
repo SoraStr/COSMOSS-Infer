@@ -46,8 +46,9 @@
 #include <vector>
 
 #include "util/regular_file.h"
-#include "weights/quant/nvfp4_recipes.h"
 #include "weights/quant/convrot_w4a4.h"
+#include "weights/quant/grouped_w4a8.h"
+#include "weights/quant/nvfp4_recipes.h"
 #include "weights/quant/quant_model.h"
 
 // mi::quant rather than mi::weights: the format is shared by the reader, the converter and the GEMM kernels.
@@ -87,11 +88,19 @@ struct Nvfp4Options {
   std::filesystem::path hessian_file;
 };
 
-// A --keep value: "none", a preset of the NVFP4 study (E30: "g0.9", 42 units, and "g0.95", 21 units, greedy by
-// teacher-forced velocity error; or "boundary_attn", 96 units: boundary blocks 0..2 & 39..41 plus all Attention qkv/o,
-// placing the 72 heavy middle-layer FFNs in NVFP4), or comma-separated units, each "b<N>.<qkv|o|up|down>" (the
-// study's names) or a module name ("layers.<N>.proj.<qkv|o|ffn_up_gate|ffn_down>"). Returns sorted unique module
-// names and sets `name` to the preset or "custom". Throws QuantError for an unknown preset or unit.
+struct GroupedOptions {
+  int bits = 4;                                          // 4 (asym_w4a8_int8) or 6 (w6a8_int8)
+  int group_size = 16;                                   // 4-bit: 4,8,16,32,64,128,256; 6-bit: 16,32,64,128,256
+  GroupedScaleSearch search = GroupedScaleSearch::kMse;  // --recipe mse (default) or rtn
+  GroupedCodebook codebook = GroupedCodebook::kLloydMax; // --codebook lloyd_max (default for 4-bit) or uniform
+  std::string keep_name = "boundary_attn";               // metadata label
+  std::vector<std::string> keep;                         // units kept INT8 ConvRot (parse_nvfp4_keep)
+};
+
+// A --keep value: "none", "g0.9" (42 units), "g0.95" (21 units), "boundary_attn" (96 units: blocks 0..2, 39..41 +
+// all Attention qkv/o), "all_ffn" (84 units: all Attention qkv/o kept INT8, all 84 FFNs quantized), "boundary" (24
+// units: blocks 0..2, 39..41 kept INT8), or comma-separated units ("b<N>.<qkv|o|up|down>" or module names). Returns
+// sorted unique module names and sets `name` to the preset or "custom". Throws QuantError for an unknown preset or unit.
 std::vector<std::string> parse_nvfp4_keep(std::string_view spec, std::string* name = nullptr);
 // The block GEMM unit of a module name (fused qkv, o, ffn_up_gate, ffn_down; q/k/v map to qkv), or nullopt.
 std::optional<HessianUnit> gemm_unit_of(std::string_view module);
@@ -143,6 +152,7 @@ struct ConvertOptions {
   // matches, else int8_convrot(group). Must return bf16 or int8_convrot. Not with nvfp4.
   std::function<QuantSpec(const QuantLinear&)> policy;
   std::optional<Nvfp4Options> nvfp4;          // NVFP4 output (see the file comment); implies fuse_qkv
+  std::optional<GroupedOptions> grouped;      // Universal W4A8/W6A8 output (asym_w4a8_int8 / w6a8_int8); implies fuse_qkv
   std::function<void(std::string_view)> log;  // progress lines (optional)
   // Extra __metadata__ entries written after the converter's own (keys must start with mossinfer_).
   std::map<std::string, std::string> metadata;
@@ -169,6 +179,7 @@ struct OutputError : QuantError {
 struct ConvertStats {
   int quantized = 0;  // bf16 GEMMs quantized here (q/k/v count as three), of which:
   int nvfp4 = 0;      //   to nvfp4
+  int grouped = 0;    //   to asym_w4a8_int8 / w6a8_int8
   int copied = 0;     // INT8 GEMMs copied
   int decoded = 0;    // W4A8 / W6A8 / W4A4 / scalar-scale GEMMs decoded to INT8
   int kept_bf16 = 0;

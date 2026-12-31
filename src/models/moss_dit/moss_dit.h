@@ -168,6 +168,7 @@ struct ComputeConfig {
   std::int64_t lora_rank = 0;  // runtime LoRA side branches' max_rank (0: none): the t buffers of a forward
   bool int4 = false;           // some block linear is INT4 (with LoRA side branches: the int4_unpack buffer)
   bool int4_via_int8 = false;  // int4: every INT4 linear runs the INT8 GEMMs on unpacked operands (the same bits)
+  bool grouped = false;        // some block linear is grouped W4A8/W6A8 (reuses int4_unpack + grouped_invalid word)
   bool nvfp4 = false;          // some block linear is NVFP4 (QuantBlockBuffers::nvfp4_sf; with LoRA: nvfp4_delta)
   bool nvfp4_up_gate = false;  // some ffn_up_gate is NVFP4: `big` holds its [L, 2F] output (nvfp4_big_cols)
   bool nvfp4_ffn = false;      // ... in a block whose ffn_down is not NVFP4: the bf16 ffn after it too
@@ -191,12 +192,15 @@ std::string describe_linears(const quant::QuantIndex* quant);
 bool has_quantized_linears(const quant::QuantIndex* quant);
 // Some block linear of `quant` is INT4 (false for nullptr).
 bool has_int4_linears(const quant::QuantIndex* quant);
+// Some block linear of `quant` is grouped W4A8/W6A8 (false for nullptr).
+bool has_grouped_linears(const quant::QuantIndex* quant);
 // Some block linear of `quant` is NVFP4 (false for nullptr).
 bool has_nvfp4_linears(const quant::QuantIndex* quant);
-// The fraction of the block GEMMs' weight elements (their FLOPs) that are INT8 / INT4 / NVFP4 (0 for nullptr): a mixed
-// file's share. NVFP4 weights count their unpacked K (INT4's stored [N, K/2] count as stored).
+// The fraction of the block GEMMs' weight elements (their FLOPs) that are INT8 / INT4 / grouped / NVFP4 (0 for nullptr): a mixed
+// file's share. NVFP4 and grouped weights count their unpacked K (INT4's stored [N, K/2] count as stored).
 double int8_gemm_fraction(const quant::QuantIndex* quant);
 double int4_gemm_fraction(const quant::QuantIndex* quant);
+double grouped_gemm_fraction(const quant::QuantIndex* quant);
 double nvfp4_gemm_fraction(const quant::QuantIndex* quant);
 // Runtime LoRA on a quantized DiT:
 //   check_lora_merges: std::invalid_argument when an adapter of `stack` that is merged at load (not a side branch:

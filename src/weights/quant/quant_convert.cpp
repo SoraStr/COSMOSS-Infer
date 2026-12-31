@@ -24,6 +24,7 @@
 #include "util/xxh64.h"
 #include "weights/file_reader.h"
 #include "weights/model_index.h"
+#include "weights/quant/grouped_w4a8.h"
 #include "weights/quant/nvfp4_codec.h"
 #include "weights/quant/quant_codec.h"
 #include "weights/safetensors.h"
@@ -331,8 +332,8 @@ struct OutModule {
   QuantSpec spec;
   std::int64_t n = 0, k = 0;
   bool int4 = false;  // convrot_w4a4 output: packed [n, k/2] + per-row scale, described by _quantization_metadata
-  // Indices into the tensor list (scale/scale_2/config/bias: SIZE_MAX if absent; scale_2: nvfp4 only).
-  std::size_t weight = 0, scale = 0, scale_2 = 0, config = 0, bias = 0;
+  // Indices into the tensor list (scale/scale_2/codebook/config/bias: SIZE_MAX if absent).
+  std::size_t weight = 0, scale = 0, scale_2 = 0, codebook = 0, config = 0, bias = 0;
 };
 
 // An nvfp4 module's tensors: packed [n, k/2], swizzled block scales, tensor scale.
@@ -346,6 +347,14 @@ constexpr std::size_t kNone = static_cast<std::size_t>(-1);
 std::string comfy_quant_json(const QuantSpec& s) {
   if (s.format == QuantFormat::kInt8ConvRot) {
     return "{\"format\": \"int8_tensorwise\", \"convrot\": true, \"convrot_groupsize\": " + std::to_string(s.group) + "}";
+  }
+  if (s.format == QuantFormat::kW4A8ConvRot) {
+    return "{\"format\": \"asym_w4a8_int8\", \"group_size\": " + std::to_string(s.quant_group) +
+           ", \"convrot\": true, \"convrot_groupsize\": " + std::to_string(s.group) + "}";
+  }
+  if (s.format == QuantFormat::kW6A8ConvRot) {
+    return "{\"format\": \"w6a8_int8\", \"group_size\": " + std::to_string(s.quant_group) +
+           ", \"convrot\": true, \"convrot_groupsize\": " + std::to_string(s.group) + "}";
   }
   if (s.format == QuantFormat::kNvfp4) return "{\"format\": \"nvfp4\"}";
   return "{\"format\": \"int8_tensorwise\"}";
@@ -495,7 +504,7 @@ std::vector<std::string> parse_nvfp4_keep(std::string_view spec, std::string* na
     }
   } else if (spec == "boundary_attn") {
     // Priority-2 sensitivity preset: keep boundary blocks (0..2, 39..41) + all Attention qkv/o in INT8 ConvRot
-    // (96 units), placing the 72 heavy middle-layer FFNs (~57% of DiT bytes) into NVFP4.
+    // (96 units), placing the 72 heavy middle-layer FFNs (~57% of DiT bytes) into 4/6-bit.
     label = "boundary_attn";
     for (int b = 0; b < 42; ++b) {
       const bool boundary = (b < 3 || b >= 39);
@@ -506,6 +515,24 @@ std::vector<std::string> parse_nvfp4_keep(std::string_view spec, std::string* na
         units.push_back(p + "ffn_up_gate");
         units.push_back(p + "ffn_down");
       }
+    }
+  } else if (spec == "all_ffn") {
+    // Keep all 42 blocks' Attention qkv/o in INT8 ConvRot (84 units), placing all 84 FFNs in 4/6-bit.
+    label = "all_ffn";
+    for (int b = 0; b < 42; ++b) {
+      const std::string p = "layers." + std::to_string(b) + ".proj.";
+      units.push_back(p + "qkv");
+      units.push_back(p + "o");
+    }
+  } else if (spec == "boundary") {
+    // Keep boundary blocks (0..2, 39..41) in INT8 ConvRot (24 units), placing blocks 3..38 (216 GEMMs) in 4/6-bit.
+    label = "boundary";
+    for (int b : {0, 1, 2, 39, 40, 41}) {
+      const std::string p = "layers." + std::to_string(b) + ".proj.";
+      units.push_back(p + "qkv");
+      units.push_back(p + "o");
+      units.push_back(p + "ffn_up_gate");
+      units.push_back(p + "ffn_down");
     }
   } else {
     std::size_t b = 0;
@@ -520,7 +547,7 @@ std::vector<std::string> parse_nvfp4_keep(std::string_view spec, std::string* na
         if (u && u->module == item) m = u->module;
       }
       if (!m) {
-        fail("--keep: '" + std::string(item) + "' is not a preset (none, g0.9, g0.95) or a block GEMM unit (b<N>.<qkv|o|up|down> or "
+        fail("--keep: '" + std::string(item) + "' is not a preset (none, g0.9, g0.95, boundary_attn, all_ffn, boundary) or a block GEMM unit (b<N>.<qkv|o|up|down> or "
              "layers.<N>.proj.<qkv|o|ffn_up_gate|ffn_down>)");
       }
       units.push_back(*m);
@@ -640,8 +667,9 @@ void check_output_path(const fs::path& input, const fs::path& output, const Quan
 // The output modules and their specs: one per GEMM, or the fused proj.qkv; throws for every misuse of the options.
 std::vector<OutModule> plan_modules(const QuantModel& model, const ConvertOptions& options, const LoraMap& loras) {
   const Nvfp4Options* fp4 = options.nvfp4 ? &*options.nvfp4 : nullptr;
-  if (!model.gguf_types.empty() && fp4 != nullptr) fail("NVFP4 output is converted from bf16 weights, not from a GGUF file");
-  const bool fuse_qkv = options.fuse_qkv || fp4 != nullptr;
+  const GroupedOptions* grp = options.grouped ? &*options.grouped : nullptr;
+  if (!model.gguf_types.empty() && (fp4 != nullptr || grp != nullptr)) fail("4-/6-bit output is converted from bf16 weights, not from a GGUF file");
+  const bool fuse_qkv = options.fuse_qkv || fp4 != nullptr || grp != nullptr;
   auto spec_of = [&](const QuantLinear& l) -> QuantSpec {
     const bool keep = std::any_of(options.keep_bf16.begin(), options.keep_bf16.end(), [&](const std::string& p) { return glob_match(p, l.name); });
     if (l.spec.format == QuantFormat::kNvfp4) {
@@ -652,8 +680,20 @@ std::vector<OutModule> plan_modules(const QuantModel& model, const ConvertOption
       if (keep) fail("--keep-bf16 matches '" + l.name + "', which the input stores quantized (the bf16 weights are gone)");
       if (loras.count(l.name)) fail("a LoRA targets '" + l.name + "', which the input stores quantized; merge into the bf16 weights instead");
       if (fp4 != nullptr) fail("'" + l.name + "' is stored " + describe(l.spec) + "; NVFP4 output is converted from the bf16 weights");
+      if (grp != nullptr) fail("'" + l.name + "' is stored " + describe(l.spec) + "; W4A8/W6A8 output is converted from the bf16 weights");
       if (options.int4) fail("'" + l.name + "' is stored " + describe(l.spec) + "; INT4 output is converted from the bf16 weights");
       return l.spec;
+    }
+    if (grp != nullptr) {
+      if (keep) return QuantSpec::bf16();
+      const auto u = gemm_unit_of(l.name);
+      if (!u) fail("'" + l.name + "' is not a block GEMM unit; W4A8/W6A8 output covers the block GEMMs only");
+      if (!std::binary_search(grp->keep.begin(), grp->keep.end(), u->module)) {
+        return grp->bits == 6 ? QuantSpec::w6a8_convrot(256, grp->group_size)
+                              : QuantSpec::w4a8_convrot(256, grp->group_size);
+      }
+      if (l.k % options.group != 0) fail("--keep: '" + u->module + "' has K=" + std::to_string(l.k) + ", not a multiple of the ConvRot group " + std::to_string(options.group));
+      return QuantSpec::int8_convrot(options.group);
     }
     if (fp4 != nullptr) {
       if (keep) return QuantSpec::bf16();
@@ -705,6 +745,11 @@ std::vector<OutModule> plan_modules(const QuantModel& model, const ConvertOption
   }
   if (fp4 != nullptr) {
     for (const std::string& u : fp4->keep) {
+      if (std::none_of(mods.begin(), mods.end(), [&](const OutModule& om) { return om.name == u; })) fail("--keep: unit '" + u + "' is not in the model");
+    }
+  }
+  if (grp != nullptr) {
+    for (const std::string& u : grp->keep) {
       if (std::none_of(mods.begin(), mods.end(), [&](const OutModule& om) { return om.name == u; })) fail("--keep: unit '" + u + "' is not in the model");
     }
   }
@@ -821,6 +866,18 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
     if (!std::isfinite(li.strength)) fail("LoRA strength of " + util::path_utf8(li.file) + " is not finite");
   }
   const Nvfp4Options* fp4 = options.nvfp4 ? &*options.nvfp4 : nullptr;
+  const GroupedOptions* grp = options.grouped ? &*options.grouped : nullptr;
+  if (options.int4 && grp != nullptr) fail("--format int4 and w4a8/w6a8 are mutually exclusive");
+  if (fp4 != nullptr && grp != nullptr) fail("--format nvfp4 and w4a8/w6a8 are mutually exclusive");
+  if (grp != nullptr) {
+    if (options.policy) fail("a spec policy cannot be combined with w4a8/w6a8 output");
+    if (options.group != 256) fail("--format w4a8/w6a8 rotates in 256-column groups; drop --group");
+    if (grp->bits != 4 && grp->bits != 6) fail("--format w4a8/w6a8 requires bits 4 or 6");
+    if (!valid_grouped_w4a8_config(grp->bits, grp->group_size, 3072)) {
+      fail("invalid grouped group_size " + std::to_string(grp->group_size) + " for " + std::to_string(grp->bits) + "-bit output");
+    }
+    if (grp->bits == 6 && grp->codebook != GroupedCodebook::kUniform) fail("6-bit w6a8_int8 supports uniform codebook only");
+  }
   const bool gptq = fp4 != nullptr && needs_hessian(fp4->recipe);
   if (fp4 != nullptr) {
     if (options.policy) fail("a spec policy cannot be combined with nvfp4 output");
@@ -873,12 +930,24 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
   std::vector<std::string> kept;
   std::map<std::string, int> spec_counts;  // describe(spec) -> GEMMs written with it
   for (OutModule& om : mods) {
-    om.scale = om.scale_2 = om.config = om.bias = kNone;
+    om.scale = om.scale_2 = om.codebook = om.config = om.bias = kNone;
     spec_counts[om.int4 ? std::string("convrot_w4a4 g256") : describe(om.spec)] += static_cast<int>(om.parts.size());
     if (om.int4) {
       if (om.k % 256 != 0) fail("'" + om.name + "': K=" + std::to_string(om.k) + " is not a multiple of 256, which convrot_w4a4 needs");
       om.weight = add(om.name + ".weight", DType::kI8, {om.n, om.k / 2});
       om.scale = add(om.name + ".weight_scale", DType::kF32, {om.n});
+    } else if (om.spec.grouped()) {
+      const int bits = om.spec.format == QuantFormat::kW6A8ConvRot ? 6 : 4;
+      if (!valid_grouped_w4a8_config(bits, om.spec.quant_group, om.k)) {
+        fail("'" + om.name + "': K=" + std::to_string(om.k) + " violates " + describe(om.spec) + " layout");
+      }
+      om.weight = add(om.name + ".weight", DType::kI8, {om.n, om.k * bits / 8});
+      om.scale = add(om.name + ".weight_s_rel", DType::kF8E4M3, {om.n, om.k / om.spec.quant_group});
+      om.scale_2 = add(om.name + ".weight_s_channel", DType::kF32, {om.n, 1});
+      if (bits == 4 && grp != nullptr && grp->codebook == GroupedCodebook::kLloydMax) {
+        om.codebook = add(om.name + ".weight_codebook", DType::kF32, {16});
+      }
+      om.config = add(om.name + ".comfy_quant", DType::kU8, {static_cast<std::int64_t>(comfy_quant_json(om.spec).size())});
     } else if (om.spec.format == QuantFormat::kNvfp4) {
       if (om.k % kNvfp4Block != 0) fail("'" + om.name + "': K=" + std::to_string(om.k) + " is not a multiple of 16, which nvfp4 needs");
       om.weight = add(om.name + ".weight", DType::kU8, {om.n, om.k / 2});
@@ -1040,7 +1109,7 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
       kept_json += "]";
       std::string specs;
       for (const auto& [name, count] : spec_counts) specs += (specs.empty() ? "" : ", ") + name + " x" + std::to_string(count);
-      if (fp4 == nullptr && options.int4) {
+      if (fp4 == nullptr && grp == nullptr && options.int4) {
         // convrot_w4a4 keeps its format in a file-level header (the community layout), not in per-tensor comfy_quant.
         std::string layers_json = "{";
         bool first_layer = true;
@@ -1054,6 +1123,23 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
         md["_quantization_metadata"] = "{\"format_version\": \"1.0\", \"layers\": " + layers_json + "}";
         md["mossinfer_converter"] = "moss-infer quantize " + std::to_string(kConverterVersion) + " (" + specs +
                                     "; convrot_w4a4 4-bit weights, per-row f32 scale)";
+      } else if (grp != nullptr) {
+        const std::string cb_name = grp->codebook == GroupedCodebook::kLloydMax ? "lloyd_max" : "uniform";
+        const std::string search_name = grp->search == GroupedScaleSearch::kMse ? "mse" : "rtn";
+        md["mossinfer_converter"] = "moss-infer quantize " + std::to_string(kConverterVersion) + " (" + specs + "; " +
+                                    (grp->bits == 6 ? "w6a8_int8" : "asym_w4a8_int8") + " g" +
+                                    std::to_string(grp->group_size) + " " + cb_name + " " + search_name +
+                                    ", int8_convrot round-to-nearest)";
+        std::string keep_json = "[";
+        for (std::size_t i = 0; i < grp->keep.size(); ++i) keep_json += (i ? ", " : "") + quote(grp->keep[i]);
+        keep_json += "]";
+        md["mossinfer_grouped"] = "{\"converter_version\": " + std::to_string(kConverterVersion) +
+                                  ", \"bits\": " + std::to_string(grp->bits) +
+                                  ", \"group_size\": " + std::to_string(grp->group_size) +
+                                  ", \"codebook\": " + quote(cb_name) +
+                                  ", \"search\": " + quote(search_name) +
+                                  ", \"keep\": " + quote(grp->keep_name) +
+                                  ", \"kept_int8\": " + keep_json + "}";
       } else if (fp4 == nullptr) {
         md["mossinfer_converter"] = "moss-infer quantize " + std::to_string(kConverterVersion) + " (" + specs +
                                     (gguf ? "; GGUF input dequantized to fp32, then quantized round-to-nearest or rounded to bf16)"
@@ -1195,8 +1281,8 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
     const std::int64_t k = om.k;
     if (written[mi]) continue;
     unit_start();
-    if (om.int4) {
-      // convrot_w4a4: bf16 rows (LoRA merged in fp32), then the offline W4 quantizer rotates, scales and packs them.
+    if (om.int4 || om.spec.grouped()) {
+      // convrot_w4a4 or grouped W4A8/W6A8: bf16 rows (LoRA merged in fp32), then the offline quantizer rotates, scales and packs them.
       std::vector<std::uint16_t> w16(static_cast<std::size_t>(om.n * k));
       std::vector<std::byte> bias_bytes;
       std::int64_t row0 = 0;
@@ -1239,12 +1325,29 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
         }
         row0 += p->n;
       }
-      ConvRotW4A4Options w4;
-      w4.search = options.w4_search;
-      w4.threads = threads;
-      const ConvRotW4A4Weight out = quantize_convrot_w4a4(w16.data(), om.n, k, w4);
-      writer.write(tensors[om.weight], out.q.data(), out.q.size());
-      writer.write(tensors[om.scale], out.scale.data(), out.scale.size() * sizeof(float));
+      if (om.int4) {
+        ConvRotW4A4Options w4;
+        w4.search = options.w4_search;
+        w4.threads = threads;
+        const ConvRotW4A4Weight out = quantize_convrot_w4a4(w16.data(), om.n, k, w4);
+        writer.write(tensors[om.weight], out.q.data(), out.q.size());
+        writer.write(tensors[om.scale], out.scale.data(), out.scale.size() * sizeof(float));
+      } else {
+        GroupedW4A8Options gopt;
+        gopt.bits = om.spec.format == QuantFormat::kW6A8ConvRot ? 6 : 4;
+        gopt.group_size = om.spec.quant_group;
+        gopt.search = grp->search;
+        gopt.codebook = gopt.bits == 4 ? grp->codebook : GroupedCodebook::kUniform;
+        gopt.threads = threads;
+        const GroupedW4A8Weight out = quantize_grouped_w4a8_bf16(w16.data(), om.n, k, gopt);
+        writer.write(tensors[om.weight], out.packed.data(), out.packed.size());
+        writer.write(tensors[om.scale], out.s_rel.data(), out.s_rel.size());
+        writer.write(tensors[om.scale_2], out.s_channel.data(), out.s_channel.size() * sizeof(float));
+        if (om.codebook != kNone) writer.write(tensors[om.codebook], out.codebook.data(), out.codebook.size() * sizeof(float));
+        const std::string cfg = comfy_quant_json(om.spec);
+        writer.write(tensors[om.config], cfg.data(), cfg.size());
+        stats.grouped += static_cast<int>(om.parts.size());
+      }
       if (om.bias != kNone) writer.write(tensors[om.bias], bias_bytes.data(), bias_bytes.size());
       stats.quantized += static_cast<int>(om.parts.size());
       written[mi] = 1;

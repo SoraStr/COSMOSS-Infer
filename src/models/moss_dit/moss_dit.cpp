@@ -265,6 +265,13 @@ bool has_int4_linears(const quant::QuantIndex* quant) {
   });
 }
 
+bool has_grouped_linears(const quant::QuantIndex* quant) {
+  if (quant == nullptr) return false;
+  return std::any_of(quant->specs.begin(), quant->specs.end(), [](const auto& kv) {
+    return kv.first.rfind("layers.", 0) == 0 && kv.second.grouped();
+  });
+}
+
 bool has_nvfp4_linears(const quant::QuantIndex* quant) {
   if (quant == nullptr) return false;
   return std::any_of(quant->specs.begin(), quant->specs.end(), [](const auto& kv) {
@@ -273,8 +280,9 @@ bool has_nvfp4_linears(const quant::QuantIndex* quant) {
 }
 
 namespace {
-// The share of the block GEMMs' weight elements whose spec has format `f` (NVFP4 weights [N, K/2] count N * K).
-double gemm_fraction(const quant::QuantIndex* quant, quant::QuantFormat f) {
+// The share of the block GEMMs' weight elements matching `pred` (NVFP4/W4A8/W6A8 weights count unpacked K).
+template <typename Pred>
+double gemm_fraction_if(const quant::QuantIndex* quant, Pred&& pred) {
   if (quant == nullptr) return 0.0;
   double part = 0, all = 0;
   for (const weights::WeightGroup& g : quant->index.groups) {
@@ -282,37 +290,53 @@ double gemm_fraction(const quant::QuantIndex* quant, quant::QuantFormat f) {
       if (t.name.rfind("layers.", 0) != 0 || !t.name.ends_with(".weight") || t.shape.size() != 2) continue;
       const quant::QuantSpec* spec = quant->find_spec(std::string_view(t.name).substr(0, t.name.size() - 7));
       if (spec == nullptr) continue;
-      const double elems = static_cast<double>(t.shape[0]) * static_cast<double>(t.shape[1]) *
-                           (spec->format == quant::QuantFormat::kNvfp4 ? 2.0 : 1.0);
+      const double scale = (spec->format == quant::QuantFormat::kNvfp4 || spec->format == quant::QuantFormat::kW4A8ConvRot)
+                               ? 2.0
+                           : spec->format == quant::QuantFormat::kW6A8ConvRot ? (4.0 / 3.0)
+                                                                              : 1.0;
+      const double elems = static_cast<double>(t.shape[0]) * static_cast<double>(t.shape[1]) * scale;
       all += elems;
-      if (spec->format == f) part += elems;
+      if (pred(*spec)) part += elems;
     }
   }
   return all > 0 ? part / all : 0.0;
 }
 }  // namespace
 
-double int8_gemm_fraction(const quant::QuantIndex* quant) { return gemm_fraction(quant, quant::QuantFormat::kInt8ConvRot); }
-double int4_gemm_fraction(const quant::QuantIndex* quant) { return gemm_fraction(quant, quant::QuantFormat::kInt4ConvRot); }
-double nvfp4_gemm_fraction(const quant::QuantIndex* quant) { return gemm_fraction(quant, quant::QuantFormat::kNvfp4); }
+double int8_gemm_fraction(const quant::QuantIndex* quant) {
+  return gemm_fraction_if(quant, [](const quant::QuantSpec& s) { return s.format == quant::QuantFormat::kInt8ConvRot; });
+}
+double int4_gemm_fraction(const quant::QuantIndex* quant) {
+  return gemm_fraction_if(quant, [](const quant::QuantSpec& s) { return s.format == quant::QuantFormat::kInt4ConvRot; });
+}
+double grouped_gemm_fraction(const quant::QuantIndex* quant) {
+  return gemm_fraction_if(quant, [](const quant::QuantSpec& s) { return s.grouped(); });
+}
+double nvfp4_gemm_fraction(const quant::QuantIndex* quant) {
+  return gemm_fraction_if(quant, [](const quant::QuantSpec& s) { return s.format == quant::QuantFormat::kNvfp4; });
+}
 
 namespace {
-// The merge refusal for the 4-bit (INT4 and NVFP4) linears (load time and check_lora_merges).
+// The merge refusal for the 4-/6-bit (INT4, grouped W4A8/W6A8 and NVFP4) linears (load time and check_lora_merges).
 std::string packed4_merge_message(const std::string& module) {
   return "mi::moss_dit: cannot merge a LoRA into '" + module +
-         "' (merges need a bf16 or INT8 ConvRot linear; INT4 and NVFP4 linears take side-branch adapters only)";
+         "' (merges need a bf16 or INT8 ConvRot linear; INT4, W4A8/W6A8 and NVFP4 linears take side-branch adapters only)";
 }
 bool is_int4(const quant::QuantIndex* quant, const std::string& module) {
   const quant::QuantSpec* spec = quant != nullptr ? quant->find_spec(module) : nullptr;
   return spec != nullptr && spec->format == quant::QuantFormat::kInt4ConvRot;
 }
+bool is_grouped(const quant::QuantIndex* quant, const std::string& module) {
+  const quant::QuantSpec* spec = quant != nullptr ? quant->find_spec(module) : nullptr;
+  return spec != nullptr && spec->grouped();
+}
 bool is_nvfp4(const quant::QuantIndex* quant, const std::string& module) {
   const quant::QuantSpec* spec = quant != nullptr ? quant->find_spec(module) : nullptr;
   return spec != nullptr && spec->format == quant::QuantFormat::kNvfp4;
 }
-// A 4-bit linear (INT4 or NVFP4): side branches only, no merges.
+// A 4-/6-bit linear (INT4, grouped W4A8/W6A8 or NVFP4): side branches only, no merges.
 bool is_packed4(const quant::QuantIndex* quant, const std::string& module) {
-  return is_int4(quant, module) || is_nvfp4(quant, module);
+  return is_int4(quant, module) || is_grouped(quant, module) || is_nvfp4(quant, module);
 }
 }  // namespace
 
@@ -366,6 +390,7 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
   c.quantized = has_quantized_linears(quant) || attention != AttentionMode::kExact;
   c.int4 = has_int4_linears(quant);
   c.int4_via_int8 = c.int4 && (int4_route == Int4Route::kViaInt8 || (int4_route == Int4Route::kAuto && !int4_mma_native()));
+  c.grouped = has_grouped_linears(quant);
   c.bf16_up_gate = quant == nullptr;
   c.nvfp4 = has_nvfp4_linears(quant);
   if (quant != nullptr) {
@@ -1208,9 +1233,12 @@ QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, st
     qa.lora_workspace = plan.bytes(qa.lora_workspace_bytes);
   }
   qa.int4_via_int8 = config.int4_via_int8;
-  if (config.int4 && (config.lora_rank > 0 || config.int4_via_int8)) {
+  if (config.grouped || (config.int4 && (config.lora_rank > 0 || config.int4_via_int8))) {
     qa.int4_unpack_bytes = kInt4UnpackBytes;
     qa.int4_unpack = plan.bytes(kInt4UnpackBytes);
+  }
+  if (config.grouped) {
+    qa.grouped_invalid = static_cast<unsigned*>(plan.bytes(sizeof(unsigned)));
   }
   if (config.nvfp4) {
     qa.nvfp4_sf_bytes = nvfp4_sf_bytes(total);
@@ -1604,6 +1632,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
       key.addresses.push_back(qa.lora_t.data);
       key.addresses.push_back(qa.lora_workspace);
       key.addresses.push_back(qa.int4_unpack);
+      key.addresses.push_back(qa.grouped_invalid);
       key.addresses.push_back(qa.nvfp4_sf);
       key.addresses.push_back(qa.nvfp4_delta.data);
       key.addresses.push_back(qa.nvfp4_scratch);
@@ -1622,6 +1651,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   }
 
   // Step caching (StepCacheHook): a reuse after block 0 ends the loop and the streaming pass there.
+  if (qa.grouped_invalid != nullptr) MI_CUDA_CHECK(cudaMemsetAsync(qa.grouped_invalid, 0, sizeof(unsigned), stream));
   if (step_cache_ != nullptr) step_cache_->before_blocks(a.x, rows, off, hw, stream);
   bool reused = false;
   for (int bi = 0; bi < kLayers && !reused; ++bi) {
@@ -1747,6 +1777,7 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
   qa.f = fused;
   const QkvGemm qkv_gemm{&gemm_, gemm_workspace_, kernels::Gemm::kWorkspaceBytes};
   weights::testing::before_reference_prefill();
+  if (qa.grouped_invalid != nullptr) MI_CUDA_CHECK(cudaMemsetAsync(qa.grouped_invalid, 0, sizeof(unsigned), stream));
   for (int bi = 0; bi < kLayers; ++bi) {
     if (cancel_ != nullptr) {
       if (bi >= 2) MI_CUDA_CHECK(cudaEventSynchronize(block_done_[bi % 2]));

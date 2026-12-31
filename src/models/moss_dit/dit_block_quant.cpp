@@ -17,6 +17,7 @@
 #include "kernels/lora/lora_gemm.h"
 #include "kernels/nvfp4/nvfp4.h"
 #include "kernels/quant/quant.h"
+#include "kernels/quant/w4a8_decode.h"
 #include "kernels/quant4/quant4.h"
 #include "models/moss_dit/dit_kernels.h"
 
@@ -118,7 +119,7 @@ kn::Nvfp4Operands operands_nv(const kn::Nvfp4Act& x, const Nvfp4Linear& w, std::
 }
 
 bool bf16_up_gate_runs_op_by_op(const BlockTensors& w, const FusedRoute& route, bool lora) {
-  return w.up_gate8.empty() && w.up_gate4.empty() && w.up_gate_nvfp4.empty() && !route.up_gate && !lora;
+  return w.up_gate8.empty() && w.up_gate4.empty() && w.up_gate_g.empty() && w.up_gate_nvfp4.empty() && !route.up_gate && !lora;
 }
 
 }  // namespace
@@ -219,12 +220,13 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
   const bool via = qa.int4_via_int8;
   const bool u_qkv = via || s_qkv != nullptr, u_o = via || s_o != nullptr, u_up = via || s_up != nullptr,
              u_down = via || s_down != nullptr;
-  const bool unpack = (u_qkv && (!w.qkv4.empty() || !w.qkv4_part[0].empty() || !w.qkv4_part[1].empty() ||
-                                 !w.qkv4_part[2].empty())) ||
+  const bool grp = w.grouped();
+  const bool unpack = grp || (u_qkv && (!w.qkv4.empty() || !w.qkv4_part[0].empty() || !w.qkv4_part[1].empty() ||
+                                        !w.qkv4_part[2].empty())) ||
                       (u_o && !w.o4.empty()) || (u_up && !w.up_gate4.empty()) || (u_down && !w.down4.empty());
-  if (unpack && (qa.int4_unpack == nullptr || qa.int4_unpack_bytes < kInt4UnpackBytes)) {
-    throw std::invalid_argument("mi::moss_dit::run_block_quant: an INT4 linear run through the INT8 GEMMs (LoRA side "
-                                "branch, or int4_via_int8) needs the int4_unpack buffer (kInt4UnpackBytes)");
+  if (unpack && (qa.int4_unpack == nullptr || qa.int4_unpack_bytes < kInt4UnpackBytes || (grp && qa.grouped_invalid == nullptr))) {
+    throw std::invalid_argument("mi::moss_dit::run_block_quant: an INT4 / grouped W4A8/W6A8 linear run through the INT8 GEMMs "
+                                "needs the int4_unpack buffer (kInt4UnpackBytes) and grouped_invalid word");
   }
   // t of a site for its bf16 input `in` (rows of this run): the LoRA GEMM's operand.
   const auto prepare = [&](const lora::SiteBranch& sb, const Tensor& in) {
@@ -314,6 +316,28 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     op.k = k;
     return op;
   };
+  // INT8 operands of a grouped W4A8/W6A8 linear decoded into the shared int4_unpack buffer.
+  const auto decoded = [&](const GroupedLinear& lin, const std::int8_t* xq, std::int64_t ldx) {
+    kq::GroupedCodes gc;
+    gc.packed = static_cast<const std::uint8_t*>(lin.w.data);
+    gc.s_rel = static_cast<const std::uint8_t*>(lin.s_rel.data);
+    gc.codebook = lin.codebook.data != nullptr ? static_cast<const float*>(lin.codebook.data) : nullptr;
+    gc.n = lin.w.dim(0);
+    gc.k = lin.k();
+    gc.bits = lin.bits;
+    gc.group = lin.group;
+    kq::decode_grouped_int8(gc, static_cast<std::int8_t*>(qa.int4_unpack), qa.grouped_invalid, stream);
+    kq::Int8Operands op;
+    op.x_q = xq;
+    op.ldx = ldx;
+    op.x_scale = scale;
+    op.w = static_cast<const std::int8_t*>(qa.int4_unpack);
+    op.w_scale = static_cast<const float*>(lin.s_channel.data);
+    op.m = m;
+    op.n = gc.n;
+    op.k = gc.k;
+    return op;
+  };
 
   // NVFP4 inputs: the codes at `q` (a run-local [m, k / 2] region), the swizzled scales in nvfp4_sf and the per-token
   // scales at the start of `scale`'s buffer (16-byte aligned; the runs of a block are sequential on one stream).
@@ -358,6 +382,14 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kq4::rms_norm_modulate_convrot_quantize_int4(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), u8(xq_qkv),
                                                  kD / 2, scale, m, static_cast<int>(kD), stream);
     kq4::int4_gemm(operands4(u8(xq_qkv), kD / 2, scale, w.qkv4, m), nullptr, bf_mut(qkv), 3 * kD, stream);
+  } else if (!w.qkv_g.empty() && s_qkv != nullptr) {
+    kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
+                                          m, static_cast<int>(kD), stream, bf_mut(y), kD);
+    kl::int8_gemm_lora(decoded(w.qkv_g, xq_qkv, kD), nullptr, prepare(*s_qkv, y), bf_mut(qkv), 3 * kD, stream);
+  } else if (!w.qkv_g.empty()) {
+    kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
+                                          m, static_cast<int>(kD), stream);
+    kq::int8_gemm(decoded(w.qkv_g, xq_qkv, kD), nullptr, bf_mut(qkv), 3 * kD, stream);
   } else if (!w.qkv8.empty() && s_qkv != nullptr) {
     // The fused norm + rotate + quantize also stores the bf16 norm output (the side branch's input) in y.
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
@@ -385,18 +417,22 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
       };
       bool any_int8 = false, any_int4 = false, any_nvfp4 = false;
       for (int i = 0; i < 3; ++i) {
-        any_int8 = any_int8 || !w.qkv8_part[i].empty();
+        any_int8 = any_int8 || !w.qkv8_part[i].empty() || !w.qkv_g_part[i].empty();
         any_int4 = any_int4 || !w.qkv4_part[i].empty();
         any_nvfp4 = any_nvfp4 || !w.qkv_nvfp4_part[i].empty();
       }
       for (int i = 0; i < 3; ++i) {
-        if (w.qkv8_part[i].empty() && w.qkv4_part[i].empty() && w.qkv_nvfp4_part[i].empty()) linear(part(i), y, w.qkv_part[i]);
+        if (w.qkv8_part[i].empty() && w.qkv_g_part[i].empty() && w.qkv4_part[i].empty() && w.qkv_nvfp4_part[i].empty()) {
+          linear(part(i), y, w.qkv_part[i]);
+        }
       }
       if (any_int8) {
         kq::rotate_quantize(bf(y), kD, xq_qkv, kD, scale, m, static_cast<int>(kD), stream);
         for (int i = 0; i < 3; ++i) {
           if (!w.qkv8_part[i].empty()) {
             kq::int8_gemm(operands(xq_qkv, kD, scale, w.qkv8_part[i], m), nullptr, bf_mut(part(i)), 3 * kD, stream);
+          } else if (!w.qkv_g_part[i].empty()) {
+            kq::int8_gemm(decoded(w.qkv_g_part[i], xq_qkv, kD), nullptr, bf_mut(part(i)), 3 * kD, stream);
           }
         }
       }
@@ -471,6 +507,16 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
       kq4::int4_gemm_gated_residual(operands4(u8(xq4), kD / 2, scale, w.o4, m), nullptr, bf(vec(a.mod, 2)), bf_mut(x), kD,
                                     stream);
     }
+  } else if (!w.o_g.empty()) {
+    kl::LoraSlices lo;
+    if (s_o != nullptr) lo = prepare(*s_o, attn);
+    kq::rotate_quantize(bf(attn), kD, xq_y, kD, scale, m, static_cast<int>(kD), stream);
+    const kq::Int8Operands op = decoded(w.o_g, xq_y, kD);
+    if (s_o != nullptr) {
+      kl::int8_gemm_gated_residual_lora(op, nullptr, bf(vec(a.mod, 2)), lo, bf_mut(x), kD, stream);
+    } else {
+      kq::int8_gemm_gated_residual(op, nullptr, bf(vec(a.mod, 2)), bf_mut(x), kD, stream);
+    }
   } else if (!w.o8.empty()) {
     kl::LoraSlices lo;
     if (s_o != nullptr) lo = prepare(*s_o, attn);  // t from the bf16 input, before it is rotated
@@ -531,6 +577,16 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kq4::rms_norm_modulate_convrot_quantize_int4(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), u8(xq_y),
                                                  kD / 2, scale, m, static_cast<int>(kD), stream);
     kq4::int4_gemm_situ_glu(operands4(u8(xq_y), kD / 2, scale, w.up_gate4, m), bf_mut(ffn), kF, stream);
+  } else if (!w.up_gate_g.empty() && s_up != nullptr) {
+    ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
+    kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), xq_qkv, kD, scale,
+                                          m, static_cast<int>(kD), stream, bf_mut(y), kD);
+    kl::int8_gemm_situ_glu_lora(decoded(w.up_gate_g, xq_qkv, kD), prepare(*s_up, y), bf_mut(ffn), kF, stream);
+  } else if (!w.up_gate_g.empty()) {
+    ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
+    kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), xq_y, kD, scale,
+                                          m, static_cast<int>(kD), stream);
+    kq::int8_gemm_situ_glu(decoded(w.up_gate_g, xq_y, kD), bf_mut(ffn), kF, stream);
   } else if (!w.up_gate8.empty() && s_up != nullptr) {
     // The bf16 norm output stays in y: the quantized input goes to the attention output's columns (free now, and
     // after the [L, kF] ffn this GEMM writes).
@@ -589,6 +645,16 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     } else {
       kq4::int4_gemm_gated_residual(operands4(u8(xq4), kF / 2, scale, w.down4, m), nullptr, bf(vec(a.mod, 5)), bf_mut(x),
                                     kD, stream);
+    }
+  } else if (!w.down_g.empty()) {
+    kl::LoraSlices ld;
+    if (s_down != nullptr) ld = prepare(*s_down, ffn);
+    kq::rotate_quantize(bf(ffn), kF, xq, kF, scale, m, static_cast<int>(kF), stream);
+    const kq::Int8Operands op = decoded(w.down_g, xq, kF);
+    if (s_down != nullptr) {
+      kl::int8_gemm_gated_residual_lora(op, nullptr, bf(vec(a.mod, 5)), ld, bf_mut(x), kD, stream);
+    } else {
+      kq::int8_gemm_gated_residual(op, nullptr, bf(vec(a.mod, 5)), bf_mut(x), kD, stream);
     }
   } else if (!w.down8.empty()) {
     kl::LoraSlices ld;

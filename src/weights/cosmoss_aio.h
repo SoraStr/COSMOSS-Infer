@@ -3,8 +3,8 @@
 // Layout inside a standard `.safetensors` file (zero-copy byte concatenation, no re-quantization):
 //   __metadata__:
 //     "cosmoss_format":   "cosmoss-aio-v1"
-//     "cosmoss_name":     human display name, e.g. "COSMOSS 550C v1.0" / "COSMOSS 550W v1.0"
-//     "cosmoss_variant":  "550c" | "550w" | "custom"
+//     "cosmoss_name":     human display name, e.g. "COSMOSS 550A v1.0" / "COSMOSS 550C v1.0" / "COSMOSS 550W v1.0"
+//     "cosmoss_variant":  "550a" | "550c" | "550w" | "custom"
 //     "cosmoss_defaults": JSON object {tier, attention?, steps, cfg, shift, skip_layers, sampler,
 //                                      baked_dmd_lora, has_dmd8}
 //     "cosmoss_dit_meta": JSON object (original DiT safetensors __metadata__, optional)

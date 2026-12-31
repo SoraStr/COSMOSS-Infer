@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -39,15 +40,18 @@ std::vector<std::string> fused_qkv(int block) {
 
 constexpr const char* kQkvParts[3] = {"proj.q", "proj.k", "proj.v"};
 
-// The spec of block linear `module` in a quantized index: bf16, INT8 ConvRot G = 256, INT4 ConvRot G = 256 or NVFP4,
-// the four the block runs.
+// The spec of block linear `module` in a quantized index: bf16, INT8 ConvRot G = 256, INT4 ConvRot G = 256, grouped
+// W4A8/W6A8 ConvRot G = 256 or NVFP4, the formats the block runs.
 quant::QuantSpec linear_spec(const quant::QuantIndex& q, const std::string& module) {
   const quant::QuantSpec* s = q.find_spec(module);
   if (s == nullptr) throw std::runtime_error("mi::moss_dit: linear '" + module + "' missing from the DiT file");
-  if (*s != quant::QuantSpec::bf16() && *s != quant::QuantSpec::int8_convrot(256) && *s != quant::QuantSpec::int4_convrot(256) &&
-      *s != quant::QuantSpec::nvfp4()) {
+  const bool grouped_ok = s->grouped() && s->group == 256 && s->quant_group >= 4 &&
+                          (16 % s->quant_group == 0 || s->quant_group % 16 == 0) &&
+                          (s->format != quant::QuantFormat::kW6A8ConvRot || s->quant_group % 16 == 0);
+  if (*s != quant::QuantSpec::bf16() && *s != quant::QuantSpec::int8_convrot(256) &&
+      *s != quant::QuantSpec::int4_convrot(256) && *s != quant::QuantSpec::nvfp4() && !grouped_ok) {
     throw std::runtime_error("mi::moss_dit: linear '" + module + "' is stored as " + quant::describe(*s) +
-                             "; the DiT runs bf16, int8_convrot256, int4_convrot256 and nvfp4 linears");
+                             "; the DiT runs bf16, int8_convrot256, int4_convrot256, w4a8/w6a8_convrot256 and nvfp4 linears");
   }
   return *s;
 }
@@ -178,6 +182,19 @@ bool qkv_fused(int block, const quant::QuantIndex* quant) {
     const float s2 = tensor_scale(*quant, p + kQkvParts[0]);
     for (const char* part : kQkvParts) same = same && tensor_scale(*quant, p + part) == s2;
   }
+  if (same && q.grouped()) {
+    // One fused grouped decode has one optional 16-entry codebook.
+    const auto cb0 = quant->codebooks.find(p + kQkvParts[0]);
+    for (const char* part : kQkvParts) {
+      const auto cb = quant->codebooks.find(p + part);
+      const bool has0 = cb0 != quant->codebooks.end(), has = cb != quant->codebooks.end();
+      if (has0 != has) {
+        same = false;
+      } else if (has0 && std::memcmp(cb0->second.data(), cb->second.data(), sizeof(float) * 16) != 0) {
+        same = false;
+      }
+    }
+  }
   return same;
 }
 
@@ -185,8 +202,14 @@ std::vector<std::string> block_front(int block, const quant::QuantIndex* quant) 
   std::vector<std::string> front = fused_qkv(block);
   if (quant == nullptr) return front;
   const std::string p = prefix(block);
-  if (linear_spec(*quant, p + kQkvParts[0]).quantized() && qkv_fused(block, quant)) {
-    for (const char* part : kQkvParts) front.push_back(p + part + ".weight_scale");
+  const quant::QuantSpec q = linear_spec(*quant, p + kQkvParts[0]);
+  if (q.quantized() && qkv_fused(block, quant)) {
+    if (q.grouped()) {
+      for (const char* part : kQkvParts) front.push_back(p + part + ".weight_s_rel");
+      for (const char* part : kQkvParts) front.push_back(p + part + ".weight_s_channel");
+    } else {
+      for (const char* part : kQkvParts) front.push_back(p + part + ".weight_scale");
+    }
   }
   return front;
 }
@@ -231,12 +254,28 @@ BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex*
                                     {quant::nvfp4_scale_rows(n), quant::nvfp4_scale_cols(k / quant::kNvfp4Block)}),
                        v.tensor_scale};
   };
+  const auto grouped = [&](const std::string& module, const quant::QuantSpec& spec, std::int64_t n, std::int64_t k) {
+    const quant::QuantWeights v = checked(module, spec, n, k);
+    const int bits = spec.format == quant::QuantFormat::kW6A8ConvRot ? 6 : 4;
+    GroupedLinear gl;
+    gl.w = Tensor::view(const_cast<void*>(v.weight), DType::kI8, Device::kCUDA, {n, k * bits / 8});
+    gl.s_rel = Tensor::view(const_cast<std::uint8_t*>(v.s_rel), DType::kU8, Device::kCUDA, {n, k / spec.quant_group});
+    gl.s_channel = Tensor::view(const_cast<float*>(v.scale), DType::kF32, Device::kCUDA, {n});
+    if (v.codebook != nullptr) {
+      gl.codebook = Tensor::view(const_cast<float*>(v.codebook), DType::kF32, Device::kCUDA, {16});
+    }
+    gl.bits = bits;
+    gl.group = spec.quant_group;
+    return gl;
+  };
   const auto linear = [&](const char* name, std::int64_t n, std::int64_t k, Tensor& bf16, Int8Linear& q8, Int4Linear& q4,
-                          Nvfp4Linear& f4) {
+                          GroupedLinear& grp, Nvfp4Linear& f4) {
     const std::string module = p + name;
     const quant::QuantSpec spec = linear_spec(*quant, module);
     if (spec.format == quant::QuantFormat::kNvfp4) {
       f4 = nvfp4(module, n, k);
+    } else if (spec.grouped()) {
+      grp = grouped(module, spec, n, k);
     } else if (spec.format == quant::QuantFormat::kInt4ConvRot) {
       q4 = int4(module, n, k);
     } else if (spec.quantized()) {
@@ -263,6 +302,23 @@ BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex*
     b.qkv_nvfp4 = {concat_rows(w, DType::kU8, kDim, kDim / 2, p + "proj.q/k/v"),
                    concat_rows(s, DType::kU8, s[0].dim(0), s[0].dim(1), p + "proj.q/k/v block scales"),
                    tensor_scale(*quant, p + kQkvParts[0])};
+  } else if (same && q_spec.grouped()) {
+    const int bits = q_spec.format == quant::QuantFormat::kW6A8ConvRot ? 6 : 4;
+    std::vector<Tensor> w, sr, sc;
+    Tensor cb;
+    for (const char* part : kQkvParts) {
+      const GroupedLinear l = grouped(p + part, q_spec, kDim, kDim);
+      w.push_back(l.w);
+      sr.push_back(l.s_rel);
+      sc.push_back(l.s_channel);
+      if (cb.data == nullptr) cb = l.codebook;
+    }
+    b.qkv_g = {concat_rows(w, DType::kI8, kDim, kDim * bits / 8, p + "proj.q/k/v"),
+               concat_rows(sr, DType::kU8, kDim, kDim / q_spec.quant_group, p + "proj.q/k/v s_rel"),
+               concat_rows(sc, DType::kF32, kDim, 0, p + "proj.q/k/v s_channel"),
+               cb,
+               bits,
+               q_spec.quant_group};
   } else if (same) {
     // One spec for q, k and v: their weights and scales were uploaded back to back (block_front), one fused GEMM.
     const bool four = q_spec.format == quant::QuantFormat::kInt4ConvRot;
@@ -291,12 +347,12 @@ BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex*
   } else {
     b.qkv_split = true;
     for (int i = 0; i < 3; ++i) {
-      linear(kQkvParts[i], kDim, kDim, b.qkv_part[i], b.qkv8_part[i], b.qkv4_part[i], b.qkv_nvfp4_part[i]);
+      linear(kQkvParts[i], kDim, kDim, b.qkv_part[i], b.qkv8_part[i], b.qkv4_part[i], b.qkv_g_part[i], b.qkv_nvfp4_part[i]);
     }
   }
-  linear("proj.o", kDim, kDim, b.o, b.o8, b.o4, b.o_nvfp4);
-  linear("proj.ffn_up_gate", kUpGateDim, kDim, b.up_gate, b.up_gate8, b.up_gate4, b.up_gate_nvfp4);
-  linear("proj.ffn_down", kDim, kFfnDim, b.down, b.down8, b.down4, b.down_nvfp4);
+  linear("proj.o", kDim, kDim, b.o, b.o8, b.o4, b.o_g, b.o_nvfp4);
+  linear("proj.ffn_up_gate", kUpGateDim, kDim, b.up_gate, b.up_gate8, b.up_gate4, b.up_gate_g, b.up_gate_nvfp4);
+  linear("proj.ffn_down", kDim, kFfnDim, b.down, b.down8, b.down4, b.down_g, b.down_nvfp4);
   return b;
 }
 

@@ -491,12 +491,15 @@ const char* format_name(QuantFormat f) {
     case QuantFormat::kInt8ConvRot: return "int8_convrot";
     case QuantFormat::kInt8Plain: return "int8_plain";
     case QuantFormat::kInt4ConvRot: return "int4_convrot";
+    case QuantFormat::kW4A8ConvRot: return "w4a8_convrot";
+    case QuantFormat::kW6A8ConvRot: return "w6a8_convrot";
     case QuantFormat::kNvfp4: return "nvfp4";
   }
   return "?";
 }
 
 std::string describe(const QuantSpec& s) {
+  if (s.grouped()) return format_name(s.format) + std::to_string(s.group) + "_g" + std::to_string(s.quant_group);
   if (s.format == QuantFormat::kInt8ConvRot || s.format == QuantFormat::kInt4ConvRot) return format_name(s.format) + std::to_string(s.group);
   return format_name(s.format);
 }
@@ -762,20 +765,57 @@ QuantWeights view(const QuantIndex& index, const weights::TensorMap& m, std::str
   if (w == m.end()) fail("weight '" + mod + ".weight' missing");
   const Tensor& wt = w->second;
   const bool fp4 = spec->format == QuantFormat::kNvfp4;
+  const bool grp = spec->grouped();
+  const int bits = spec->format == QuantFormat::kW6A8ConvRot ? 6 : 4;
   const mi::DType want = fp4 ? mi::DType::kU8 : spec->quantized() ? mi::DType::kI8 : mi::DType::kBF16;
   if (wt.dtype != want || wt.rank != 2 || !wt.is_contiguous()) fail("weight '" + mod + "' must be contiguous " + dtype_name(want) + " [N, K], got " + wt.describe());
   QuantWeights v;
   v.spec = *spec;
   v.n = wt.dim(0);
-  v.k = spec->format == QuantFormat::kInt4ConvRot || fp4 ? 2 * wt.dim(1) : wt.dim(1);  // packed: two values per byte
+  v.k = grp ? (wt.dim(1) * 8 / bits) : (spec->format == QuantFormat::kInt4ConvRot || fp4 ? 2 * wt.dim(1) : wt.dim(1));  // packed
   v.weight = wt.data;
   v.device = wt.device;
   if (reinterpret_cast<std::uintptr_t>(v.weight) % mi::dtype_size(wt.dtype) != 0) fail("weight '" + mod + "' is not aligned in memory");
-  if ((spec->format == QuantFormat::kInt8ConvRot || spec->format == QuantFormat::kInt4ConvRot) &&
+  if ((spec->format == QuantFormat::kInt8ConvRot || spec->format == QuantFormat::kInt4ConvRot || grp) &&
       (!valid_convrot_group(spec->group) || v.k % spec->group != 0)) {
     fail("'" + mod + "': bad ConvRot group");
   }
-  if (fp4) {
+  if (grp) {
+    const int gs = spec->quant_group;
+    if (gs < 4 || (16 % gs != 0 && gs % 16 != 0) || v.k % gs != 0 || v.k % (bits == 6 ? 32 : 16) != 0 ||
+        (bits == 6 && gs % 16 != 0)) {
+      fail("'" + mod + "': bad grouped quantization layout");
+    }
+    if (reinterpret_cast<std::uintptr_t>(v.weight) % 8 != 0) fail("weight '" + mod + "' must be 8-byte aligned for grouped decode");
+    auto sr = m.find(mod + ".weight_s_rel");
+    if (sr == m.end()) fail("group scales '" + mod + ".weight_s_rel' missing");
+    const Tensor& srt = sr->second;
+    if (srt.dtype != mi::DType::kU8 || srt.rank != 2 || srt.dim(0) != v.n || srt.dim(1) != v.k / gs || !srt.is_contiguous()) {
+      fail("group scales '" + mod + "' must be contiguous U8 [" + std::to_string(v.n) + ", " + std::to_string(v.k / gs) + "], got " + srt.describe());
+    }
+    if (srt.device != v.device) fail("group scales '" + mod + "' are on another device than its weight");
+    v.s_rel = srt.ptr<const std::uint8_t>();
+    auto sc = m.find(mod + ".weight_s_channel");
+    if (sc == m.end()) fail("channel scale '" + mod + ".weight_s_channel' missing");
+    const Tensor& sct = sc->second;
+    if (sct.dtype != mi::DType::kF32 || sct.numel() != v.n || !sct.is_contiguous()) {
+      fail("channel scale '" + mod + "' must be contiguous F32 [N], got " + sct.describe());
+    }
+    if (sct.device != v.device) fail("channel scale '" + mod + "' is on another device than its weight");
+    v.scale = sct.ptr<const float>();
+    if (reinterpret_cast<std::uintptr_t>(v.scale) % alignof(float) != 0) fail("channel scale '" + mod + "' is not 4-byte aligned in memory");
+    auto cb = m.find(mod + ".weight_codebook");
+    if (cb != m.end()) {
+      if (bits == 6) fail("'" + mod + "': 6-bit grouped linear cannot have a codebook");
+      const Tensor& cbt = cb->second;
+      if (cbt.dtype != mi::DType::kF32 || cbt.numel() != 16 || !cbt.is_contiguous()) {
+        fail("codebook '" + mod + "' must be contiguous F32 [16], got " + cbt.describe());
+      }
+      if (cbt.device != v.device) fail("codebook '" + mod + "' is on another device than its weight");
+      v.codebook = cbt.ptr<const float>();
+      if (reinterpret_cast<std::uintptr_t>(v.codebook) % alignof(float) != 0) fail("codebook '" + mod + "' is not 4-byte aligned in memory");
+    }
+  } else if (fp4) {
     auto s = m.find(mod + ".weight_scale");
     if (s == m.end()) fail("block scales '" + mod + ".weight_scale' missing");
     const Tensor& st = s->second;
@@ -847,13 +887,50 @@ QuantIndex to_model_index(const QuantModel& model, const IndexOptions& options) 
     // layout requirement on K that does not enter the per-row math; other values keep the decode path.
     const bool int4 = options.native_int4 && l.encoding == Encoding::kW4A4 && !l.int8_activations &&
                       (l.quant_group == 0 || l.quant_group == kW4A4QuantGroup) && l.k % kW4A4QuantGroup == 0;
-    if (l.needs_decode() && !int4) fail("linear '" + l.name + "' is stored as " + encoding_name(l.encoding) + " and needs decoding; convert the file with `moss-infer quantize` first");
-    const QuantSpec spec = int4 ? QuantSpec::int4_convrot(l.spec.group) : l.spec;
+    const bool grp = options.native_grouped &&
+                     (l.encoding == Encoding::kW4A8 || l.encoding == Encoding::kW6A8) &&
+                     l.spec == QuantSpec::int8_convrot(256) &&
+                     l.k % (l.encoding == Encoding::kW6A8 ? 32 : 16) == 0;
+    if (l.needs_decode() && !int4 && !grp) fail("linear '" + l.name + "' is stored as " + encoding_name(l.encoding) + " and needs decoding; convert the file with `moss-infer quantize` first");
+    const QuantSpec spec = int4 ? QuantSpec::int4_convrot(l.spec.group)
+                           : grp ? (l.encoding == Encoding::kW6A8 ? QuantSpec::w6a8_convrot(l.spec.group, l.quant_group)
+                                                                  : QuantSpec::w4a8_convrot(l.spec.group, l.quant_group))
+                                 : l.spec;
     qi.specs.emplace(l.name, spec);
     IndexedTensor w = l.weight;
     w.name = l.name + ".weight";
     put(std::move(w));
-    if (spec.format == QuantFormat::kNvfp4) {
+    if (spec.grouped()) {
+      const std::vector<std::byte> sr_bytes = read_tensor(readers.get(l.s_rel->file), *l.s_rel);
+      for (std::size_t i = 0; i < sr_bytes.size(); ++i) {
+        const float sv = e4m3_to_float(static_cast<std::uint8_t>(sr_bytes[i]));
+        if (std::isnan(sv) || sv < 0.0f) fail("'" + l.name + "': weight_s_rel holds a NaN or negative value");
+      }
+      IndexedTensor sr = *l.s_rel;
+      sr.name = l.name + ".weight_s_rel";
+      sr.dtype = DType::kU8;
+      put(std::move(sr));
+      const std::vector<std::byte> sc_bytes = read_tensor(readers.get(l.s_channel->file), *l.s_channel);
+      std::vector<float> sc_vals(static_cast<std::size_t>(l.n));
+      std::memcpy(sc_vals.data(), sc_bytes.data(), sc_vals.size() * sizeof(float));
+      if (!valid_scales(sc_vals.data(), l.n)) fail("'" + l.name + "': weight_s_channel holds a value that is not finite and > 0");
+      IndexedTensor sc = *l.s_channel;
+      sc.name = l.name + ".weight_s_channel";
+      sc.shape = {l.n};
+      put(std::move(sc));
+      if (l.codebook) {
+        const std::vector<std::byte> cb_bytes = read_tensor(readers.get(l.codebook->file), *l.codebook);
+        std::array<float, 16> cb{};
+        std::memcpy(cb.data(), cb_bytes.data(), 16 * sizeof(float));
+        for (float cv : cb) {
+          if (!std::isfinite(cv)) fail("'" + l.name + "': non-finite codebook entry");
+        }
+        qi.codebooks.emplace(l.name, cb);
+        IndexedTensor cbt = *l.codebook;
+        cbt.name = l.name + ".weight_codebook";
+        put(std::move(cbt));
+      }
+    } else if (spec.format == QuantFormat::kNvfp4) {
       const std::int64_t sfk = l.k / kNvfp4Block;
       const std::vector<std::byte> sf = read_tensor(readers.get(l.scale->file), *l.scale);
       if (const char* why = nvfp4_scales_problem(reinterpret_cast<const std::uint8_t*>(sf.data()), l.n, sfk)) {

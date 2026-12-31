@@ -27,7 +27,8 @@ constexpr const char* kUsage =
     "usage: moss-infer quantize <transformer_dir|bundle_dir|dit.safetensors|dit.gguf> -o <out.safetensors>\n"
     "         [--fuse-qkv] [--keep-bf16 <pattern,...>] [--lora <file> [--lora-scale <s>]]... [--group <G>]\n"
     "         [--comfy-attention-config] [--threads <n>]\n"
-    "         [--format int8|int4|nvfp4] [--recipe rtn|mse|gptq|gptq-mse] [--keep <preset|units>] [--calib-model <bundle_dir>]\n"
+    "         [--format int8|int4|w4a8|w6a8|nvfp4] [--recipe rtn|mse|gptq|gptq-mse] [--keep <preset|units>] [--calib-model <bundle_dir>]\n"
+    "         [--w4a8-group <G>] [--codebook lloyd_max|uniform]\n"
     "  --keep-bf16    comma-separated globs over GEMM names, e.g. 'layers.*.proj.ffn_down,layers.0.*'\n"
     "  --lora         kohya (diffusion_model.<m>.lora_{down,up}.weight + alpha), PEFT (lora_A/lora_B) or moss-edit-lora\n"
     "                 (bare <m>.lora_A / .lora_B, alphas in adapter_config) LoRA,\n"
@@ -35,12 +36,16 @@ constexpr const char* kUsage =
     "  --group        ConvRot group of newly quantized GEMMs: 4, 16, 64, 256 (default) or 1024\n"
     "  --threads      CPU threads, 0 = all cores (default)\n"
     "  --format       int8 (default): INT8 ConvRot; int4: ConvRot W4A4 (the Turbo tier's convrot_w4a4 file,\n"
-    "                 4-bit weights + per-row scale, rotated per 256 columns); nvfp4: NVFP4 block GEMMs (RTX 50),\n"
-    "                 q/k/v fused, from bf16 weights\n"
-    "  --recipe       int4 weights: mse (default, the format's clipping-ratio search) or rtn (absmax, faster);\n"
+    "                 4-bit weights + per-row scale, rotated per 256 columns); w4a8 / w6a8: Universal grouped\n"
+    "                 4-/6-bit ConvRot256 weights x INT8 activations (asym_w4a8_int8 / w6a8_int8, sm_70..sm_120);\n"
+    "                 nvfp4: NVFP4 block GEMMs (RTX 50), q/k/v fused, from bf16 weights\n"
+    "  --w4a8-group   weight scale group size for w4a8 (4,8,16,32,64,128,256; default 16) or w6a8 (16..256; default 32)\n"
+    "  --codebook     w4a8 16-entry codebook: lloyd_max (default, fitted per linear) or uniform (no codebook)\n"
+    "  --recipe       int4/w4a8/w6a8 weights: mse (default) or rtn (absmax, faster);\n"
     "                 nvfp4 weights: gptq-mse (default), gptq, mse or rtn (bit-exact to comfy-kitchen); gptq*\n"
     "                 capture calibration Hessians with the engine on the GPU (3 built-in prompts)\n"
-    "  --keep         units kept INT8: g0.9 (default, 42 units), g0.95 (21), boundary_attn (96: L0-2/39-41+Attn), none, or 'b37.down,b26.o'\n"
+    "  --keep         units kept INT8: boundary_attn (default for w4a8/w6a8, 96: L0-2/39-41+Attn), all_ffn (84: Attn),\n"
+    "                 boundary (24: L0-2/39-41), g0.9 (default for nvfp4, 42), g0.95 (21), none, or 'b37.down,b26.o'\n"
     "  --calib-model  the bundle (tokenizer, text encoder) gptq* calibrate with; default: the input's bundle when the\n"
     "                 input is a bundle or its transformer directory (required for a single-file input)\n"
     "  --hessians-out <file>  gptq*: capture the calibration Hessians (GPU) into <file> and stop (no -o)\n"
@@ -92,20 +97,30 @@ int cmd_quantize(const std::vector<std::string>& args) {
     std::cerr << "moss-infer quantize: " << flag << ": '" << v << "' is not " << what << "\n" << kUsage;
     return 2;
   };
-  std::string format = "int8", recipe_arg, keep_arg;
+  std::string format = "int8", recipe_arg, keep_arg, codebook_arg;
+  int w4a8_group = 0;
   std::filesystem::path calib_model, hessians_out, hessians_in;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
     const bool has_value = i + 1 < args.size();
     if (a == "--format" && has_value) {
       format = args[++i];
-      if (format != "int8" && format != "int4" && format != "nvfp4") return bad_value(a, format, "int8, int4 or nvfp4");
+      if (format != "int8" && format != "int4" && format != "w4a8" && format != "w6a8" && format != "nvfp4") {
+        return bad_value(a, format, "int8, int4, w4a8, w6a8 or nvfp4");
+      }
     } else if (a == "--recipe" && has_value) {
       recipe_arg = args[++i];
       if (!quant::parse_nvfp4_recipe(recipe_arg)) return bad_value(a, recipe_arg, "rtn, mse, gptq or gptq-mse");
     } else if (a == "--keep" && has_value) {
       keep_arg = args[++i];
-      if (keep_arg.empty()) return bad_value(a, keep_arg, "a preset (none, g0.9, g0.95, boundary_attn) or a list of units");
+      if (keep_arg.empty()) return bad_value(a, keep_arg, "a preset (none, g0.9, g0.95, boundary_attn, all_ffn, boundary) or a list of units");
+    } else if (a == "--w4a8-group" && has_value) {
+      const auto v = parse_number<int>(args[++i]);
+      if (!v || *v < 4) return bad_value(a, args[i], "an integer >= 4");
+      w4a8_group = *v;
+    } else if (a == "--codebook" && has_value) {
+      codebook_arg = args[++i];
+      if (codebook_arg != "lloyd_max" && codebook_arg != "uniform") return bad_value(a, codebook_arg, "lloyd_max or uniform");
     } else if (a == "--calib-model" && has_value) {
       calib_model = path_arg(args[++i], "--calib-model");
     } else if (a == "--hessians-out" && has_value) {
@@ -145,8 +160,9 @@ int cmd_quantize(const std::vector<std::string>& args) {
     std::cerr << kUsage;
     return 2;
   }
-  if (format == "int8" && (!recipe_arg.empty() || !keep_arg.empty() || !calib_model.empty() || !hessians_out.empty() || !hessians_in.empty())) {
-    std::cerr << "moss-infer quantize: --recipe, --keep, --calib-model and --hessians[-out] need --format nvfp4 or int4\n" << kUsage;
+  if (format == "int8" && (!recipe_arg.empty() || !keep_arg.empty() || w4a8_group != 0 || !codebook_arg.empty() ||
+                           !calib_model.empty() || !hessians_out.empty() || !hessians_in.empty())) {
+    std::cerr << "moss-infer quantize: --recipe, --keep, --w4a8-group, --codebook, --calib-model and --hessians[-out] need --format nvfp4, w4a8, w6a8 or int4\n" << kUsage;
     return 2;
   }
   if (format == "int4") {
@@ -158,10 +174,41 @@ int cmd_quantize(const std::vector<std::string>& args) {
       }
       options.w4_search = recipe_arg == "mse" ? quant::W4ScaleSearch::kMse : quant::W4ScaleSearch::kAbsmax;
     }
-    if (keep_arg.empty() == false || !calib_model.empty() || !hessians_out.empty() || !hessians_in.empty()) {
-      std::cerr << "moss-infer quantize: --keep, --calib-model and --hessians[-out] need --format nvfp4\n" << kUsage;
+    if (!keep_arg.empty() || w4a8_group != 0 || !codebook_arg.empty() || !calib_model.empty() || !hessians_out.empty() || !hessians_in.empty()) {
+      std::cerr << "moss-infer quantize: --keep, --w4a8-group, --codebook, --calib-model and --hessians[-out] need --format nvfp4, w4a8 or w6a8\n" << kUsage;
       return 2;
     }
+  }
+  if (format == "w4a8" || format == "w6a8") {
+    if (!calib_model.empty() || !hessians_out.empty() || !hessians_in.empty()) {
+      std::cerr << "moss-infer quantize: --calib-model and --hessians[-out] need --format nvfp4\n" << kUsage;
+      return 2;
+    }
+    quant::GroupedOptions grp;
+    grp.bits = format == "w6a8" ? 6 : 4;
+    grp.group_size = w4a8_group != 0 ? w4a8_group : (grp.bits == 6 ? 32 : 16);
+    if (!recipe_arg.empty()) {
+      if (recipe_arg != "rtn" && recipe_arg != "mse") {
+        std::cerr << "moss-infer quantize: --format " << format << " takes --recipe rtn or mse\n" << kUsage;
+        return 2;
+      }
+      grp.search = recipe_arg == "mse" ? quant::GroupedScaleSearch::kMse : quant::GroupedScaleSearch::kAbsmax;
+    }
+    if (grp.bits == 6) {
+      if (!codebook_arg.empty() && codebook_arg != "uniform") {
+        std::cerr << "moss-infer quantize: --format w6a8 supports --codebook uniform only\n" << kUsage;
+        return 2;
+      }
+      grp.codebook = quant::GroupedCodebook::kUniform;
+    } else if (!codebook_arg.empty()) {
+      grp.codebook = codebook_arg == "lloyd_max" ? quant::GroupedCodebook::kLloydMax : quant::GroupedCodebook::kUniform;
+    }
+    grp.keep = quant::parse_nvfp4_keep(keep_arg.empty() ? "boundary_attn" : keep_arg, &grp.keep_name);
+    options.grouped = std::move(grp);
+  }
+  if (format == "nvfp4" && (w4a8_group != 0 || !codebook_arg.empty())) {
+    std::cerr << "moss-infer quantize: --w4a8-group and --codebook need --format w4a8 or w6a8\n" << kUsage;
+    return 2;
   }
   if (format == "nvfp4") {
     quant::Nvfp4Options fp4;
@@ -216,6 +263,11 @@ int cmd_quantize(const std::vector<std::string>& args) {
   std::cout << "wrote " << util::path_utf8(output) << " (" << st.bytes_written << " bytes) in " << st.seconds << " s: " << st.quantized
             << " GEMMs quantized";
   if (options.nvfp4) std::cout << " (" << st.nvfp4 << " nvfp4, recipe " << quant::recipe_name(options.nvfp4->recipe) << ")";
+  if (options.grouped) {
+    std::cout << " (" << st.grouped << " " << (options.grouped->bits == 6 ? "w6a8" : "w4a8") << " g"
+              << options.grouped->group_size << " "
+              << (options.grouped->codebook == quant::GroupedCodebook::kLloydMax ? "lloyd_max" : "uniform") << ")";
+  }
   std::cout << ", " << st.copied << " copied, " << st.decoded << " decoded, " << st.kept_bf16 << " kept bf16";
   if (st.lora_modules > 0) std::cout << ", LoRA merged into " << st.lora_modules;
   std::cout << "\n";

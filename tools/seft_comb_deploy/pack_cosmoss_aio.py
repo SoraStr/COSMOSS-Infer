@@ -8,7 +8,8 @@ Streaming copy keeps host RAM usage tiny (< 128 MiB even when packing a ~12 GiB 
 
 Presets:
   550w (COSMOSS 550W v1.0): Official BF16 20-step DiT + COSMOSS-TE 2B W4A8 + VAE decoder + tokenizer
-  550c (COSMOSS 550C v1.0): Universal INT4 8-step DiT + COSMOSS-TE 2B W4A8 + DMD8 + VAE decoder + tokenizer
+  550c (COSMOSS 550C v1.0): Universal INT8 8-step DiT + COSMOSS-TE 2B W4A8 + DMD8 + VAE decoder + tokenizer
+  550a (COSMOSS 550A v1.0): Universal W4A8 8-step DiT + COSMOSS-TE 2B W4A8 + DMD8 + VAE decoder + tokenizer
   custom: explicit defaults via CLI flags
 
 Examples (on Colab G4):
@@ -67,6 +68,19 @@ PRESETS: dict[str, dict[str, Any]] = {
         "name": "COSMOSS 550C v1.0",
         "defaults": {
             "tier": "turbo",
+            "sampler": "dataspace",
+            "steps": 8,
+            "cfg": 1.0,
+            "shift": 5.0,
+            "skip_layers": [22],
+            "baked_dmd_lora": True,
+            "has_dmd8": True,
+        },
+    },
+    "550a": {
+        "name": "COSMOSS 550A v1.0",
+        "defaults": {
+            "tier": "high",
             "sampler": "dataspace",
             "steps": 8,
             "cfg": 1.0,
@@ -231,8 +245,8 @@ def pack_aio(
     has_dmd8 = bool(time_embedding and dataspace)
     if (time_embedding is None) != (dataspace is None):
         raise ValueError("Pass both --time-embedding and --dataspace (or --base8), or neither.")
-    if preset == "550c" and not has_dmd8:
-        raise ValueError("Preset '550c' requires --base8 (or both --time-embedding and --dataspace).")
+    if preset in ("550c", "550a") and not has_dmd8:
+        raise ValueError(f"Preset '{preset}' requires --base8 (or both --time-embedding and --dataspace).")
     defaults["has_dmd8"] = has_dmd8
 
     dit_spans, dit_meta = _collect_component(dit, "dit.")
@@ -245,7 +259,7 @@ def pack_aio(
         vae, "vae.", strip_prefixes=("vae.", "first_stage_model."), vae_decoder_only=True
     )
 
-    if preset == "550c" and "baked_dmd_lora" not in dit_meta:
+    if preset in ("550c", "550a") and "baked_dmd_lora" not in dit_meta:
         dit_meta["baked_dmd_lora"] = "true" if defaults.get("baked_dmd_lora", True) else "false"
 
     all_spans: list[TensorSpan] = [*dit_spans, *te_spans, *vae_spans]
@@ -365,7 +379,7 @@ def pack_aio(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Pack COSMOSS components into a single cosmoss-aio-v1 .safetensors file")
-    p.add_argument("--preset", choices=["550w", "550c", "custom"], required=True)
+    p.add_argument("--preset", choices=["550w", "550c", "550a", "custom"], required=True)
     p.add_argument("--name", default="", help="Override display name in metadata")
     p.add_argument("--dit", type=Path, required=True, help="DiT safetensors file or HF transformer/ shard dir")
     p.add_argument("--te", type=Path, required=True, help="COSMOSS-TE 2B safetensors file")

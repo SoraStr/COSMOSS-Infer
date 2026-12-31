@@ -91,6 +91,8 @@ struct QuantBlockBuffers {
   bool int4_via_int8 = false;
   void* int4_unpack = nullptr;
   std::size_t int4_unpack_bytes = 0;
+  // Device word passed to kernels::quant::decode_grouped_int8 for grouped W4A8/W6A8 linears (host-validated on open).
+  unsigned* grouped_invalid = nullptr;
   // NVFP4 linears: the swizzled block scales of the GEMM input being quantized (nvfp4_sf_bytes(L), 16-byte aligned).
   // The codes go where the INT8 input of the same site goes (the attention output's columns or y), the per-token
   // scales to the start of `scale`.
