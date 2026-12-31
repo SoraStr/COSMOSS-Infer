@@ -1084,10 +1084,11 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     // sm_75 has no LoRA side-branch kernels, so run() forces every adapter to merge (Pipeline::run, above); INT4
     // ConvRot weights have no merge path (merges need bf16 or INT8 ConvRot), and the tier's own advice ("use
     // lora_placement side_branch") does not exist on Turing: refuse here with what does work.
-    if (lora_requested && exact_when_no_q8 && src.precision == planner::Precision::kInt4) {
+    if (lora_requested && exact_when_no_q8 &&
+        (src.precision == planner::Precision::kInt4 || moss_dit::has_grouped_linears(src.quant.get()))) {
       throw std::invalid_argument(
-          "runtime LoRAs cannot run on the turbo tier on sm_7x: its INT4 ConvRot weights have no merge path and Turing "
-          "has no LoRA side-branch kernels; use tier high (INT8 ConvRot) or tier reference");
+          "runtime LoRAs cannot run on INT4 / grouped W4A8/W6A8 weights on sm_7x: they have no merge path and Turing "
+          "has no LoRA side-branch kernels; use INT8 ConvRot or tier reference");
     }
     r.tier = planner::resolve_tier(m.options.tier, m.options.attention, src.precision, supported,
                                    !tes.disabled && (tes.precision != qwen35_text::Precision::kBF16 || tes.seft_comb != nullptr),

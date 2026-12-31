@@ -566,9 +566,9 @@ MossDit::MergeTarget MossDit::merge_target(const TensorMap& m, const std::string
     const auto b = m.find(module + ".bias");
     if (b != m.end() && b->second.dtype == DType::kBF16) t.bias = b->second;
   } else {
-    t.scale = m.at(module + ".weight_scale");
     const quant::QuantSpec* spec = quant_ != nullptr ? quant_->find_spec(module) : nullptr;
     if (spec == nullptr || spec->format != quant::QuantFormat::kInt8ConvRot) throw std::runtime_error(packed4_merge_message(module));
+    t.scale = m.at(module + ".weight_scale");
     t.group = spec->group;
   }
   return t;

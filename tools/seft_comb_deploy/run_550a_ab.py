@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -49,8 +48,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from bench_anime_ab import DEFAULT_PROMPTS, parse_session_report  # noqa: E402
-from pack_cosmoss_aio import pack_aio  # noqa: E402
+from bench_anime_ab import DEFAULT_PROMPTS, parse_session_report
+from pack_cosmoss_aio import pack_aio
 
 CORE_PROMPT_IDS: tuple[str, ...] = (
     "03_cyber_zh_sign",
@@ -267,9 +266,6 @@ def build_strips(
     out_dir: Path,
 ) -> list[str]:
     from PIL import Image, ImageDraw
-    SCRIPT_DIR = Path(__file__).resolve().parent
-    if str(SCRIPT_DIR) not in sys.path:
-        sys.path.insert(0, str(SCRIPT_DIR))
     from bench_anime_ab import _load_font
 
     strips_dir = out_dir / "strips"
@@ -383,10 +379,11 @@ def main(argv: list[str] | None = None) -> None:
 
         for cname in a.candidates:
             cfg = CANDIDATES[cname]
-            free = _disk_free_gib(dits_dir)
-            if free < cfg["est_dit_gib"] + 3.0:
-                raise RuntimeError(f"Insufficient disk free ({free} GiB) to quantize {cname} (~{cfg['est_dit_gib']} GiB)")
             out_dit = dits_dir / f"moss_dit_base_dmd8_{cname}.safetensors"
+            if not out_dit.is_file():
+                free = _disk_free_gib(dits_dir)
+                if free < cfg["est_dit_gib"] + 3.0:
+                    raise RuntimeError(f"Insufficient disk free ({free} GiB) to quantize {cname} (~{cfg['est_dit_gib']} GiB)")
             print(f"[quantize] {cname} -> {out_dit}", flush=True)
             dit_gib = quantize_candidate(binary, cname, cfg, a.base_model, a.lora, out_dit, a.threads)
             print(f"[eval] {cname} ({dit_gib} GiB)", flush=True)
