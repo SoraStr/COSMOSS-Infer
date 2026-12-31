@@ -640,7 +640,7 @@ class CpuProtocolTest(ProtocolTestBase):
             ({"cfg_truncation": "0.5"}, '"cfg_truncation" must be a number'),
             ({"cfg_truncation": 1.5}, "cfg_truncation must be between 0 and 1"),
             ({"cfg_truncation": -0.1}, "cfg_truncation must be between 0 and 1"),
-            ({"step_cache": "teacache"}, '"step_cache" must be "off" or "fbcache"'),
+            ({"step_cache": "teacache"}, '"step_cache" must be "off", "fbcache" or "taylorseer"'),
             ({"step_cache": True}, '"step_cache" must be a string'),
             ({"step_cache": "fbcache", "step_cache_threshold": 0}, '"step_cache_threshold" must be a number in (0, 1]'),
             ({"step_cache": "fbcache", "step_cache_threshold": 1.5}, '"step_cache_threshold" must be a number in (0, 1]'),

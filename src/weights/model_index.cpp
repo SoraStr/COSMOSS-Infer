@@ -253,10 +253,10 @@ std::vector<std::string> numbered(const std::string& prefix, std::int64_t n) {
   return v;
 }
 
-// `weights` false: the config is read and checked when present, no weight file is opened (BuildOptions::skip).
-void index_text_encoder(ModelIndex& index, bool weights) {
+// `weights` false: the config is read and checked unless `flat_optional` omits it; no weight file is opened (BuildOptions::skip).
+void index_text_encoder(ModelIndex& index, bool weights, bool flat_optional) {
   const fs::path cfg_path = index.bundle_dir / "text_encoder" / "config.json";
-  if (!weights && !util::file_info(cfg_path).regular()) return;
+  if (!weights && flat_optional && !util::file_info(cfg_path).regular()) return;
   json::Value cfg = parse_json_file(cfg_path, kMaxConfigBytes, kMaxConfigValues);
   const json::Value* tc = cfg.find("text_config");
   const json::Value* lt = tc ? tc->find("layer_types") : nullptr;
@@ -468,7 +468,7 @@ ModelIndex build_index(const fs::path& bundle_dir, const BuildOptions& options) 
                              options.skip.has(Component::kTransformer) &&
                              options.skip.has(Component::kVae);
     const bool flat_optional = all_skipped || util::file_info(bundle_dir / "cosmoss.json").regular();
-    index_text_encoder(index, !options.skip.has(Component::kTextEncoder));
+    index_text_encoder(index, !options.skip.has(Component::kTextEncoder), flat_optional);
     index_transformer(index, !options.skip.has(Component::kTransformer), flat_optional);
     if (!options.skip.has(Component::kVae)) index_vae(index);
     if (options.checksum) {

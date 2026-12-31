@@ -159,7 +159,7 @@ TEST(ServerJson, EnumNamesAreThePipelines) {
     EXPECT_EQ(static_cast<int>(p::accel::parse_step_cache(n.name)), static_cast<int>(n.value)) << n.name;
     EXPECT_EQ(p::accel::step_cache_name(p::accel::parse_step_cache(n.name)), n.name);
   }
-  EXPECT_EQ(i, 2);
+  EXPECT_EQ(i, 3);
   const mi::planner::TeHostPin pins[] = {mi::planner::TeHostPin::kAuto, mi::planner::TeHostPin::kOn,
                                          mi::planner::TeHostPin::kOff};
   i = 0;
