@@ -5,9 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <random>
 #include <string>
@@ -61,13 +61,16 @@ double sqnr_db(const std::vector<float>& ref, const std::vector<float>& approx) 
 void write_raw_safetensors(const fs::path& path, const std::string& header_json, const std::vector<std::byte>& payload) {
   std::string h = header_json;
   h.append((8 - h.size() % 8) % 8, ' ');
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  ASSERT_NE(f, nullptr);
+  std::ofstream f(path, std::ios::binary);
+  ASSERT_TRUE(f.is_open());
   const std::uint64_t hlen = h.size();
-  std::fwrite(&hlen, 8, 1, f);
-  std::fwrite(h.data(), 1, h.size(), f);
-  if (!payload.empty()) std::fwrite(payload.data(), 1, payload.size(), f);
-  std::fclose(f);
+  f.write(reinterpret_cast<const char*>(&hlen), 8);
+  f.write(h.data(), static_cast<std::streamsize>(h.size()));
+  if (!payload.empty()) {
+    f.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+  }
+  f.close();
+  ASSERT_TRUE(f.good());
 }
 
 TEST(GroupedW4A8, E4M3NonnegExactRoundtrip) {
