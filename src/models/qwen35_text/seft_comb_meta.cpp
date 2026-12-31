@@ -407,7 +407,7 @@ SeftCombModel::SeftCombModel(weights::SafetensorsFile st)
 
   // Deterministic identity hash for embedding cache
   Xxh64 h;
-  const util::FileInfo fi = util::file_info(path);
+  const util::FileInfo fi = util::file_info(st_.path());
   const std::uint64_t fmeta[] = {fi.size, static_cast<std::uint64_t>(fi.mtime_ns), fi.volume, fi.id, fi.id_high};
   h.update(fmeta, sizeof(fmeta));
   for (const auto& [k, v] : st_.metadata()) {
