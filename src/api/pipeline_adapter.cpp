@@ -152,6 +152,8 @@ mi_block_path to_block_path(moss_dit::BlockPath path) {
   return MI_BLOCK_PATH_DEFAULT;
 }
 
+bool given(const char* utf8) { return utf8 != nullptr && *utf8 != '\0'; }
+
 bool is_none_sentinel(const char* utf8) {
   if (utf8 == nullptr) return false;
   std::string s(utf8);
@@ -244,8 +246,6 @@ std::int32_t count32(std::size_t n) {
   return n > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ? std::numeric_limits<std::int32_t>::max()
                                                                                 : static_cast<std::int32_t>(n);
 }
-
-bool given(const char* utf8) { return utf8 != nullptr && *utf8 != '\0'; }
 
 // A distill bundle directory: DistillError (a bundle without any of its files, an unreadable entry) is a model error;
 // a path that is not a directory is an argument error.
